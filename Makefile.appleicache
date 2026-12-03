@@ -1,0 +1,12 @@
+# One controlled change to the runtime batch: enable I-cache at high entry.
+APPLE_BUILD ?= build/appleicache
+APPLE_ICACHE = 1
+USER_DIR ?= build/appleicache
+KERNEL_TEST ?= test/apple_icache_kernel_test.py
+include Makefile.appleruntime
+
+.PHONY: icache-host-checks
+check: icache-host-checks
+icache-host-checks:
+	python3 -B test/apple_icache_state_test.py
+	python3 -B test/memory_security_test.py

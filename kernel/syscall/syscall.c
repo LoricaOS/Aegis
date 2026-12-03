@@ -94,8 +94,10 @@ syscall_dispatch(syscall_frame_t *frame, uint64_t num,
     case 135: num = 14;  break;  /* rt_sigprocmask */
     case 139: num = 15;  break;  /* rt_sigreturn */
     case 160: num = 63;  break;  /* uname */
+    case 161: num = 170; break;  /* sethostname; retain normal POWER capability gate */
     case 154: num = 109; break;  /* setpgid — interactive shell job control */
     case 155: num = 121; break;  /* getpgid (musl getpgrp uses getpgid(0)) */
+    case 157: num = 112; break;  /* setsid — real session creation, not prctl stub */
     case 172: num = 39;  break;  /* getpid */
     case 173: num = 110; break;  /* getppid */
     case 174: num = 102; break;  /* getuid */

@@ -3,7 +3,11 @@
 
 #include <stdint.h>
 
+#ifdef APPLE_ROOTFS_CHECKPOINT
+#define PROBE_PT_PAGES 160
+#else
 #define PROBE_PT_PAGES 48
+#endif
 struct probe_map_request {
     uint64_t image, text_end, ro_end, image_end;
     uint64_t dtb, dtb_size, fb, fb_size;

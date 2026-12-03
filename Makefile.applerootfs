@@ -1,0 +1,23 @@
+# Explicit loader-owned 128 MiB pool + reserved 64 MiB RAM rootfs module.
+APPLE_BUILD ?= build/applerootfs
+APPLE_ROOTFS = 1
+APPLE_INIT = 1
+APPLE_USER = 1
+APPLE_SCHED = 1
+APPLE_TIMER = 1
+USER_DIR ?= build/applerootfs
+ROOTFS_IMAGE ?= ../loricaos/build/arm64-server/rootfs.ext2
+KERNEL_TEST ?= test/apple_rootfs_kernel_test.py
+include Makefile.applememory
+include tools/apple-user.mk
+.PHONY: rootfs-layout
+rootfs-layout:
+	python3 -B tools/apple-rootfs-layout.py "$(ROOTFS_IMAGE)" "$(APPLE_BUILD)"
+kernel-layout: user-layout rootfs-layout
+$(BUILD)/rootfs_blob.o: kernel/arch/arm64/apple/rootfs_blob.S rootfs-layout | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+.PHONY: rootfs-host-checks
+check: rootfs-host-checks
+rootfs-host-checks: rootfs-layout
+	python3 -B test/apple_rootfs_host_test.py "$(APPLE_BUILD)/rootfs.bin"

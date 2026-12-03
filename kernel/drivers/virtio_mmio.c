@@ -133,9 +133,14 @@ probe(void)
             }
         }
     }
-#elif defined(__aarch64__) && !defined(AEGIS_BOOT_NATIVE)
-    /* QEMU virt exposes 32 virtio-mmio transports at 0x0a000000. Native Pi
-     * builds must not probe this absent window: an unmapped device read aborts. */
+#elif defined(__aarch64__) && !defined(AEGIS_BOOT_NATIVE) && \
+      !defined(APPLE_NATIVE_BOOT)
+    /* QEMU virt exposes 32 virtio-mmio transports at 0x0a000000. Native builds
+     * must not probe this absent window: kva_map_mmio() maps the range into
+     * KVA without proving anything answers there, so the first MagicValue read
+     * is a bus abort on a machine with no device at that address. True of the
+     * Pi 5, and equally of Apple Silicon, which reaches this same scan because
+     * it is not an AEGIS_BOOT_NATIVE build. */
     if (s_ndevs == 0) {
         uintptr_t win = virtio_map_mmio(VMMIO_ARM_BASE, VMMIO_SCAN_PAGES);
         if (win) {

@@ -12,6 +12,9 @@
 #include "logo_panic.h"
 #include "logo_boot.h"
 #include "pvpanic.h"
+#ifdef APPLE_SUITE_CHECKPOINT
+#include "../arch/arm64/apple/kernel_suite.h"
+#endif
 
 /* ── Panic Bluescreen ──────────────────────────────────────────────────── */
 
@@ -256,11 +259,30 @@ halt:
 void
 panic_halt(const char *msg)
 {
+#ifdef APPLE_SUITE_CHECKPOINT
+    apple_suite_kernel_panic(msg);
+#endif
     arch_disable_irq();
+#ifdef APPLE_NATIVE_BOOT
+    /* A real boot has a live text console. Keep it: the boot log above already
+     * holds the diagnosis (an EL1 fault has printed ESR/EC/FAR/ELR, the
+     * registers and a backtrace), and filling the screen blue would paint all
+     * of that away, leaving only this one line readable. On a checkpoint the
+     * blue screen is the report; on a boot the console is. */
+    printk("\n[PANIC] %s\n", msg ? msg : "?");
+    goto phalt;
+#endif
     __atomic_store_n(&s_panic_active, 1, __ATOMIC_RELEASE);
     pvpanic_signal_panic();   /* notify host (no-op if no pvpanic device) */
-    if (!fb_available || s_fb_va == (void *)0)
+    if (!fb_available || s_fb_va == (void *)0) {
+        /* No screen to draw on: say it on the console instead of halting
+         * silently. The panic screen promises "This information is also on the
+         * serial console", and a panic before fb_init() -- during PMM/VMM
+         * bring-up -- is exactly when that promise matters, because there is
+         * no other sink yet. */
+        printk("\n[PANIC] %s\n", msg ? msg : "?");
         goto phalt;
+    }
 
     /* Fill screen with blue */
     {

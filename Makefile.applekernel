@@ -9,16 +9,28 @@ EXTRA_CFLAGS = -DAPPLE_PROBE_TRANSLATION=1 -DAPPLE_KERNEL_BRIDGE=1 -I$(APPLE_BUI
               $(if $(filter 1,$(APPLE_TIMER)),-DAPPLE_TIMER_CHECKPOINT=1) \
               $(if $(filter 1,$(APPLE_SCHED)),-DAPPLE_SCHED_CHECKPOINT=1) \
               $(if $(filter 1,$(APPLE_PREEMPT)),-DAPPLE_PREEMPT_CHECKPOINT=1) \
-              $(if $(filter 1,$(APPLE_USER)),-DAPPLE_USER_CHECKPOINT=1)
+              $(if $(filter 1,$(APPLE_USER)),-DAPPLE_USER_CHECKPOINT=1) \
+              $(if $(filter 1,$(APPLE_INIT)),-DAPPLE_INIT_CHECKPOINT=1) \
+              $(if $(filter 1,$(APPLE_ROOTFS)),-DAPPLE_ROOTFS_CHECKPOINT=1) \
+              $(if $(filter 1,$(APPLE_NATIVE_BOOT)),-DAPPLE_NATIVE_BOOT=1) \
+              $(if $(filter 1,$(APPLE_VIGIL)),-DAPPLE_VIGIL_CHECKPOINT=1) \
+              $(if $(filter 1,$(APPLE_BOOTSTRAP)),-DAPPLE_BOOTSTRAP_CHECKPOINT=1) \
+              $(if $(filter 1,$(APPLE_SUITE)),-DAPPLE_SUITE_CHECKPOINT=1) \
+              $(if $(filter 1,$(APPLE_RUNTIME)),-DAPPLE_RUNTIME_CHECKPOINT=1) \
+              $(if $(filter 1,$(APPLE_ICACHE)),-DAPPLE_ICACHE_CHECKPOINT=1) \
+              $(if $(filter 1,$(APPLE_SHELL)),-DAPPLE_SHELL_CHECKPOINT=1) \
+              $(if $(filter 1,$(APPLE_INTERACTIVE)),-DAPPLE_INTERACTIVE_CHECKPOINT=1) \
+              $(if $(filter 1,$(APPLE_SWEEP)),-DAPPLE_SWEEP_CHECKPOINT=1)
 EXTRA_OBJECTS = $(BUILD)/kernel_bridge.o $(BUILD)/kernel_blob.o \
-                $(BUILD)/qr_report.o $(BUILD)/qrcodegen.o $(BUILD)/string.o
+                $(BUILD)/qr_report.o $(BUILD)/qrcodegen.o $(BUILD)/string.o \
+                $(if $(filter 1,$(APPLE_ROOTFS)),$(BUILD)/rootfs_blob.o)
 include Makefile.appleprobe
 include tools/apple-qr.mk
 $(BUILD)/console.o: $(QR_DIR)/qrcodegen.h
 
 .PHONY: kernel-layout check
 kernel-layout:
-	$(MAKE) -f Makefile.arm64 APPLE_CHECKPOINT=1 APPLE_MEMORY=$(APPLE_MEMORY) APPLE_TIMER=$(APPLE_TIMER) APPLE_SCHED=$(APPLE_SCHED) APPLE_PREEMPT=$(APPLE_PREEMPT) APPLE_USER=$(APPLE_USER) BUILD=$(APPLE_BUILD)/kernel all
+	$(MAKE) -f Makefile.arm64 APPLE_CHECKPOINT=1 APPLE_MEMORY=$(APPLE_MEMORY) APPLE_TIMER=$(APPLE_TIMER) APPLE_SCHED=$(APPLE_SCHED) APPLE_PREEMPT=$(APPLE_PREEMPT) APPLE_USER=$(APPLE_USER) APPLE_INIT=$(APPLE_INIT) APPLE_ROOTFS=$(APPLE_ROOTFS) APPLE_NATIVE_BOOT=$(APPLE_NATIVE_BOOT) APPLE_VIGIL=$(APPLE_VIGIL) APPLE_BOOTSTRAP=$(APPLE_BOOTSTRAP) APPLE_SUITE=$(APPLE_SUITE) APPLE_RUNTIME=$(APPLE_RUNTIME) APPLE_ICACHE=$(APPLE_ICACHE) APPLE_SHELL=$(APPLE_SHELL) APPLE_INTERACTIVE=$(APPLE_INTERACTIVE) APPLE_SWEEP=$(APPLE_SWEEP) BUILD=$(APPLE_BUILD)/kernel all
 	python3 -B tools/apple-kernel-layout.py $(APPLE_BUILD)
 
 $(BUILD)/kernel_bridge.o: kernel/arch/arm64/apple/kernel_bridge.c kernel/arch/arm64/apple/kernel_handoff.h kernel/arch/arm64/apple/qr_report.h kernel-layout | $(BUILD)

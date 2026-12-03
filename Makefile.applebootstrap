@@ -1,0 +1,13 @@
+# Real init identity/boot-mode discovery, stopped before diagnostics or children.
+APPLE_BUILD = build/applebootstrap
+APPLE_BOOTSTRAP = 1
+APPLE_VIGIL = 1
+USER_DIR = build/applebootstrap
+KERNEL_TEST = test/apple_bootstrap_kernel_test.py
+include Makefile.applerootfs
+
+.PHONY: bootstrap-host-checks
+check: bootstrap-host-checks
+bootstrap-host-checks:
+	python3 -B test/apple_bootstrap_state_test.py
+	python3 -B test/hostname_test.py

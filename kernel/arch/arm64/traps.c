@@ -23,6 +23,15 @@
 #include "../../syscall/syscall.h"
 #include "stackshot.h"
 #include <stdint.h>
+#ifdef APPLE_VIGIL_CHECKPOINT
+#include "apple/kernel_vigil.h"
+#endif
+#ifdef APPLE_SUITE_CHECKPOINT
+#include "apple/kernel_suite.h"
+#endif
+#ifdef APPLE_RUNTIME_CHECKPOINT
+#include "apple/kernel_runtime.h"
+#endif
 #ifdef APPLE_USER_CHECKPOINT
 #include "apple/kernel_user.h"
 #endif
@@ -179,9 +188,17 @@ arm64_sync_el0(cpu_state_t *s)
     uint64_t esr = read_esr();
     uint64_t ec  = (esr >> 26) & 0x3F;
 
-#ifdef APPLE_USER_CHECKPOINT
+    /* The native boot inherits checkpoint build flags for loader setup, but
+     * its EL0 tasks are real processes, not checkpoint subjects. */
+#ifndef APPLE_NATIVE_BOOT
+#ifdef APPLE_SUITE_CHECKPOINT
+    apple_suite_before_sync(s, esr);
+#elif defined(APPLE_VIGIL_CHECKPOINT)
+    apple_vigil_before_sync(s, esr);
+#elif defined(APPLE_USER_CHECKPOINT)
     if (apple_user_exception(s, esr))
         return; /* exact diagnostic fault fixup only; no syscall bypass */
+#endif
 #endif
     if (ec == EC_SVC64) {
         /* Linux aarch64 ABI: x8 = syscall number, x0-x5 = args, x0 = ret.
@@ -190,11 +207,23 @@ arm64_sync_el0(cpu_state_t *s)
         s->x[0] = syscall_dispatch(f, s->x[8],
                                    s->x[0], s->x[1], s->x[2],
                                    s->x[3], s->x[4], s->x[5]);
-#ifdef APPLE_USER_CHECKPOINT
+#ifndef APPLE_NATIVE_BOOT
+#ifdef APPLE_SUITE_CHECKPOINT
+        apple_suite_syscall_result(s);
+#elif defined(APPLE_VIGIL_CHECKPOINT)
+        apple_vigil_syscall_result(s);
+#elif defined(APPLE_USER_CHECKPOINT)
         apple_user_syscall_result(s);
 #endif
+#endif
     } else {
+#ifdef APPLE_RUNTIME_CHECKPOINT
+        uint64_t began = apple_runtime_counter();
+#endif
         el0_fault(s, esr);
+#ifdef APPLE_RUNTIME_CHECKPOINT
+        apple_runtime_report.fault += apple_runtime_counter() - began;
+#endif
     }
 
     /* Deliver pending signals on the way back to EL0 (the x86 iretq-path

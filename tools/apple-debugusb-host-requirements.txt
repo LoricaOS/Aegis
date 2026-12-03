@@ -1,0 +1,2 @@
+# Optional host-only dependency. Install only in a workspace-owned venv.
+PyUSB==1.3.1 --hash=sha256:bf9b754557af4717fe80c2b07cc2b923a9151f5c08d17bdb5345dac09d6a0430

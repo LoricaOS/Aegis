@@ -1,0 +1,22 @@
+# One boot, every gate: shared init, owned memory, timer, scheduler, EL0,
+# init ABI, RAM rootfs, real vigil and the batched process lifecycle suite.
+# The lesson from the per-profile builds is that the dispatch is already
+# cumulative; what this profile adds is a single QR that reports every gate
+# that ran (s_* fields) instead of only the deepest one.
+APPLE_BUILD = build/applesweep
+APPLE_SWEEP = 1
+APPLE_SUITE = 1
+APPLE_VIGIL = 1
+USER_DIR = build/applesweep
+KERNEL_TEST = test/apple_sweep_kernel_test.py
+include Makefile.applerootfs
+include tools/apple-suite.mk
+kernel-layout: suite-layout
+
+.PHONY: sweep-host-checks
+check: sweep-host-checks
+sweep-host-checks:
+	python3 -B test/apple_sweep_state_test.py
+	python3 -B test/apple_suite_state_test.py
+	python3 -B test/scheduler_first_entry_test.py
+	python3 -B test/proc_startup_test.py

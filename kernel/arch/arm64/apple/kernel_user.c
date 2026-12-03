@@ -14,6 +14,24 @@
 #include "vmm.h"
 #include "arch_vmm.h"
 #include "../../../limits.h"
+#ifdef APPLE_INIT_CHECKPOINT
+#include "kernel_handoff.h"
+#include "startup.h"
+#include "random.h"
+static uint8_t boot_seed[128];
+static uint64_t seed_bytes, initial_sp;
+void apple_init_prepare(const struct apple_kernel_handoff *h)
+{
+    if (h->seed_bytes != 64 && h->seed_bytes != 128) return;
+    seed_bytes = h->seed_bytes;
+    for (unsigned i = 0; i < seed_bytes; i++) boot_seed[i] = h->seed[i];
+    volatile uint8_t *wipe = (volatile uint8_t *)h->seed;
+    for (unsigned i = 0; i < sizeof(h->seed); i++) wipe[i] = 0;
+    __asm__ volatile("dsb sy" ::: "memory");
+    for (unsigned i = 0; i < sizeof(h->seed); i++)
+        if (wipe[i]) seed_bytes = 0;
+}
+#endif
 
 extern const uint8_t apple_user_elf[], apple_user_elf_end[];
 extern volatile uint64_t apple_kernel_atomic_report[4];
@@ -22,6 +40,9 @@ static aegis_process_t *subject;
 #define USER_TOP AEGIS_USER_STACK_TOP
 #define USER_STACK (USER_TOP - 4096)
 #define KERNEL_TEST 0xffffffff80200000ULL
+#ifndef APPLE_INIT_CHECKPOINT
+#define initial_sp USER_TOP
+#endif
 
 static void report(const char *phase)
 {
@@ -48,7 +69,11 @@ static __attribute__((noreturn)) void stop(uint64_t reason)
     apple_user_report.free = pmm_free_pages();
     probe_puts(reason ? "AEGIS - EL0 CHECKPOINT FAILED\n" : "AEGIS - EL0 CHECKPOINT PASSED\n");
     probe_puts("HALTED - NO ROOTFS OR USER TIMER PREEMPTION\n");
+#ifdef APPLE_INIT_CHECKPOINT
+    report(reason ? "init-failed" : "init-complete");
+#else
     report(reason ? "user-failed" : "user-complete");
+#endif
     apple_user_report.stage = reason ? 255 : 3;
     for (;;) __asm__ volatile("wfe");
 }
@@ -65,7 +90,7 @@ static void context(cpu_state_t *s, uint64_t esr)
         frame < (uintptr_t)subject->task.stack_base ||
         frame > subject->task.kernel_stack_top - sizeof(*s) ||
         (s->spsr & 15) || (s->spsr & 0x3c0) != 0x3c0 ||
-        s->sp_el0 != USER_TOP - 512) stop(2);
+        s->sp_el0 != initial_sp - 512) stop(2);
     for (unsigned i = 0; i < CAP_TABLE_SIZE; i++)
         if (subject->caps[i].kind || subject->caps[i].rights) stop(3);
     apple_user_report.entered = 1;
@@ -89,7 +114,7 @@ int apple_user_exception(cpu_state_t *s, uint64_t esr)
     if (ec == 0x15) {
         if (step >= 5 || s->elr != pcs[step] + 4 || s->x[8] != calls[step] ||
             (esr & 0xffff)) stop(4);
-        if (step == 2 && s->x[0] != USER_TOP - 512) stop(5);
+        if (step == 2 && s->x[0] != initial_sp - 512) stop(5);
         if (step == 3 && s->x[0] != KERNEL_TEST) stop(5);
         if (step == 4 && (s->x[0] != 2 || s->x[1] != 1 || s->x[2])) stop(5);
         return 0; /* real syscall_dispatch and normal signal-return path */
@@ -106,7 +131,7 @@ int apple_user_exception(cpu_state_t *s, uint64_t esr)
         apple_user_report.text_deny = 1;
         s->elr += 4;
     } else if (step == 7 && ec == 0x20 && dfsc >= 0xc && dfsc <= 0xf &&
-               s->elr == USER_TOP - 16 && apple_user_report.far == USER_TOP - 16 &&
+               s->elr == initial_sp - 16 && apple_user_report.far == initial_sp - 16 &&
                s->x[30] == APPLE_USER_USER_NX_RESUME) {
         apple_user_report.nx_deny = 1;
         s->elr = APPLE_USER_USER_NX_RESUME;
@@ -146,6 +171,22 @@ void apple_user_run(void)
     cpacr |= 3ULL << 20;
     __asm__ volatile("msr cpacr_el1, %0\nisb" : : "r"(cpacr) : "memory");
     apple_user_report.cpacr = cpacr;
+#ifdef APPLE_INIT_CHECKPOINT
+    apple_qr_init[0] = seed_bytes;
+    if (!seed_bytes) stop(11);
+    random_init();
+    if (random_seed_boot(boot_seed, seed_bytes) || !random_is_ready()) stop(11);
+    volatile uint8_t *wipe = boot_seed;
+    for (unsigned i = 0; i < sizeof(boot_seed); i++) wipe[i] = 0;
+    for (unsigned i = 0; i < sizeof(boot_seed); i++)
+        if (wipe[i]) stop(11);
+    apple_qr_init[1] = 1;
+    apple_qr_init[2] = 1;
+#endif
+#ifdef APPLE_ROOTFS_CHECKPOINT
+    extern void apple_rootfs_run(void) __attribute__((noreturn));
+    apple_rootfs_run(); /* no process creation or init grants in this profile */
+#endif
     report("user-before-elf");
     sched_init();
     subject = kva_alloc_pages((sizeof(*subject) + 4095) / 4096);
@@ -163,6 +204,11 @@ void apple_user_run(void)
     vmm_map_user_page(subject->pml4_phys, USER_STACK, pa,
                      VMM_FLAG_USER | VMM_FLAG_WRITABLE | VMM_FLAG_NX);
     if (vma_insert(subject, USER_STACK, 4096, 3, VMA_STACK)) stop(9);
+#ifdef APPLE_INIT_CHECKPOINT
+    if (proc_initial_stack(subject->pml4_phys, &loaded, 0, USER_STACK, USER_TOP, &initial_sp))
+        stop(12);
+    apple_qr_init[3] = 1;
+#endif
     uint8_t *region = kva_alloc_pages(AEGIS_STACK_PAGES + 1);
     if (!region) stop(9);
     pa = kva_page_phys(region);
@@ -185,7 +231,7 @@ void apple_user_run(void)
      * masked for this first EL0 gate. No new entry trampoline or syscall ABI. */
     _Static_assert(ARCH_CTX_SLOTS == 12, "ARM64 context frame changed");
     uint64_t *sp = (uint64_t *)(uintptr_t)subject->task.kernel_stack_top - 4;
-    sp[0] = 0x3c0; sp[1] = loaded.entry; sp[2] = USER_TOP; sp[3] = subject->pml4_phys;
+    sp[0] = 0x3c0; sp[1] = loaded.entry; sp[2] = initial_sp; sp[3] = subject->pml4_phys;
     sp -= ARCH_CTX_SLOTS;
     __builtin_memset(sp, 0, ARCH_CTX_SLOTS * sizeof(*sp));
     sp[1] = (uintptr_t)proc_enter_user;

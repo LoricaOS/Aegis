@@ -1,0 +1,16 @@
+# Batched real-vigil diagnostics and RAM-only process lifecycle qualification.
+APPLE_BUILD = build/applesuite
+APPLE_SUITE = 1
+APPLE_VIGIL = 1
+USER_DIR = build/applesuite
+KERNEL_TEST = test/apple_suite_kernel_test.py
+include Makefile.applerootfs
+include tools/apple-suite.mk
+kernel-layout: suite-layout
+
+.PHONY: suite-host-checks
+check: suite-host-checks
+suite-host-checks:
+	python3 -B test/apple_suite_state_test.py
+	python3 -B test/scheduler_first_entry_test.py
+	python3 -B test/proc_startup_test.py

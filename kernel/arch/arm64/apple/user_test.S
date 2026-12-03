@@ -11,6 +11,58 @@ _start:
     mov x1, sp
     tst x1, #15
     b.ne user_fail
+#ifdef APPLE_INIT_CHECKPOINT
+    /* Shared init ABI, not a private fixed-SP entry: argc/argv/envp and
+     * every required static-ELF auxv key/value must be consumable at EL0. */
+    ldr x0, [sp]
+    cmp x0, #1
+    b.ne user_fail
+    ldr x1, [sp, #8]
+    ldrb w0, [x1]
+    cmp w0, #'-'
+    b.ne user_fail
+    ldrb w0, [x1, #5]
+    cbnz w0, user_fail
+    ldr x0, [sp, #16]
+    ldr x1, [sp, #24]
+    orr x0, x0, x1
+    cbnz x0, user_fail
+    add x1, sp, #32
+.macro aux key, value
+    ldp x2, x3, [x1], #16
+    cmp x2, #\key
+    b.ne user_fail
+    ldr x4, =\value
+    cmp x3, x4
+    b.ne user_fail
+.endm
+    aux 3, 0x400040
+    aux 4, 56
+    aux 5, 1
+    aux 6, 4096
+    aux 7, 0
+    adr x5, _start
+    ldp x2, x3, [x1], #16
+    cmp x2, #9
+    b.ne user_fail
+    cmp x3, x5
+    b.ne user_fail
+    aux 11, 0
+    aux 12, 0
+    aux 13, 0
+    aux 14, 0
+    aux 23, 0
+    ldp x2, x3, [x1], #16
+    cmp x2, #25
+    b.ne user_fail
+    mov x4, sp
+    cmp x3, x4
+    b.lo user_fail
+    ldp x5, x6, [x3]           /* actual AT_RANDOM bytes, never exported */
+    ldp x2, x3, [x1]
+    orr x2, x2, x3
+    cbnz x2, user_fail
+#endif
     sub sp, sp, #512
     mov x19, sp
     mov x8, #172

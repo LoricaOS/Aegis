@@ -26,6 +26,51 @@ A subsequent **native `user-complete` checkpoint** ran a capless ELF at EL0,
 completed five real syscalls and verified kernel/RX/NX, capability and bad-pointer
 denials. See `apple-silicon-userspace.md` for the native record and session handoff.
 Arbitrary kernel preemption, SMP, libc/init and RAM-rootfs boot remain unqualified.
+A subsequent **native `init-complete` checkpoint** consumed a 64-byte firmware
+seed, wiped its owned raw copies, and validated the shared PID-1 startup ABI
+and all prior EL0 isolation checks. See `apple-silicon-init-startup.md` for
+the native record, loader-trust assumption and original-memory erasure limit.
+A subsequent **native `rootfs-complete` checkpoint** mounted the real 64 MiB
+LoricaOS RAM filesystem, verified vigil/version files and RAM writes, and left
+63.2 MiB free in a loader-owned 128 MiB arena. See `apple-silicon-rootfs.md`.
+A subsequent **native `vigil-complete` checkpoint** loaded the real static-musl
+vigil through normal init creation, reached `main` as PID 1 and completed its
+profiler write with exactly seven normal bootstrap capabilities. See
+`apple-silicon-vigil.md`. Services, input and an interactive OS boot remain
+unqualified; the checkpoint deliberately halted at that first main-entry write.
+A subsequent **native `bootstrap-complete` checkpoint** completed 16 real-init
+syscalls through hostname setup, command-line discovery and text-mode logging;
+see `apple-silicon-bootstrap.md`. It stops before diagnostics, account setup,
+children or input.
+A subsequent **native `suite-complete` checkpoint** passed all ten batched
+RAM-only real-init/process cases, with 101 entered syscalls and six children
+created and reaped;
+see `apple-silicon-process-suite.md`. It combines diagnostics with capability
+denials, RAM-file operations, fork/COW, exec, exit and wait/reaping, retaining
+multiple contained failures in one report. Actual account setup, services,
+hardware input and an interactive native OS remain unqualified.
+A subsequent **native timed-blocking/EL0-preemption/lifecycle pass** completed
+all twelve cases, 376 syscall entries and eight child reaps, with matched native
+timing QRs; see `apple-silicon-runtime.md`. It adds no device input or service
+startup. The recorded cache-off bring-up baseline is not production performance,
+and QEMU timings remain accounting checks only.
+A controlled I-cache-on version of that same workload passed all twelve cases
+natively; see `apple-silicon-icache.md`. The pilot timings show no material
+speedup. Both native baselines remain frozen; shared cache/VM policy is unchanged.
+A software-PTY and real `stsh -c` batch passed natively as profile 18; see
+`apple-silicon-shell.md`. It tests raw PTY byte flow, commands, pipelines and
+RAM-file redirection, with software-only standard streams. All fourteen cases
+passed and all seventeen children were reaped. Physical input and interactive
+job control remain unqualified.
+A RAM-fed interactive shell batch passed natively as profile 19; see
+`apple-silicon-interactive.md`. All fifteen cases passed and all twenty-two
+children were reaped, including editor, foreground-command, EOF and terminal
+restoration checks. Physical input remains a separate, unimplemented backend.
+The source-only input/transport investigation recommends a bounded
+firmware-backed DebugUSB/DockChannel prototype before full USB or internal
+keyboard bring-up; see `apple-silicon-input-transport.md`. That route is not
+yet implemented or hardware-qualified, and requires separate carrier/host
+admission rather than reusing the current CDC connection after handoff.
 Do not put the QEMU ISO or Pi 5 native image into the Mac's boot path and
 expect it to work.
 

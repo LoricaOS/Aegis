@@ -14,6 +14,7 @@ PREFIX = r'''
 #include "kernel/arch/arm64/apple/kernel_user.h"
 #include "build/appleuser/apple_user_layout.h"
 #define USER_TOP 0x7fffffff000ULL
+#define initial_sp USER_TOP
 #define KERNEL_TEST 0xffffffff80200000ULL
 #define CAP_TABLE_SIZE 64
 typedef struct { unsigned kind, rights; } cap_slot_t;

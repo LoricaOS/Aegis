@@ -1494,8 +1494,15 @@ sched_start(void)
         panic_halt("[SCHED] FAIL: sched_start called with no tasks");
     }
 
-    s_sched_ready = 1;  /* guard: sched_tick now safe to context-switch */
+    /* First entry must obey the same policy transition as every later pick.
+     * Fair executing tasks are NOT queued. Leaving first queued let its first
+     * blocking wait select itself ahead of a runnable child; without an idle
+     * task that panicked, and with one it needlessly stalled until a tick. */
+    irqflags_t fl = spin_lock_irqsave(&sched_lock);
+    sched_take_locked(first); /* RR deliberately retains its circular run list */
     first->on_cpu = (int)percpu_self()->cpu_id;  /* BSP claims the first task */
+    s_sched_ready = 1;  /* guard: sched_tick now safe to context-switch */
+    spin_unlock_irqrestore(&sched_lock, fl);
     printk("[SCHED] OK: %s scheduler started, %u tasks\n",
            sched_policy_name(), s_task_count);
 

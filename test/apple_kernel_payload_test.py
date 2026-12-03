@@ -22,7 +22,7 @@ revision = subprocess.check_output(
     ["git", "-C", str(monitor), "rev-parse", "HEAD"], text=True).strip()
 assert revision == "ba130ffbeeadaa35215ed88b07ebcee3199d0be7"
 manifest = json.loads((args.run / "manifest.json").read_bytes())
-assert manifest["kernel_encoding"] == "gzip" and manifest["diagnostic_version"] in (5, 6, 7, 8, 9, 10)
+assert manifest["kernel_encoding"] == "gzip" and manifest["diagnostic_version"] in (5, 6, 7, 8, 9, 10, 11, 12, 13)
 payload = (args.run / "payload.bin").read_bytes()
 assert hashlib.sha256(payload).hexdigest() == manifest["payload_sha256"]
 offset = sum(source["bytes"] for source in manifest["sources"][1:]) + len(manifest["config"].encode())

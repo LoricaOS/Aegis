@@ -24,4 +24,19 @@ extern volatile uint64_t apple_qr_preempt[6] __attribute__((visibility("hidden")
 #ifdef APPLE_USER_CHECKPOINT
 extern volatile uint64_t apple_qr_user[12] __attribute__((visibility("hidden")));
 #endif
+#ifdef APPLE_INIT_CHECKPOINT
+extern volatile uint64_t apple_qr_init[4] __attribute__((visibility("hidden")));
+#endif
+#ifdef APPLE_ROOTFS_CHECKPOINT
+extern volatile uint64_t apple_qr_rootfs[10] __attribute__((visibility("hidden")));
+#endif
+#ifdef APPLE_VIGIL_CHECKPOINT
+extern volatile uint64_t apple_qr_vigil[12] __attribute__((visibility("hidden")));
+#endif
+#ifdef APPLE_SUITE_CHECKPOINT
+extern volatile uint64_t apple_qr_suite[12] __attribute__((visibility("hidden")));
+#endif
+#ifdef APPLE_RUNTIME_CHECKPOINT
+extern volatile uint64_t apple_qr_runtime[1] __attribute__((visibility("hidden")));
+#endif
 #endif

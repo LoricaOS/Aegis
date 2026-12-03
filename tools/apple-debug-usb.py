@@ -110,6 +110,7 @@ def run(args):
             "mode": "resident-monitor-transport-only", "proxyclient_revision": rev,
             "image_sha256": IMAGE_SHA256, "guest_ipa": hex(IPA),
             "guest_region_bytes": REGION, "firmware": "existing USB-debug entry; not replaced",
+            "reboot_after_pass": args.reboot_after_pass,
         }, indent=2) + "\n").encode())
         deadline = time.monotonic() + args.wait
         print(f"ARMED DEBUG: waiting {args.wait}s for Fedora USB-debug entry.", flush=True)
@@ -207,9 +208,12 @@ def run(args):
             raise ValueError("report changed after guest exit")
         p.nop()
         save("result.json", (json.dumps(validate_report(report), indent=2) + "\n").encode())
-        # Keep the guest region reserved until power-off; no reuse after failed
-        # or incompletely joined sessions. No retry, reset or fallback boot.
         print("PASS: USB message + RAM report + return to responsive m1n1 proxy.", flush=True)
+        # Reboot only after the guest has exited and its evidence is saved.
+        # The reboot RPC has no reply; this does not verify re-enumeration.
+        if args.reboot_after_pass:
+            print("Requesting one Mac reboot from the resident proxy.", flush=True)
+            p.reboot()
 
 
 if __name__ == "__main__":
@@ -219,6 +223,10 @@ if __name__ == "__main__":
     modes.add_argument("--arm", action="store_true")
     parser.add_argument("linux", type=Path)
     parser.add_argument("--wait", type=int, default=600)
+    parser.add_argument("--reboot-after-pass", action="store_true",
+                        help="request one Mac reboot after a successful native --arm run")
     args = parser.parse_args()
+    if args.reboot_after_pass and not args.arm:
+        parser.error("--reboot-after-pass requires --arm")
     os.umask(0o077)
     run(args)

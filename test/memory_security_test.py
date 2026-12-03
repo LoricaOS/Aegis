@@ -120,6 +120,12 @@ int main(void) {
     reset(ro | VMM_FLAG_COW, 1);
     assert(vmm_set_user_prot(4096, 0, rw) == 0);
     assert((decode(pages[4][0]) & (VMM_FLAG_COW | VMM_FLAG_WRITABLE)) == VMM_FLAG_WRITABLE);
+    /* Executable readonly pages are SHARED by COW fork, never copied into
+     * unsynchronized fresh instruction frames or made writable. */
+    reset(VMM_FLAG_PRESENT | VMM_FLAG_USER, 1);
+    assert(vmm_cow_user_pages(4096, 5 * 4096) == 0);
+    assert(ARCH_PTE_ADDR(child_pte) == 9 * 4096 && refs[9] == 2);
+    assert(!(decode(child_pte) & (VMM_FLAG_COW | VMM_FLAG_WRITABLE | VMM_FLAG_NX)));
     for (unsigned mode = 0; mode < 4; mode++) {
         uint64_t flags = mode == 0 ? ro : mode == 1 ? rw : mode == 2 ? rw | VMM_FLAG_SHARED_OWNED : rw | VMM_FLAG_SHARED;
         reset(flags, 1);

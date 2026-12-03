@@ -71,10 +71,82 @@ ifeq ($(APPLE_USER),1)
 ifneq ($(APPLE_SCHED),1)
 $(error APPLE_USER requires APPLE_SCHED=1)
 endif
-CFLAGS += -DAPPLE_USER_CHECKPOINT=1 -Ibuild/appleuser
+USER_DIR = $(if $(filter 1,$(APPLE_SWEEP)),build/applesweep,$(if $(filter 1,$(APPLE_INTERACTIVE)),build/appleinteractive,$(if $(filter 1,$(APPLE_SHELL)),build/appleshell,$(if $(filter 1,$(APPLE_ICACHE)),build/appleicache,$(if $(filter 1,$(APPLE_RUNTIME)),build/appleruntime,$(if $(filter 1,$(APPLE_SUITE)),build/applesuite,$(if $(filter 1,$(APPLE_BOOTSTRAP)),build/applebootstrap,$(if $(filter 1,$(APPLE_VIGIL)),build/applevigil,$(if $(filter 1,$(APPLE_ROOTFS)),build/applerootfs,$(if $(filter 1,$(APPLE_INIT)),build/appleinit,build/appleuser))))))))))
+CFLAGS += -DAPPLE_USER_CHECKPOINT=1 -I$(USER_DIR)
+ifeq ($(APPLE_INIT),1)
+CFLAGS += -DAPPLE_INIT_CHECKPOINT=1
+endif
+ifeq ($(APPLE_ROOTFS),1)
+ifneq ($(APPLE_INIT),1)
+$(error APPLE_ROOTFS requires APPLE_INIT=1)
+endif
+CFLAGS += -DAPPLE_ROOTFS_CHECKPOINT=1
+$(BUILD)/arch/arm64/apple/kernel_rootfs.o: $(USER_DIR)/rootfs_layout.h
+endif
+ifeq ($(APPLE_NATIVE_BOOT),1)
+ifneq ($(APPLE_MEMORY),1)
+$(error APPLE_NATIVE_BOOT requires APPLE_MEMORY=1)
+endif
+ifneq ($(APPLE_ROOTFS),1)
+$(error APPLE_NATIVE_BOOT requires APPLE_ROOTFS=1)
+endif
+# Real boot rather than a checkpoint: the kernel falls through into the shared
+# PMM/VMM/KVA path, mounts the handoff rootfs module and spawns init.
+CFLAGS += -DAPPLE_NATIVE_BOOT=1
+endif
+ifeq ($(APPLE_VIGIL),1)
+ifneq ($(APPLE_ROOTFS),1)
+$(error APPLE_VIGIL requires APPLE_ROOTFS=1)
+endif
+CFLAGS += -DAPPLE_VIGIL_CHECKPOINT=1
+endif
+ifeq ($(APPLE_BOOTSTRAP),1)
+ifneq ($(APPLE_VIGIL),1)
+$(error APPLE_BOOTSTRAP requires APPLE_VIGIL=1)
+endif
+CFLAGS += -DAPPLE_BOOTSTRAP_CHECKPOINT=1
+endif
+ifeq ($(APPLE_SUITE),1)
+ifneq ($(APPLE_VIGIL),1)
+$(error APPLE_SUITE requires APPLE_VIGIL=1)
+endif
+CFLAGS += -DAPPLE_SUITE_CHECKPOINT=1
+include tools/apple-suite.mk
+$(BUILD)/arch/arm64/apple/suite_blob.o: $(USER_DIR)/suite_layout.h
+endif
+ifeq ($(APPLE_SWEEP),1)
+ifneq ($(APPLE_SUITE),1)
+$(error APPLE_SWEEP requires APPLE_SUITE=1)
+endif
+CFLAGS += -DAPPLE_SWEEP_CHECKPOINT=1
+endif
+ifeq ($(APPLE_RUNTIME),1)
+ifneq ($(APPLE_SUITE),1)
+$(error APPLE_RUNTIME requires APPLE_SUITE=1)
+endif
+CFLAGS += -DAPPLE_RUNTIME_CHECKPOINT=1
+endif
+ifeq ($(APPLE_ICACHE),1)
+ifneq ($(APPLE_RUNTIME),1)
+$(error APPLE_ICACHE requires APPLE_RUNTIME=1)
+endif
+CFLAGS += -DAPPLE_ICACHE_CHECKPOINT=1
+endif
+ifeq ($(APPLE_SHELL),1)
+ifneq ($(APPLE_ICACHE),1)
+$(error APPLE_SHELL requires APPLE_ICACHE=1)
+endif
+CFLAGS += -DAPPLE_SHELL_CHECKPOINT=1
+endif
+ifeq ($(APPLE_INTERACTIVE),1)
+ifneq ($(APPLE_SHELL),1)
+$(error APPLE_INTERACTIVE requires APPLE_SHELL=1)
+endif
+CFLAGS += -DAPPLE_INTERACTIVE_CHECKPOINT=1
+endif
 include tools/apple-user.mk
-$(BUILD)/arch/arm64/apple/kernel_user.o: build/appleuser/apple_user_layout.h
-$(BUILD)/arch/arm64/apple/user_blob.o: build/appleuser/user.elf
+$(BUILD)/arch/arm64/apple/kernel_user.o: $(USER_DIR)/apple_user_layout.h
+$(BUILD)/arch/arm64/apple/user_blob.o: $(USER_DIR)/user.elf
 endif
 LDFLAGS = -T tools/linker-applekernel.ld -nostdlib
 include tools/apple-qr.mk
@@ -165,7 +237,7 @@ SHARED_SRCS = \
     kernel/syscall/sys_random.c \
     kernel/syscall/sys_disk.c kernel/syscall/futex.c \
     kernel/syscall/fd_waitq.c kernel/syscall/uaccess_check.c \
-    kernel/proc/proc.c kernel/proc/elf.c \
+    kernel/proc/proc.c kernel/proc/elf.c kernel/proc/startup.c \
     kernel/arch/arm64/main.c
 
 ifeq ($(APPLE_CHECKPOINT),1)
@@ -191,6 +263,20 @@ endif
 ifeq ($(APPLE_USER),1)
 ARCH_SRCS += kernel/arch/arm64/apple/kernel_user.c
 ARCH_ASMS += kernel/arch/arm64/apple/user_blob.S
+endif
+ifeq ($(APPLE_ROOTFS),1)
+ARCH_SRCS += kernel/arch/arm64/apple/kernel_rootfs.c
+endif
+ifeq ($(APPLE_VIGIL),1)
+ARCH_SRCS += kernel/arch/arm64/apple/kernel_vigil.c
+endif
+ifeq ($(APPLE_SUITE),1)
+ARCH_SRCS += kernel/arch/arm64/apple/kernel_suite.c
+ARCH_ASMS += kernel/arch/arm64/apple/suite_blob.S
+endif
+ifeq ($(APPLE_RUNTIME),1)
+ARCH_SRCS += kernel/arch/arm64/apple/kernel_runtime.c
+ARCH_ASMS += kernel/arch/arm64/apple/runtime_idle.S
 endif
 endif
 

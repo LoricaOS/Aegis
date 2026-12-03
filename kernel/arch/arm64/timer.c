@@ -24,7 +24,7 @@
  * may access it and zeros CNTVOFF. QEMU virt / Limine keep the virtual timer,
  * which works at EL1 on that path. The PPI number is mirrored in gic_v2.c
  * (enable) and traps.c (dispatch) under the same guard. */
-#if defined(AEGIS_BOOT_NATIVE) || defined(APPLE_PREEMPT_CHECKPOINT)
+#if defined(AEGIS_BOOT_NATIVE) || defined(APPLE_PREEMPT_CHECKPOINT) || defined(APPLE_RUNTIME_CHECKPOINT) || defined(APPLE_NATIVE_BOOT)
 #define TMR_CTL_EL0   "cntp_ctl_el0"
 #define TMR_CVAL_EL0  "cntp_cval_el0"
 #define TMR_CT_EL0    "cntpct_el0"
@@ -73,7 +73,7 @@ timer_init(void)
     rearm();
     __asm__ volatile("msr " TMR_CTL_EL0 ", %0" : : "r"(1UL));  /* enable, unmasked */
     /* The timer PPI is enabled per-core in gic_cpu_init. */
-#ifdef AEGIS_BOOT_NATIVE
+#if defined(AEGIS_BOOT_NATIVE) || defined(APPLE_NATIVE_BOOT)
     printk("[PIT] OK: timer at 100 Hz (physical, PPI 30)\n");
 #else
     printk("[PIT] OK: timer at 100 Hz (virtual, PPI 27)\n");

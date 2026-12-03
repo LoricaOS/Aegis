@@ -15,6 +15,7 @@
 #include "tty.h"
 #include "arch.h"
 #include "random.h"
+#include "startup.h"
 #include "vma.h"
 #include "printk.h"
 
@@ -554,7 +555,7 @@ reload_binary:
             vmm_map_user_page(proc->pml4_phys,
                               USER_STACK_BASE_EXEC + pn * 4096ULL, phys,
                               VMM_FLAG_PRESENT | VMM_FLAG_USER |
-                              VMM_FLAG_WRITABLE);
+                              VMM_FLAG_WRITABLE | VMM_FLAG_NX);
         }
     }
 
@@ -639,10 +640,8 @@ reload_binary:
     uint64_t table_qwords = (uint64_t)(argc2) + (uint64_t)envc + 3 + auxv_qwords;
     uint64_t table_bytes  = table_qwords * 8ULL;
 
-    /* Ensure RSP % 16 == 8 on entry to _start */
-    sp_va -= table_bytes;
-    if ((sp_va % 16) != 8)
-        sp_va -= 8;
+    /* Apply the same architecture entry rule as initial init and spawn. */
+    sp_va = proc_stack_pointer(sp_va - table_bytes);
     if (sp_va < USER_STACK_BASE_EXEC)
         { sched_exit(); __builtin_unreachable(); }  /* E2BIG — past PNR */
 
@@ -1054,7 +1053,7 @@ sys_spawn(uint64_t path_uptr, uint64_t argv_uptr,
             vmm_zero_page(phys);
             vmm_map_user_page(child->pml4_phys,
                               USER_STACK_BASE_EXEC + pn * 4096ULL, phys,
-                              VMM_FLAG_PRESENT | VMM_FLAG_USER | VMM_FLAG_WRITABLE);
+                              VMM_FLAG_PRESENT | VMM_FLAG_USER | VMM_FLAG_WRITABLE | VMM_FLAG_NX);
         }
     }
 
@@ -1123,8 +1122,7 @@ sys_spawn(uint64_t path_uptr, uint64_t argv_uptr,
         if (sp_va < table_bytes + 8ULL ||
             sp_va - table_bytes - 8ULL < USER_STACK_BASE_EXEC)
             { result = SYS_ERR(E2BIG); goto fail_child; }
-        sp_va -= table_bytes;
-        if ((sp_va % 16) != 8) sp_va -= 8;
+        sp_va = proc_stack_pointer(sp_va - table_bytes);
 
         uint64_t wp = sp_va;
         vmm_write_user_u64(child->pml4_phys, wp, (uint64_t)argc); wp += 8;

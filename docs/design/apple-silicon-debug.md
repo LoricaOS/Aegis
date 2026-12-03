@@ -93,6 +93,14 @@ boot the existing Fedora debug entry using the left USB-C port nearest
 MagSafe. Do not confuse this path with DH. No automatic fallback or native
 chainload follows this experiment.
 
+With `--arm --reboot-after-pass`, the host requests one reboot only after the
+guest has exited, the proxy has answered a fresh nop, and all pass evidence
+has been saved. The request has no reply: verify the Mac re-enumerates back
+into the Fedora USB-debug entry before treating remote reboot as qualified.
+This option is off by default and does not retry, re-arm, or reboot on a
+failed run. It cannot recover a hung monitor or a standalone kernel that has
+taken over the machine and disconnected the proxy.
+
 ## Native evidence
 
 Run `build/appledebug/usb-20261113T032854Z-85566` passed on the owner's

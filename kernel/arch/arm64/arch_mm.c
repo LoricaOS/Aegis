@@ -154,6 +154,23 @@ arch_native_set_fb(uint64_t addr, uint32_t w, uint32_t h, uint32_t pitch)
     }
 }
 
+/* arch_set_module / arch_set_dtb_phys — publish what a native (non-Limine)
+ * loader handed over. The Apple bridge passes its rootfs and DTB through the
+ * handoff structure rather than an aegis_bootinfo_t, so the shared boot path
+ * needs these instead of arch_mm_ingest() filling them in. */
+void
+arch_set_module(uint64_t phys, uint64_t size)
+{
+    s_module_phys = phys;
+    s_module_size = size;
+}
+
+void
+arch_set_dtb_phys(uint64_t phys)
+{
+    s_dtb_phys = phys;
+}
+
 int
 arch_get_module(uint64_t *phys_out, uint64_t *size_out)
 {

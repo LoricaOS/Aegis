@@ -30,6 +30,24 @@
  * No-op (silent) if no framebuffer was provided by GRUB. */
 void fb_init(void);
 
+/* fb_pixels — the framebuffer as fb_init() mapped it (Device/WC KVA), or
+ * NULL when no framebuffer is active. Direct pixel writers share this mapping
+ * rather than aliasing the same physical pages with other attributes. */
+void *fb_pixels(void);
+
+/* fb_set_pixel_format — tell the console the frame's channel layout before
+ * fb_init() draws anything. Pass non-zero for x2r10g10b10 (10-10-10-2), zero
+ * for 32-bit BGRA/XRGB8888. A BGRA foreground written into a 10-bit frame is
+ * not white: blue and green saturate while red lands at 15/1023. Defaults to
+ * BGRA, which is what every non-Apple target provides. */
+void fb_set_pixel_format(int rgb2101010);
+
+/* fb_set_text_scale — draw each 8x16 cell as a (8*scale)x(16*scale) block,
+ * so a high-density panel keeps a readable character size. Call before
+ * fb_init() to have the grid sized for it; calling later re-grids and clears
+ * the console. Default 1 (unchanged cell size for existing targets). */
+void fb_set_text_scale(unsigned scale);
+
 /* fb_putchar — render one ASCII character to the framebuffer terminal.
  * IRQ/SMP-safe, serializes the complete cursor/parser/scroll transition.
  * No-op without a complete text cell, before init, or after compositor takeover.

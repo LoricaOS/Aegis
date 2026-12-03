@@ -10,4 +10,8 @@ extern volatile struct apple_user_report apple_user_report;
 void apple_user_run(void) __attribute__((noreturn));
 int apple_user_exception(cpu_state_t *s, uint64_t esr);
 void apple_user_syscall_result(cpu_state_t *s);
+#ifdef APPLE_INIT_CHECKPOINT
+struct apple_kernel_handoff;
+void apple_init_prepare(const struct apple_kernel_handoff *h);
+#endif
 #endif

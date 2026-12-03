@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def function(source, name):
-    match = re.search(r"\b(?:static\s+)?(?:void|int)\s+" + name + r"\s*\(", source)
+    match = re.search(r"\b(?:static\s+)?(?:inline\s+)?(?:void|int|uint64_t|uint8_t)\s+" + name + r"\s*\(", source)
     assert match, name
     begin = source.index("{", match.start())
     depth, end = 1, begin + 1

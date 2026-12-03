@@ -41,6 +41,9 @@
 #include <stdint.h>
 #ifdef AEGIS_APPLE_CHECKPOINT
 #include "apple/qr_report.h"
+#ifdef APPLE_NATIVE_BOOT
+#include "probe_console.h"   /* hand panel text to the console driver */
+#endif
 extern volatile uint64_t apple_kernel_atomic_report[4];
 #endif
 
@@ -132,6 +135,12 @@ void native_watchdog_tick(void) { }
 /* (g_cow_fork / g_lazyfile / g_perfbench_mm are defined in
  * sys_process.c / sys_memory.c — shared, default-ON like x86.) */
 
+#ifdef APPLE_NATIVE_BOOT
+#define BOOTSTEP(n) printk("[BOOT] step %d\n", n)
+#else
+#define BOOTSTEP(n) do { } while (0)
+#endif
+
 static void
 task_idle(void)
 {
@@ -179,8 +188,12 @@ kernel_main_arm64(void)
         for (;;) __asm__ volatile("wfe");
     }
     cap_init();
+#ifndef APPLE_NATIVE_BOOT
     extern void apple_kernel_checkpoint(void) __attribute__((noreturn));
     apple_kernel_checkpoint();
+#endif
+    /* APPLE_NATIVE_BOOT: fall through into the shared boot below, which does
+     * the real PMM/VMM/KVA bring-up, mounts the rootfs module and spawns init. */
 #endif
 
     {
@@ -193,6 +206,7 @@ kernel_main_arm64(void)
 
     fdt_init();               /* capture DTB now — HHDM dies at vmm_init */
     arch_mm_populate_regions_from_dtb();  /* no-op if Limine gave us usable[] already */
+    BOOTSTEP(1);
 
 #if defined(AEGIS_BOOT_NATIVE) && defined(AEGIS_NATIVE_TEST_STOP) && AEGIS_NATIVE_TEST_STOP <= 1
     /* TEMPORARY (native-boot bring-up, one-subsystem-per-flash discipline
@@ -207,6 +221,7 @@ kernel_main_arm64(void)
 #endif
 
     pmm_init();
+    BOOTSTEP(2);
 
 #if defined(AEGIS_BOOT_NATIVE) && defined(AEGIS_NATIVE_TEST_STOP) && AEGIS_NATIVE_TEST_STOP <= 2
     /* DIAGNOSTIC (temporary): vmm_init's first pmm_alloc_page() reported
@@ -227,6 +242,7 @@ kernel_main_arm64(void)
 #endif
 
     vmm_init();               /* TTBR1 kernel tables + DMAP go live     */
+    BOOTSTEP(3);
     serial_set_base(arch_dmap(arch_mm_get_uart_phys()));  /* off the early idmap */
 
 #if defined(AEGIS_BOOT_NATIVE) && \
@@ -245,7 +261,9 @@ kernel_main_arm64(void)
     for (;;) { __asm__ volatile("wfi"); }
 #endif
     kva_init();
+    BOOTSTEP(4);
     pmm_init_late();
+    BOOTSTEP(5);
     pmm_set_alloc_high_pref(1);
     arch_set_master_pml4(vmm_get_master_pml4());
     uaccess_selftest();       /* [UACCESS] OK: EL1 fault fixup             */
@@ -289,6 +307,18 @@ kernel_main_arm64(void)
     rp1_init();               /* RP1 southbridge: domain-2 enum + CHIP_ID probe */
 #endif
     fb_init();                /* silent when no framebuffer provided */
+    BOOTSTEP(6);
+#ifdef APPLE_NATIVE_BOOT
+    /* A real boot: hand panel text to the console driver once it owns the
+     * framebuffer, and point the panel's own drawing (the QR) at the driver's
+     * mapping so only one aliases the frame. */
+    if (fb_available) {
+        probe_console_set_char_sink(fb_putchar);
+        void *fbpx = fb_pixels();
+        if (fbpx)
+            probe_console_rebase((uintptr_t)fbpx);
+    }
+#endif
     cap_init();
     gic_init();
     timer_init();
@@ -305,7 +335,9 @@ kernel_main_arm64(void)
 
     poll_sources_init();
     kbd_init();               /* PL011 RX console input                 */
-#ifdef AEGIS_BOOT_NATIVE
+#ifdef APPLE_NATIVE_BOOT
+    /* No GIC on Apple: nothing to route. */
+#elif defined(AEGIS_BOOT_NATIVE)
     gic_enable_spi(153);      /* Pi5 debug PL011 RX: DTB SPI 0x79 (+32) */
 #else
     gic_enable_spi(33);       /* QEMU virt PL011 UART0 interrupt        */
@@ -401,6 +433,7 @@ kernel_main_arm64(void)
     }
 
     vfs_init();
+    BOOTSTEP(7);
     console_init();
 
     /* Root filesystem: a boot-module ramdisk wins (live/test media); else
@@ -437,6 +470,7 @@ kernel_main_arm64(void)
 
     smp_start_aps();          /* PSCI CPU_ON secondary cores — [SMP] OK  */
     sched_init();
+    BOOTSTEP(8);
     sched_spawn_idle(task_idle);   /* BSP (cpu 0) idle                   */
     /* One idle task per online AP so each core has its own hlt fallback
      * (adopted by the AP in ap_c_entry once sched_start sets the ready
@@ -450,7 +484,39 @@ kernel_main_arm64(void)
      * interactive login (it did its job protecting the flaky nvme_init boot). */
     native_disable_watchdog();
 #endif
-    proc_spawn_init();        /* exec INIT_PATH (/bin/vigil, or /bin/sh on REPRO) */
+#ifdef APPLE_NATIVE_BOOT
+    /* /bin/vigil's spawn refuses to run on an unseeded pool (AT_RANDOM feeds
+     * the PID-1 ABI). On Apple the physical timer's FIQ is the only interrupt
+     * source -- there is no GIC, and no AIC driver yet -- so the timer is also
+     * the entropy source. Unmask FIQ and let it tick: 64 ticks make the pool
+     * ready (0.64 s at 100 Hz). Bounded, so a dead timer shows up as a
+     * reported timeout rather than a boot that hangs here. */
+    if (!random_is_ready()) {
+        printk("[RNG] waiting for timer-entropy ticks (platform has no other source)\n");
+        arch_enable_fiq();
+        uint64_t freq, start, now = 0;
+        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+        __asm__ volatile("mrs %0, cntpct_el0" : "=r"(start));
+        /* Spin, not WFI: with no interrupt controller a WFI with no pending
+         * interrupt would never return, and the deadline is what distinguishes
+         * "ticking" from "dead". */
+        do {
+            __asm__ volatile("yield");
+            __asm__ volatile("mrs %0, cntpct_el0" : "=r"(now));
+        } while (!random_is_ready() && now - start < 5 * freq);
+        arch_disable_irq();
+        if (random_is_ready())
+            printk("[RNG] OK: pool seeded from timer interrupts\n");
+        else {
+            uint64_t ctl, daif;
+            __asm__ volatile("mrs %0, cntp_ctl_el0" : "=r"(ctl));
+            __asm__ volatile("mrs %0, daif" : "=r"(daif));
+            printk("[RNG] WARN: pool still unseeded (cntp_ctl=0x%lx ista=%lu daif=0x%lx)\n",
+                   ctl, (ctl >> 2) & 1, daif);
+        }
+    }
+#endif
+    proc_spawn_init();        /* exec INIT_PATH (/bin/vigil, or /bin/sh on REPRO) */    BOOTSTEP(9);
 
 #if defined(AEGIS_BOOT_NATIVE) && defined(AEGIS_NATIVE_REPRO)
     /* Auto-repro (NATIVE_REPRO=1): INIT_PATH is /bin/sh, spawned above with

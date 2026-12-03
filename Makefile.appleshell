@@ -1,0 +1,11 @@
+# Software terminal + real stsh commands/pipes, with no physical input backend.
+APPLE_BUILD ?= build/appleshell
+APPLE_SHELL = 1
+USER_DIR ?= build/appleshell
+KERNEL_TEST ?= test/apple_shell_kernel_test.py
+include Makefile.appleicache
+
+.PHONY: shell-host-checks
+check: shell-host-checks
+shell-host-checks:
+	python3 -B test/apple_shell_state_test.py

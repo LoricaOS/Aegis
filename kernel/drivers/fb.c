@@ -329,8 +329,53 @@ static char s_esc_buf[16];
 static int  s_esc_len   = 0;
 static int  s_esc_overflow = 0; /* discard, never execute a truncated sequence */
 
-#define FB_FG  0x00FFFFFFu
-#define FB_BG  0x00000000u
+#define FB_FG_BGRA8888   0x00FFFFFFu   /* full-scale BGR in an XRGB8888 frame */
+#define FB_FG_XRGB2101010 0x3FFFFFFFu   /* full-scale RGB in an x2r10g10b10 frame */
+#define FB_BG             0x00000000u
+
+/* Foreground is format-dependent: a 32-bit BGRA value in a 10-10-10-2 frame
+ * puts blue and green at full scale and red at 15/1023, which draws dim
+ * cyan. The writer that owns the panel knows its pixel format and says so
+ * (fb_set_pixel_format); everything else keeps the BGRA default. */
+static uint32_t s_fg = FB_FG_BGRA8888;
+
+/* Integer text scale. A cell is 8x16 source pixels drawn as a
+ * (8*scale)x(16*scale) block, so a high-density panel can keep a readable
+ * character size instead of 378 columns of 6-point text. 1 is the size every
+ * existing target has always used. */
+static uint32_t s_scale = 1;
+
+#define FB_CELL_W (8u  * s_scale)
+#define FB_CELL_H (16u * s_scale)
+
+void
+fb_set_pixel_format(int rgb2101010)
+{
+    s_fg = rgb2101010 ? FB_FG_XRGB2101010 : FB_FG_BGRA8888;
+}
+
+static void _fb_clear_screen(void);
+
+void
+fb_set_text_scale(unsigned scale)
+{
+    /* Upper bound keeps a cell smaller than a modest panel and stops
+     * (8*scale) from overflowing the 32-bit pixel arithmetic below. */
+    if (scale < 1) scale = 1;
+    if (scale > 16) scale = 16;
+    if (scale == s_scale)
+        return;
+    s_scale = scale;
+    if (!fb_available)
+        return;     /* fb_init() sizes the grid from the current scale */
+    /* Re-grid a live console. Callers do this before printing anything, so a
+     * clear here only discards cells drawn at the old size. */
+    s_cols = s_fb_width  / FB_CELL_W;
+    s_rows = s_fb_height / FB_CELL_H;
+    if (!s_cols) s_cols = 1;
+    if (!s_rows) s_rows = 1;
+    _fb_clear_screen();
+}
 
 /* FB_MAX_WIDTH / FB_MAX_HEIGHT / FB_MAX_PITCH now live in fb.h so that the
  * boot-tag parser in kernel/arch/x86_64/arch_mm.c can sanitise the geometry
@@ -344,8 +389,9 @@ _fb_cell_base(uint32_t row, uint32_t col, uint64_t *base)
 {
     if (!s_fb_va || row >= s_rows || col >= s_cols)
         return 0;
-    *base = (uint64_t)row * 16u * s_pitch_px + (uint64_t)col * 8u;
-    return *base + 15u * (uint64_t)s_pitch_px + 8u <= s_fb_pixels;
+    *base = (uint64_t)row * FB_CELL_H * s_pitch_px + (uint64_t)col * FB_CELL_W;
+    return *base + (FB_CELL_H - 1u) * (uint64_t)s_pitch_px + FB_CELL_W
+           <= s_fb_pixels;
 }
 
 static void
@@ -356,10 +402,10 @@ _fb_draw_char(uint32_t row, uint32_t col, char c)
         return;
     const uint8_t *glyph = s_font + ((uint8_t)c) * 16u;
     uint32_t y, x;
-    for (y = 0; y < 16u; y++) {
-        uint8_t bits = glyph[y];
-        for (x = 0; x < 8u; x++) {
-            uint32_t color = (bits & (0x80u >> x)) ? FB_FG : FB_BG;
+    for (y = 0; y < FB_CELL_H; y++) {
+        uint8_t bits = glyph[y / s_scale];
+        for (x = 0; x < FB_CELL_W; x++) {
+            uint32_t color = (bits & (0x80u >> (x / s_scale))) ? s_fg : FB_BG;
             uint64_t idx  = base_px + y * s_pitch_px + x;
             if (s_shadow) s_shadow[idx] = color;
             s_fb_va[idx] = color;
@@ -372,7 +418,7 @@ _fb_scroll(void)
 {
     if (!s_rows || !s_cols)
         return;
-    uint64_t row_pixels = 16u * (uint64_t)s_pitch_px;
+    uint64_t row_pixels = FB_CELL_H * (uint64_t)s_pitch_px;
     uint64_t total      = (s_rows - 1u) * row_pixels;
 
     if (s_shadow) {
@@ -417,6 +463,7 @@ fb_init(void)
 {
     arch_fb_info_t info;
     uint32_t fb_pages;
+    uint64_t fb_off;
     uint8_t *region;
 
     if (!arch_get_fb_info(&info))
@@ -433,30 +480,45 @@ fb_init(void)
     if (info.width  == 0 || info.width  > FB_MAX_WIDTH  ||
         info.height == 0 || info.height > FB_MAX_HEIGHT ||
         info.pitch  == 0 || info.pitch  > FB_MAX_PITCH  ||
-        (info.pitch & 3u) != 0 ||
+        (info.pitch & 3u) != 0 || (info.addr & 3u) != 0 ||
         info.pitch < (uint64_t)info.width * 4u) {
         serial_write_string("[FB] WARN: implausible framebuffer geometry, "
                             "ignoring\n");
         return;
     }
 
+    /* A framebuffer base need not start on a page boundary (a firmware-
+     * described window can begin at any 4-byte-aligned address; the native
+     * Apple harness deliberately uses one). kva_map_mmio() maps whole pages
+     * from an aligned physical address and vmm_try_map_page() panics on a
+     * misaligned one, so map from the containing page and keep the in-page
+     * offset in the pixel pointer: the mapping is sized to cover the offset
+     * plus the full frame, and every later index stays pitch-relative. */
+    fb_off = info.addr & 0xFFFu;
+
     /* Compute the byte extent in 64-bit: info.pitch * info.height can
      * exceed UINT32_MAX for large modes, so the multiply must not be a
-     * 32-bit one. With the bounds above this maxes at 1 GiB. */
+     * 32-bit one. With the bounds above this maxes at 1 GiB + one page. */
     {
-        uint64_t fb_bytes = (uint64_t)info.pitch * (uint64_t)info.height;
+        uint64_t fb_bytes = (uint64_t)info.pitch * (uint64_t)info.height + fb_off;
         fb_pages = (uint32_t)((fb_bytes + 0xFFFu) / 0x1000u);
     }
-    region = (uint8_t *)kva_map_mmio(info.addr, fb_pages);
+    region = (uint8_t *)kva_map_mmio(info.addr - fb_off, fb_pages);
     if (!region) {
         serial_write_string("[FB] WARN: kva alloc failed\n");
         return;
     }
 
-    s_fb_va    = (volatile uint32_t *)region;
+    s_fb_va    = (volatile uint32_t *)(region + fb_off);
     s_pitch_px = info.pitch / 4u;
-    s_cols     = info.width  / 8u;
-    s_rows     = info.height / 16u;
+    s_cols     = info.width  / FB_CELL_W;
+    s_rows     = info.height / FB_CELL_H;
+    /* A scale too large for the panel would leave no cells at all. */
+    if (!s_cols || !s_rows) {
+        s_scale = 1;
+        s_cols  = info.width  / FB_CELL_W;
+        s_rows  = info.height / FB_CELL_H;
+    }
     s_fb_pixels = (uint64_t)s_pitch_px * info.height;
 
     /* Save physical info for sys_fb_map */
@@ -499,7 +561,21 @@ fb_init(void)
     }
 
     fb_available = 1;
-    printk("[FB] OK: %ux%ux%u\n", info.width, info.height, (uint32_t)info.bpp);
+    printk("[FB] OK: %ux%ux%u text %ux%u scale %u\n", info.width, info.height,
+           (uint32_t)info.bpp, s_cols, s_rows, s_scale);
+}
+
+/* fb_pixels — the framebuffer as fb_init() mapped it, or NULL when no
+ * framebuffer is active. A caller that must write pixels directly (the native
+ * Apple diagnostic panel draws an opaque QR box) uses this so it shares this
+ * driver's Device/WC mapping instead of keeping a second alias of the same
+ * physical pages with different memory attributes — which is unpredictable on
+ * arm64. The returned pointer has the same layout fb_init() validated: one
+ * 32-bit pixel per entry, s_fb_pitch/4 entries per scanline. */
+void *
+fb_pixels(void)
+{
+    return fb_available ? (void *)s_fb_va : (void *)0;
 }
 
 static void
@@ -507,7 +583,7 @@ _fb_clear_screen(void)
 {
     /* 64-bit extent: s_pitch_px * (s_rows*16) can exceed UINT32_MAX on
      * large modes; a wrapped 32-bit product would over- or under-clear. */
-    uint64_t total_px = (uint64_t)s_pitch_px * (uint64_t)s_rows * 16u;
+    uint64_t total_px = (uint64_t)s_pitch_px * (uint64_t)s_rows * FB_CELL_H;
     __builtin_memset((uint32_t *)s_fb_va, 0, total_px * sizeof(uint32_t));
     if (s_shadow)
         __builtin_memset(s_shadow, 0, total_px * sizeof(uint32_t));
@@ -588,12 +664,12 @@ _fb_draw_cursor(void)
     uint64_t base;
     if (!_fb_cell_base(s_row, s_col, &base))
         return;
-    /* Draw underline on last 2 scanlines of the cell */
-    for (uint32_t y = 14; y < 16; y++)
-        for (uint32_t x = 0; x < 8; x++) {
+    /* Draw underline on the last 2 (scaled) scanlines of the cell */
+    for (uint32_t y = FB_CELL_H - 2u * s_scale; y < FB_CELL_H; y++)
+        for (uint32_t x = 0; x < FB_CELL_W; x++) {
             uint64_t idx = base + y * s_pitch_px + x;
-            if (s_shadow) s_shadow[idx] = FB_FG;
-            s_fb_va[idx] = FB_FG;
+            if (s_shadow) s_shadow[idx] = s_fg;
+            s_fb_va[idx] = s_fg;
         }
     s_cursor_drawn = 1;
 }
@@ -607,8 +683,8 @@ _fb_erase_cursor(void)
     uint64_t base;
     if (!_fb_cell_base(s_row, s_col, &base))
         return;
-    for (uint32_t y = 14; y < 16; y++)
-        for (uint32_t x = 0; x < 8; x++) {
+    for (uint32_t y = FB_CELL_H - 2u * s_scale; y < FB_CELL_H; y++)
+        for (uint32_t x = 0; x < FB_CELL_W; x++) {
             uint64_t idx = base + y * s_pitch_px + x;
             if (s_shadow) s_shadow[idx] = FB_BG;
             s_fb_va[idx] = FB_BG;

@@ -128,6 +128,7 @@ static uint32_t sock_id_from_file(vfs_file_t *f) { (void)f; abort(); }
 static uint32_t unix_sock_id_from_file(vfs_file_t *f) { (void)f; abort(); }
 static sock_t *sock_get(uint32_t id) { (void)id; abort(); }
 static unix_sock_t *unix_sock_get(uint32_t id) { (void)id; abort(); }
+#define SIGWINCH 28
 static void signal_send_pgrp(uint32_t pgid, int sig) { (void)pgid; (void)sig; abort(); }
 static void signal_send_pid(uint32_t pid, int sig) { (void)pid; (void)sig; abort(); }
 static void kbd_set_tty_pgrp(uint32_t pgid) { (void)pgid; abort(); }

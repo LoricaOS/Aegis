@@ -17,6 +17,13 @@
  * user process is spawned. Prints [RNG] OK. */
 void random_init(void);
 
+/* Trusted bootloader seed only, after random_init and before userspace.
+ * Accept 64..128 bytes once; absorb the full input into the 256-bit key
+ * rather than collapsing it through the timing accumulator. Returns -EINVAL
+ * for invalid input or -EAGAIN before initialization/after prior consumption.
+ * This API does not establish provenance: the boot boundary must do that. */
+int random_seed_boot(const void *seed, size_t len);
+
 /* Mix additional entropy into the pool. Called from interrupt handlers
  * (keyboard, timer, network) to continuously gather timing jitter.
  * Safe to call from ISR context — no locks, no allocation. */

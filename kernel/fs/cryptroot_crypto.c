@@ -19,6 +19,14 @@ static void hm(const uint8_t*k,uint32_t kn,const uint8_t*m,uint32_t mn,uint8_t o
 void cryptroot_pbkdf2(const uint8_t*pw,uint32_t pn,const uint8_t salt[16],uint32_t rounds,uint8_t key[64]){uint8_t m[20],u[32],t[32];__builtin_memcpy(m,salt,16);if(!rounds)rounds=1;for(uint32_t b=1;b<=2;b++){m[16]=b>>24;m[17]=b>>16;m[18]=b>>8;m[19]=b;hm(pw,pn,m,20,u);__builtin_memcpy(t,u,32);for(uint32_t r=1;r<rounds;r++){hm(pw,pn,u,32,u);for(int i=0;i<32;i++)t[i]^=u[i];}__builtin_memcpy(key+32*(b-1),t,32);}__builtin_memset(u,0,32);__builtin_memset(t,0,32);}
 void cryptroot_verifier(const uint8_t k[64],uint8_t o[32]){static const uint8_t m[]="LoricaOS encrypted root";hm(k,64,m,sizeof(m)-1,o);}
 
+void cryptroot_sha256(const uint8_t *data, uint32_t size, uint8_t out[32])
+{
+    sha256_t ctx;
+    si(&ctx);
+    su(&ctx, data, size);
+    so(&ctx, out);
+}
+
 /* Fixed-work GF(2^8) arithmetic: neither addresses nor branch decisions
  * depend on the disk key or intermediate AES state. */
 static uint8_t gm(uint8_t a, uint8_t b)

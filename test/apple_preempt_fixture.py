@@ -24,7 +24,8 @@ def prepare_entry(tmp, dtb, image, el2):
     (tmp / "entry.bin").write_bytes(entry)
 
 
-def adapt(build, destination, syms, eoi=True):
+def adapt(build, destination, syms, eoi=True,
+          interrupt="apple_preempt_interrupt", schedule="apple_preempt_schedule"):
     destination = Path(destination)
     loader = symbols_for(build)
     data = bytearray((build / "Image").read_bytes())
@@ -56,8 +57,8 @@ def adapt(build, destination, syms, eoi=True):
                          (word & 0xfc000000) | (((adapter - pc) >> 2) & 0x3ffffff))
 
     for slot, caller, target, acknowledge in (
-        (12, "apple_timer_fiq", "apple_preempt_interrupt", True),
-        (13, "apple_preempt_schedule", "sched_tick", False),
+        (12, "apple_timer_fiq", interrupt, True),
+        (13, schedule, "sched_tick", False),
     ):
         address = syms["exception_vectors"] + slot * 128
         operation = """

@@ -74,6 +74,9 @@ typedef struct {
 int arch_get_fb_info(arch_fb_info_t *out);
 void arch_native_set_fb(uint64_t addr, uint32_t w, uint32_t h, uint32_t pitch);
 int arch_get_module(uint64_t *phys_out, uint64_t *size_out);
+/* Native loaders that pass boot state outside aegis_bootinfo_t publish it here. */
+void arch_set_module(uint64_t phys, uint64_t size);
+void arch_set_dtb_phys(uint64_t phys);
 int arch_get_module2(uint64_t *phys_out, uint64_t *size_out);
 const char *arch_get_cmdline(void);
 
@@ -261,6 +264,13 @@ static inline void arch_enable_irq(void) { __asm__ volatile("msr daifclr, #2" ::
 static inline void arch_disable_irq(void)
 {
     __asm__ volatile("msr daifset, #" ARM64_PREEMPT_MASK ::: "memory");
+}
+
+/* Unmask FIQ alone, leaving IRQ masked. On Apple there is no GIC/AIC, so the
+ * physical timer's FIQ is the platform's only interrupt source. */
+static inline void arch_enable_fiq(void)
+{
+    __asm__ volatile("msr daifclr, #1\n\tisb" ::: "memory");
 }
 
 static inline unsigned long

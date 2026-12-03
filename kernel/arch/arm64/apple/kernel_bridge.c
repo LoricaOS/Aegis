@@ -17,6 +17,10 @@
 
 extern const uint8_t apple_kernel_blob[] __attribute__((visibility("hidden")));
 extern const uint8_t apple_kernel_blob_end[] __attribute__((visibility("hidden")));
+#ifdef APPLE_ROOTFS_CHECKPOINT
+extern const uint8_t apple_rootfs_blob[] __attribute__((visibility("hidden")));
+extern const uint8_t apple_rootfs_blob_end[] __attribute__((visibility("hidden")));
+#endif
 static uint64_t tables[PT_PAGES][512] __attribute__((aligned(4096)));
 static struct apple_kernel_handoff handoff;
 static unsigned used;
@@ -139,6 +143,19 @@ void apple_kernel_bridge(const struct probe_map_request *q, uint64_t tcr)
     handoff.kernel_size = KERNEL_SIZE;
     handoff.dtb = q->dtb;
     handoff.dtb_size = q->dtb_size;
+#ifdef APPLE_ROOTFS_CHECKPOINT
+    handoff.rootfs_phys = (uintptr_t)apple_rootfs_blob;
+    handoff.rootfs_size = apple_rootfs_blob_end - apple_rootfs_blob;
+    if ((handoff.rootfs_phys & (PAGE - 1)) || handoff.rootfs_phys < q->text_end ||
+        handoff.rootfs_phys > q->ro_end || handoff.rootfs_size != 64 * 1024 * 1024 ||
+        handoff.rootfs_size > q->ro_end - handoff.rootfs_phys ||
+        (handoff.rootfs_phys < physical + KERNEL_SIZE &&
+         physical < handoff.rootfs_phys + handoff.rootfs_size)) refused();
+#endif
+#ifdef APPLE_INIT_CHECKPOINT
+    /* Cached DTB only; never print seed bytes or touch SEP hardware. */
+    handoff.seed_bytes = fdt_take_boot_seed(handoff.seed, sizeof(handoff.seed));
+#endif
 #ifdef APPLE_TIMER_CHECKPOINT
     handoff.timer_hcr = apple_timer_el2_state[0];
     handoff.timer_gate_before = apple_timer_el2_state[1];

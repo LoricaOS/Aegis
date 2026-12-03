@@ -1,0 +1,18 @@
+# Real native boot: the kernel leaves the checkpoint path, does the shared
+# PMM/VMM/KVA bring-up on the loader-owned arena, mounts the handoff rootfs
+# module and spawns /bin/vigil. The console output is the deliverable; there is
+# no QR because this profile is not a checkpoint.
+APPLE_BUILD = build/appleboot
+APPLE_NATIVE_BOOT = 1
+# No memory *checkpoint*: it registers its own vmm_init mapping list, and
+# the real boot wants the shared VMM path. The bridge still validates the
+# handoff it passes over.
+APPLE_ROOTFS = 1
+USER_DIR = build/appleboot
+KERNEL_TEST = test/apple_boot_kernel_test.py
+include Makefile.applerootfs
+
+.PHONY: boot-host-checks
+check: boot-host-checks
+boot-host-checks:
+	python3 -B test/apple_rootfs_state_test.py

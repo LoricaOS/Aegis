@@ -1,0 +1,20 @@
+# Timed blocking + EL0 timer preemption + lifecycle, with checked timing baseline.
+APPLE_BUILD ?= build/appleruntime
+APPLE_RUNTIME = 1
+APPLE_SUITE = 1
+APPLE_VIGIL = 1
+USER_DIR ?= build/appleruntime
+KERNEL_TEST ?= test/apple_runtime_kernel_test.py
+include Makefile.applerootfs
+include tools/apple-suite.mk
+kernel-layout: suite-layout
+
+.PHONY: runtime-host-checks
+check: runtime-host-checks
+runtime-host-checks:
+	python3 -B test/apple_suite_state_test.py
+	python3 -B test/scheduler_first_entry_test.py
+	python3 -B test/proc_startup_test.py
+	python3 -B test/sleep_deadline_test.py
+	python3 -B test/apple_runtime_state_test.py
+	python3 -B test/apple_timing_report_test.py

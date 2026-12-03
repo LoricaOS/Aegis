@@ -20,6 +20,13 @@ void fdt_init(void);
 /* 1 if a valid DTB was captured. */
 int fdt_available(void);
 
+/* Consume the unique direct /chosen/rng-seed from the captured tree.
+ * Full structure validation, 64/128-byte seed and bounded output required.
+ * Wipes the cached property on success; returns its byte count, or zero
+ * without publishing output. Trust in the bootloader is the caller's policy.
+ * The original firmware-owned DTB is not modified through a read-only map. */
+uint32_t fdt_take_boot_seed(uint8_t *out, uint32_t capacity);
+
 /* Find the first node whose "compatible" list contains `compat` and read
  * the `index`-th <address,size> pair of its "reg" property (decoded with
  * the parent's #address-cells/#size-cells). Returns 1 on success. */

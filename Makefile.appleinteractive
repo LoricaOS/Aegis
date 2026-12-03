@@ -1,0 +1,13 @@
+# RAM-fed interactive PTY, with no physical input backend.
+APPLE_BUILD = build/appleinteractive
+APPLE_INTERACTIVE = 1
+USER_DIR = build/appleinteractive
+KERNEL_TEST = test/apple_interactive_kernel_test.py
+include Makefile.appleshell
+
+.PHONY: interactive-host-checks
+check: interactive-host-checks
+interactive-host-checks:
+	python3 -B test/session_identity_test.py
+	python3 -B test/apple_interactive_state_test.py
+	python3 -B test/tty_pgrp_authority_test.py

@@ -1,11 +1,17 @@
 /* First native timer gate: one EL1 physical-timer FIQ, complete register
  * frame return, then mask/disable and halt. No scheduler/pollers/GIC/AIC. */
 #include "kernel_timer.h"
+#ifdef APPLE_RUNTIME_CHECKPOINT
+#include "kernel_runtime.h"
+#endif
 #include "kernel_memory.h"
 #include "probe_console.h"
 #include "qr_report.h"
 #include "../arch.h"
 #include "printk.h"
+#include "random.h"
+extern void timer_irq(void);
+extern int sched_is_ready(void);
 #include <stddef.h>
 #ifdef APPLE_USER_CHECKPOINT
 #include "kernel_user.h"
@@ -102,6 +108,39 @@ static void interrupt(cpu_state_t *s, int fiq)
 
 void apple_timer_fiq(cpu_state_t *s)
 {
+#ifdef APPLE_NATIVE_BOOT
+    /* A real boot: no GIC, no AIC driver yet, so the physical timer's FIQ is
+     * the only cell that can deliver an interrupt. Until the scheduler owns a
+     * real task, the tick's whole job is to keep itself armed and to stir the
+     * entropy pool (64 ticks make it ready, and /bin/vigil will not be
+     * spawned before then). Calling the shared timer_irq() here would run
+     * sched_tick() from a context with no task to switch to. */
+    (void)s;
+    if (sched_is_ready()) {
+        /* The scheduler owns the tick now. Run the same handler the GIC PPI
+         * path runs, so tick accounting, timer waitqueues and preemption
+         * behave identically -- this is the only difference between "the
+         * timer is also the entropy source during boot" and "the timer is
+         * the system tick". sched_is_ready() is the guard sched_start sets
+         * precisely so sched_tick cannot switch before a task is current. */
+        timer_irq();
+        return;
+    }
+    {
+        uint64_t now, freq;
+        __asm__ volatile("mrs %0, cntpct_el0" : "=r"(now));
+        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+        __asm__ volatile("msr cntp_cval_el0, %0" : : "r"(now + freq / 100));
+        random_add_interrupt_entropy();
+    }
+    return;
+#endif
+#ifdef APPLE_RUNTIME_CHECKPOINT
+    if (apple_runtime_report.active) {
+        apple_runtime_interrupt(s);
+        return;
+    }
+#endif
 #ifdef APPLE_PREEMPT_CHECKPOINT
     if (apple_preempt_report.stage == 2) {
         apple_preempt_interrupt(s, 1);

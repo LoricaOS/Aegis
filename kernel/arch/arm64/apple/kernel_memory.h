@@ -9,6 +9,9 @@ void apple_memory_prepare(const struct apple_kernel_handoff *);
 void apple_memory_rebase_console(void); /* no output during table switch */
 void apple_memory_vmm_ready(uint64_t root); /* publish/clean before switch */
 void apple_memory_run(void) __attribute__((noreturn));
+#ifdef APPLE_ROOTFS_CHECKPOINT
+void apple_memory_rootfs(uint64_t *physical, uint64_t *size);
+#endif
 struct apple_memory_report {
     uint64_t stage, arena, arena_size, initial_free, baseline_free, final_free;
     uint64_t test_phys, test_va, ttbr1, ttbr0, checks;

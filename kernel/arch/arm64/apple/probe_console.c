@@ -7,6 +7,9 @@
 #if defined(APPLE_KERNEL_BRIDGE) || defined(AEGIS_APPLE_CHECKPOINT)
 #include "qrcodegen.h"
 uint32_t apple_probe_qr_rect[4];
+#ifdef APPLE_RUNTIME_CHECKPOINT
+uint32_t apple_timing_qr_rect[4];
+#endif
 #endif
 
 char apple_probe_console_text[8192];
@@ -15,6 +18,14 @@ uint64_t apple_probe_console_length;
 static struct fdt_bootfb surface;
 static uint32_t panel_w, panel_h, scale, column, row, white;
 static int ready;
+/* Set once a real console driver (fb.c) owns the screen; NULL keeps this
+ * panel as the only renderer (loader phase, and builds without a console). */
+static void (*s_char_sink)(char);
+
+void probe_console_set_char_sink(void (*fn)(char))
+{
+    s_char_sink = fn;
+}
 
 static const uint8_t glyphs[128][7] = {
     ['A']={14,17,17,31,17,17,17}, ['B']={30,17,17,30,17,17,30},
@@ -50,21 +61,22 @@ static void pixel(uint32_t x, uint32_t y, uint32_t color)
 static void clear_panel(void)
 {
     column = row = 0;
-    if (ready)
+    /* Once a real console driver owns the screen, leave the pixels alone: it
+     * scrolls its own text, and blanking this panel's rectangle would punch a
+     * hole in output that was just printed. The panel's own cursor is still
+     * reset for whatever the panel draws next (the QR box). */
+    if (ready && !s_char_sink)
         for (uint32_t y = 0; y < panel_h; y++)
             for (uint32_t x = 0; x < panel_w; x++)
                 pixel(x, y, 0);
 }
 
 #if defined(APPLE_KERNEL_BRIDGE) || defined(AEGIS_APPLE_CHECKPOINT)
-void probe_console_draw_qr(const uint8_t *matrix, unsigned modules)
+static void draw_qr_box(const uint8_t *matrix, unsigned modules,
+                        unsigned x0, unsigned available, uint32_t *rect)
 {
-    /* Separate right-hand box; never overwrite text or exceed the validated
-     * framebuffer. Four-module white quiet zone on every edge. */
     if (!ready || !matrix || modules < 21 || modules > 177) return;
-    unsigned x0 = panel_w + 32, extent = modules + 8, zoom = 8;
-    if (x0 >= surface.width - 32) return;
-    unsigned available = surface.width - 32 - x0;
+    unsigned extent = modules + 8, zoom = 8;
     while (zoom >= 2 && (extent * zoom > available || extent * zoom > panel_h)) zoom--;
     if (zoom < 2) return; /* small synthetic displays retain text only */
     for (unsigned y = 0; y < extent * zoom; y++)
@@ -74,10 +86,26 @@ void probe_console_draw_qr(const uint8_t *matrix, unsigned modules)
                        qrcodegen_getModule(matrix, mx, my);
             pixel(x0 + x, y, dark ? 0 : white);
         }
-    apple_probe_qr_rect[0] = x0 + 16;
-    apple_probe_qr_rect[1] = 16;
-    apple_probe_qr_rect[2] = apple_probe_qr_rect[3] = extent * zoom;
+    rect[0] = x0 + 16;
+    rect[1] = 16;
+    rect[2] = rect[3] = extent * zoom;
 }
+
+void probe_console_draw_qr(const uint8_t *matrix, unsigned modules)
+{
+    /* Separate right-hand box; no text overlap, four-module quiet zone. */
+    unsigned x0 = panel_w + 32;
+    if (x0 >= surface.width - 32) return;
+    draw_qr_box(matrix, modules, x0, surface.width - 32 - x0, apple_probe_qr_rect);
+}
+#ifdef APPLE_RUNTIME_CHECKPOINT
+void probe_console_draw_timing_qr(const uint8_t *matrix, unsigned modules)
+{
+    /* Final, timer-disarmed snapshot only. Replace the left text panel, not
+     * the independent correctness QR. Both codes remain visible together. */
+    draw_qr_box(matrix, modules, 0, panel_w, apple_timing_qr_rect);
+}
+#endif
 #endif
 
 void probe_console_init(const struct fdt_bootfb *fb)
@@ -96,7 +124,11 @@ void probe_console_init(const struct fdt_bootfb *fb)
 void probe_console_fault(void)
 {
     /* Keep the append-only RAM transcript, but put the fatal report at the
-     * top of the panel so even a small framebuffer can show it. */
+     * top of the panel so even a small framebuffer can show it. A live console
+     * gives the surface back here: every recorded fault capture was read with
+     * the report starting at the top-left, and a fatal path may not call back
+     * into the console's locking just to reposition it. */
+    s_char_sink = 0;
     clear_panel();
 }
 
@@ -117,6 +149,15 @@ static void putc(char c)
     if (apple_probe_console_length < sizeof(apple_probe_console_text) - 1) {
         apple_probe_console_text[apple_probe_console_length++] = c;
         apple_probe_console_text[apple_probe_console_length] = 0;
+    }
+    if (s_char_sink) {
+        /* A real console driver owns the screen from here on: it renders
+         * lowercase, wraps at the framebuffer's own geometry and scrolls. The
+         * panel kept only a fixed 58-column uppercase view, so handing each
+         * byte over is the whole of the switch. The QR box still draws pixels
+         * directly (see probe_console_draw_qr). */
+        s_char_sink(c);
+        return;
     }
     if (!ready)
         return;
@@ -147,6 +188,28 @@ static void putc(char c)
 void probe_puts(const char *text)
 {
     while (*text) putc(*text++);
+}
+
+void probe_console_serial_puts(const char *text)
+{
+    /* printk()'s serial sink on this build (no PL011) is this panel, and
+     * printk() also draws to the framebuffer through fb_write_string(). Once a
+     * console owns the screen, drawing here as well would emit every byte
+     * twice -- the cursor advances twice and each glyph appears duplicated
+     * ("vviiggiill"). So record the transcript only; the console's own sink
+     * takes the pixels. Before a console exists this path is the only renderer,
+     * so it draws exactly as before. */
+    if (!s_char_sink) {
+        probe_puts(text);
+        return;
+    }
+    while (*text) {
+        if (apple_probe_console_length < sizeof(apple_probe_console_text) - 1) {
+            apple_probe_console_text[apple_probe_console_length++] = *text;
+            apple_probe_console_text[apple_probe_console_length] = 0;
+        }
+        text++;
+    }
 }
 
 void probe_hex(uint64_t value)

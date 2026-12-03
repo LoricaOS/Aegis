@@ -9,6 +9,7 @@
 #include "vmm.h"
 #include "kva.h"
 #include "printk.h"
+#include "fb.h"
 #ifdef APPLE_TIMER_CHECKPOINT
 #include "kernel_timer.h"
 #endif
@@ -18,7 +19,11 @@ extern volatile uint64_t apple_kernel_atomic_report[4];
 extern int uaccess_selftest(void);
 
 static struct apple_kernel_handoff boot;
+#ifdef APPLE_ROOTFS_CHECKPOINT
+static struct apple_boot_mapping mappings[6];
+#else
 static struct apple_boot_mapping mappings[5];
+#endif
 static unsigned mapping_count;
 volatile struct apple_memory_report apple_memory_report;
 
@@ -57,7 +62,7 @@ static void mapping(uint64_t va, uint64_t pa, uint64_t size, uint64_t flags)
     if (!size || ((va | pa | size) & (PAGE_SIZE - 1)) ||
         size > UINT64_MAX - va || size > UINT64_MAX - pa ||
         va < 0xffff800000000000ULL ||
-        mapping_count == 5 || flags & VMM_FLAG_USER)
+        mapping_count == sizeof(mappings) / sizeof(mappings[0]) || flags & VMM_FLAG_USER)
         fail("INVALID OWNED MAPPING");
     mappings[mapping_count++] = (struct apple_boot_mapping){va, pa, size, flags};
 }
@@ -68,7 +73,7 @@ void apple_memory_prepare(const struct apple_kernel_handoff *h)
         fail("MISSING OR REPEATED MEMORY HANDOFF");
     uint64_t size = (uintptr_t)_kernel_end - (uintptr_t)apple_kernel_base;
     if (h->magic != APPLE_KERNEL_HANDOFF_MAGIC ||
-        h->kernel_size != size || h->loader_size > 24 * 1024 * 1024 ||
+        h->kernel_size != size || h->loader_size > APPLE_BOOT_IMAGE_LIMIT ||
         !h->loader_phys || !h->loader_size || h->loader_phys >= (1ULL << 44) ||
         h->loader_size > (1ULL << 44) - h->loader_phys ||
         ((h->loader_phys | h->loader_size | h->kernel_phys) & (PAGE_SIZE - 1)) ||
@@ -90,6 +95,14 @@ void apple_memory_prepare(const struct apple_kernel_handoff *h)
         (uintptr_t)_kernel_end >= ARCH_KVA_BASE)
         fail("INVALID LOADER-OWNED ARENA HANDOFF");
     boot = *h;
+#ifdef APPLE_ROOTFS_CHECKPOINT
+    if (!inside(h->loader_phys, h->loader_size, h->rootfs_phys, h->rootfs_size) ||
+        (h->rootfs_phys & (PAGE_SIZE - 1)) || h->rootfs_size != 64 * 1024 * 1024 ||
+        h->rootfs_phys + h->rootfs_size > h->arena ||
+        (h->rootfs_phys < h->kernel_phys + size &&
+         h->kernel_phys < h->rootfs_phys + h->rootfs_size))
+        fail("INVALID LOADER-OWNED ROOTFS MODULE");
+#endif
     arch_mm_init_apple(boot.kernel_phys, boot.arena, boot.arena_size);
     uint64_t base = (uintptr_t)apple_kernel_base;
     uint64_t text = (uintptr_t)apple_kernel_text_end;
@@ -104,6 +117,10 @@ void apple_memory_prepare(const struct apple_kernel_handoff *h)
     uint64_t end = (boot.fb.base + boot.fb.size + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
     mapping((uintptr_t)arch_dmap(fb), fb, end - fb,
             VMM_FLAG_WRITABLE | VMM_FLAG_NX | VMM_FLAG_UCMINUS);
+#ifdef APPLE_ROOTFS_CHECKPOINT
+    mapping((uintptr_t)arch_dmap(boot.rootfs_phys), boot.rootfs_phys, boot.rootfs_size,
+            VMM_FLAG_NX);
+#endif
     apple_memory_report.arena = boot.arena;
     apple_memory_report.arena_size = boot.arena_size;
     apple_memory_report.stage = 1;
@@ -112,10 +129,19 @@ void apple_memory_prepare(const struct apple_kernel_handoff *h)
 
 const struct apple_boot_mapping *apple_memory_mappings(unsigned *count)
 {
-    if (mapping_count != 5) fail("MEMORY HANDOFF NOT PREPARED");
+    if (mapping_count != sizeof(mappings) / sizeof(mappings[0]))
+        fail("MEMORY HANDOFF NOT PREPARED");
     *count = mapping_count;
     return mappings;
 }
+
+#ifdef APPLE_ROOTFS_CHECKPOINT
+void apple_memory_rootfs(uint64_t *physical, uint64_t *size)
+{
+    *physical = boot.rootfs_phys;
+    *size = boot.rootfs_size;
+}
+#endif
 
 void apple_memory_vmm_ready(uint64_t root)
 {
@@ -186,6 +212,54 @@ static void pattern(volatile uint64_t *p, uint64_t salt)
             fail("PAGE WRITE READBACK MISMATCH");
 }
 
+#ifdef APPLE_TIMER_CHECKPOINT
+static void console_bringup(void)
+{
+    /* Bring up the real framebuffer console, not just the diagnostic panel.
+     * This gate is the first point where it is possible at all: fb.c maps the
+     * framebuffer through KVA, which exists only after vmm_init/kva_init above,
+     * and the native chain never reaches main.c's fb_init().
+     *
+     * handoff.fb was already validated by apple_memory_prepare (geometry,
+     * stride, format, non-overlap with the loader), so publishing it here adds
+     * no new trust in firmware data. From this point printk() and every
+     * process's /dev/console write render as real text. */
+    uint64_t line;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(line));
+    line = 4ULL << ((line >> 16) & 15);
+    if (line < 16 || line > 2048) line = 64;
+    /* The panel drew through the DMAP, which maps physical addresses above
+     * 1 GiB Normal-WB; fb_init() will clear the same pages through its own
+     * Device/WC mapping. Flush the panel's dirty lines first, or they can land
+     * back on screen after the clear. */
+    for (uint64_t off = 0; off < boot.fb.size; off += line)
+        __asm__ volatile("dc civac, %0"
+                         : : "r"((uintptr_t)arch_dmap(boot.fb.base) + off)
+                         : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+    printk("[APPLE] FB BRINGUP base=0x%lx w=%u h=%u stride=%u size=0x%lx\n",
+           boot.fb.base, boot.fb.width, boot.fb.height, boot.fb.stride,
+           boot.fb.size);
+    arch_native_set_fb(boot.fb.base, boot.fb.width, boot.fb.height,
+                       boot.fb.stride);
+    /* Configure the console before fb_init() paints anything: the panel is a
+     * 10-10-10-2 frame, and 8x16 cells on a 3024-pixel-wide display with
+     * ~254 ppi are unreadably small. Match the density rule the diagnostic
+     * panel already used for this display. */
+    fb_set_pixel_format(boot.fb.format == FDT_FB_XRGB2101010);
+    fb_set_text_scale(boot.fb.width >= 1600 && boot.fb.height >= 900 ? 4 : 1);
+    fb_init();
+    if (!fb_available) {
+        /* No console: keep the panel renderer (and its QR) as the only sink. */
+        return;
+    }
+    probe_console_set_char_sink(fb_putchar);
+    void *pixels = fb_pixels();
+    if (pixels)
+        probe_console_rebase((uintptr_t)pixels);
+}
+#endif
+
 __attribute__((noreturn))
 void apple_memory_run(void)
 {
@@ -231,7 +305,7 @@ void apple_memory_run(void)
     uint64_t walk_mask = (15ULL << 8) | (3ULL << 12) | (15ULL << 24) | (3ULL << 28);
     if (apple_memory_report.mair != 0xff0044 ||
         (apple_memory_report.tcr & walk_mask) != walks ||
-        (apple_memory_report.sctlr & 0x1005) != 5 ||
+        (apple_memory_report.sctlr & 0x1005) != APPLE_KERNEL_CACHE_STATE ||
         (apple_memory_report.daif & 0x3c0) != 0x3c0)
         fail("VMM MEMORY TYPE OR CPU STATE MISMATCH");
     if (!owned(apple_memory_report.ttbr0, PAGE_SIZE) ||
@@ -298,6 +372,11 @@ void apple_memory_run(void)
     __asm__ volatile("dsb sy" ::: "memory");
     apple_memory_report.stage = 5;
 #ifdef APPLE_TIMER_CHECKPOINT
+    /* A profile that stops here keeps this checkpoint's exact reported layout
+     * (and the panel as its only renderer). A profile that continues needs
+     * readable output for every later gate, so bring the real console up now
+     * that this gate's own accounting is finished and recorded. */
+    console_bringup();
     apple_timer_run();
 #endif
     for (;;) __asm__ volatile("wfe");

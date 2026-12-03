@@ -76,9 +76,12 @@ serial_write_string(const char *s)
 {
 #ifdef AEGIS_APPLE_CHECKPOINT
     /* This explicit checkpoint build has no PL011. Only its validated boot
-     * framebuffer is a live output sink; no UART registers are touched. */
-    extern void probe_puts(const char *);
-    probe_puts(s);
+     * framebuffer is a live output sink; no UART registers are touched.
+     * probe_console_serial_puts() records the transcript without drawing when
+     * a real console already owns the framebuffer — printk() draws there
+     * directly, so drawing again here would duplicate every byte. */
+    extern void probe_console_serial_puts(const char *);
+    probe_console_serial_puts(s);
 #else
     while (*s) {
         if (*s == '\n')

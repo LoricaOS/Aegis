@@ -37,6 +37,7 @@
 static uint8_t  s_buf[FDT_BUF_SIZE];
 static int      s_ok;
 static uint32_t s_struct_off, s_struct_end, s_strings_off, s_strings_size;
+static int s_seed_taken;
 
 /* The blob is big-endian; arm64 runs little-endian. */
 static inline uint32_t be32(const uint8_t *p)
@@ -52,6 +53,7 @@ uint32_t
 fdt_ingest(const uint8_t *src, uint32_t avail)
 {
     s_ok = 0;
+    s_seed_taken = 0;
     if (!src || avail < 40 || be32(src) != FDT_MAGIC)
         return 0;
 
@@ -114,6 +116,83 @@ str_at_is(uint32_t nameoff, const char *want)
         if (want[i] == '\0') return s[i] == '\0';
         if (s[i] != want[i]) return 0;
     }
+}
+
+uint32_t
+fdt_take_boot_seed(uint8_t *out, uint32_t capacity)
+{
+    if (!s_ok || s_seed_taken || !out || s_struct_off < 40 ||
+        s_struct_off >= s_struct_end || s_strings_off < 40 ||
+        !((uint64_t)s_struct_end <= s_strings_off ||
+          (uint64_t)s_strings_off + s_strings_size <= s_struct_off))
+        return 0;
+    uint32_t off = s_struct_off, depth = 0, chosen = 0, nodes = 0;
+    uint32_t found = 0, seed_off = 0, seed_len = 0;
+    int root_seen = 0, root_closed = 0;
+    uint8_t child[FDT_MAX_DEPTH] = {0};
+    while (off <= s_struct_end - 4) {
+        uint32_t tok = be32(s_buf + off);
+        off += 4;
+        if (tok == FDT_BEGIN_NODE) {
+            if (root_closed || depth == FDT_MAX_DEPTH) return 0;
+            uint32_t begin = off, end = begin;
+            while (end < s_struct_end && s_buf[end]) end++;
+            if (end == s_struct_end) return 0;
+            if (!depth) {
+                if (root_seen || end != begin) return 0;
+                root_seen = 1;
+            } else {
+                child[depth - 1] = 1;
+            }
+            if (depth == 1 && end - begin == 6 &&
+                s_buf[begin] == 'c' && s_buf[begin + 1] == 'h' &&
+                s_buf[begin + 2] == 'o' && s_buf[begin + 3] == 's' &&
+                s_buf[begin + 4] == 'e' && s_buf[begin + 5] == 'n') {
+                if (++nodes != 1) return 0;
+                chosen = depth + 1;
+            }
+            child[depth++] = 0;
+            off = (end + 4) & ~3u;
+            if (off > s_struct_end) return 0;
+        } else if (tok == FDT_END_NODE) {
+            if (!depth) return 0;
+            if (depth == chosen) chosen = 0;
+            if (!--depth) root_closed = 1;
+        } else if (tok == FDT_PROP) {
+            if (!depth || child[depth - 1] || s_struct_end - off < 8) return 0;
+            uint32_t len = be32(s_buf + off), name = be32(s_buf + off + 4);
+            off += 8;
+            uint64_t end = (uint64_t)off + len, next = (end + 3) & ~3ULL;
+            if (next > s_struct_end || name >= s_strings_size) return 0;
+            uint32_t p = name;
+            while (p < s_strings_size && s_buf[s_strings_off + p]) p++;
+            if (p == s_strings_size) return 0;
+            if (depth == chosen && str_at_is(name, "rng-seed")) {
+                if (++found != 1) return 0;
+                seed_off = off; seed_len = len;
+            }
+            off = (uint32_t)next;
+        } else if (tok == FDT_NOP) {
+            continue;
+        } else if (tok == FDT_END) {
+            if (!root_seen || !root_closed || depth || off != s_struct_end ||
+                nodes != 1 || found != 1 || (seed_len != 64 && seed_len != 128) ||
+                seed_len > capacity) return 0;
+            uint8_t any = 0, different = 0;
+            for (uint32_t i = 0; i < seed_len; i++) {
+                any |= s_buf[seed_off + i];
+                different |= s_buf[seed_off + i] ^ s_buf[seed_off];
+            }
+            if (!any || !different) return 0; /* obvious placeholder, not entropy test */
+            for (uint32_t i = 0; i < seed_len; i++)
+                out[i] = s_buf[seed_off + i];
+            volatile uint8_t *wipe = s_buf + seed_off;
+            for (uint32_t i = 0; i < seed_len; i++) wipe[i] = 0;
+            s_seed_taken = 1;
+            return seed_len;
+        } else return 0;
+    }
+    return 0;
 }
 
 /* "compatible" is a list of NUL-terminated strings; does one equal want? */

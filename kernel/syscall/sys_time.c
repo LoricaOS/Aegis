@@ -4,6 +4,25 @@
 #include "proc.h"
 #include "arch.h"
 
+/* Both APIs use elapsed monotonic time, not a rounded tick count. A tick
+ * can be imminent at entry or delayed by a critical section. Keep the
+ * existing interruptible/return ABI while sharing the deadline rule. */
+static uint64_t
+sleep_until(uint64_t target)
+{
+    aegis_task_t *cur = sched_current();
+    uint64_t now;
+    while ((now = arch_clock_mono_ns()) < target) {
+        if (signal_check_pending()) break;
+        uint64_t ticks = (target - now) / 10000000ULL;
+        if (!ticks) ticks = 1;
+        cur->sleep_deadline = arch_get_ticks() + ticks;
+        sched_block();
+    }
+    cur->sleep_deadline = 0;
+    return 0;
+}
+
 /*
  * sys_nanosleep — syscall 35
  * arg1 = user pointer to struct timespec { int64_t tv_sec; int64_t tv_nsec; }
@@ -25,25 +44,12 @@ sys_nanosleep(uint64_t arg1, uint64_t arg2)
     if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000)
         return SYS_ERR(EINVAL);
 
-    uint64_t ticks = (uint64_t)ts.tv_sec * 100ULL
-                   + (uint64_t)ts.tv_nsec / 10000000ULL;
-    if (ticks == 0 && ts.tv_nsec > 0) ticks = 1;
-
-    aegis_task_t *cur = sched_current();
-    cur->sleep_deadline = arch_get_ticks() + ticks;
-    /* Loop until the deadline. sched_block() may return early (the lost-wakeup
-     * guard returns without blocking if a wake raced the block window), so a
-     * single block is not enough — re-check the deadline or nanosleep would
-     * under-sleep. A pending signal breaks out so it is still interruptible
-     * (the signal is delivered on the syscall-return path, preserving the
-     * existing Ctrl-C-during-sleep behavior); otherwise we re-block. */
-    while (arch_get_ticks() < cur->sleep_deadline) {
-        if (signal_check_pending())
-            break;
-        sched_block();
-    }
-    cur->sleep_deadline = 0;
-    return 0;
+    if ((uint64_t)ts.tv_sec > (UINT64_MAX - (uint64_t)ts.tv_nsec) / 1000000000ULL)
+        return SYS_ERR(EINVAL);
+    uint64_t duration = (uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec;
+    uint64_t now = arch_clock_mono_ns();
+    if (duration > UINT64_MAX - now) return SYS_ERR(EINVAL);
+    return sleep_until(now + duration);
 }
 
 /*
@@ -70,6 +76,8 @@ sys_clock_nanosleep(uint64_t clk_id, uint64_t flags, uint64_t req_uptr, uint64_t
     COPY_FROM_USER(&req, req_uptr);
     if (req.tv_sec < 0 || req.tv_nsec < 0 || req.tv_nsec >= 1000000000)
         return SYS_ERR(EINVAL);
+    if ((uint64_t)req.tv_sec > (UINT64_MAX - (uint64_t)req.tv_nsec) / 1000000000ULL)
+        return SYS_ERR(EINVAL);
     uint64_t req_ns = (uint64_t)req.tv_sec * 1000000000ULL + (uint64_t)req.tv_nsec;
 
     /* Resolve an absolute target in the MONOTONIC ns domain, and drive the sleep
@@ -88,24 +96,16 @@ sys_clock_nanosleep(uint64_t clk_id, uint64_t flags, uint64_t req_uptr, uint64_t
             uint64_t s, n; arch_clock_gettime(&s, &n);
             uint64_t rt_now = s * 1000000000ULL + n;
             if (req_ns <= rt_now) return 0;                 /* deadline passed */
+            if (req_ns - rt_now > UINT64_MAX - mono_now) return SYS_ERR(EINVAL);
             target_mono = mono_now + (req_ns - rt_now);     /* realtime → mono */
         }
     } else {
+        if (req_ns > UINT64_MAX - mono_now) return SYS_ERR(EINVAL);
         target_mono = mono_now + req_ns;                    /* relative */
     }
     if (mono_now >= target_mono) return 0;
 
-    aegis_task_t *cur = sched_current();
-    uint64_t now;
-    while ((now = arch_clock_mono_ns()) < target_mono) {
-        if (signal_check_pending()) break;                  /* interruptible */
-        uint64_t ticks = (target_mono - now) / 10000000ULL; /* ~10 ms/tick */
-        if (ticks == 0) ticks = 1;                          /* wake next tick */
-        cur->sleep_deadline = arch_get_ticks() + ticks;
-        sched_block();
-    }
-    cur->sleep_deadline = 0;
-    return 0;
+    return sleep_until(target_mono);
 }
 
 /*

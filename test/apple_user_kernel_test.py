@@ -2,6 +2,7 @@
 """Real ELF/EL0/SVC/uaccess/capability/isolation test under QEMU."""
 from pathlib import Path
 import json
+import os
 import shutil
 import struct
 import subprocess
@@ -10,8 +11,10 @@ import tempfile
 from apple_probe_test import run_case, check_panel, symbols_for
 from apple_timer_fixture import prepare_entry
 
-BUILD = Path("build/appleuser/loader").resolve()
-ELF = Path("build/appleuser/kernel/aegis-arm64.elf").resolve()
+PROFILE = Path(os.environ.get("APPLE_USER_TEST_BUILD", "build/appleuser")).resolve()
+BUILD = PROFILE / "loader"
+ELF = PROFILE / "kernel/aegis-arm64.elf"
+INIT = PROFILE.name == "appleinit"
 BASE = 0xffffffff80200000
 TOP = 0x7fffffff000
 SYMS = {}
@@ -27,7 +30,7 @@ for line in subprocess.check_output(["aarch64-linux-gnu-nm", str(BUILD.parent / 
         USER[fields[2]] = int(fields[0], 16)
 
 
-def case(el2=True, high=False, pan=False, native=False, failure=0, build=BUILD):
+def case(el2=True, high=False, pan=False, native=False, failure=0, build=BUILD, seed="valid"):
     image = 0x10000200000 if high else 0x40200000
     dtb = 0x10003000000 if high else 0x43000000
     fb = 0x10004000000 if high else 0x44000000
@@ -59,16 +62,18 @@ def case(el2=True, high=False, pan=False, native=False, failure=0, build=BUILD):
         qr = json.loads(qr_text)
         if failure:
             assert (stage, reason) == (255, failure), (values, qr)
-            assert qr["phase"] == "user-failed" and int(qr["reason"], 16) == failure
+            assert qr["phase"] == ("init-failed" if INIT else "user-failed") and int(qr["reason"], 16) == failure
             print(f"EL0 REFUSAL PASS: reason={failure}")
             return
         assert (stage, step, reason, pid, uid, svcs, kd, td, nx, cap, bad, entered) == \
             (3, 8, 0, 1, 0, 5, 1, 1, 1, 1, 1, 1), (values, qr)
-        assert usp == TOP - 512
+        entry_sp = TOP - 272 if INIT else TOP
+        assert usp == entry_sp - 512
         assert kstack - 16384 <= frame <= kstack - 272
         assert (esr >> 26) == 0x3c and esr & 0xffff == 0x5a and elr == USER["user_done"]
         assert cpacr & (3 << 20) == 3 << 20
-        assert qr["phase"] == "user-complete" and qr["build"] == "user-qr1"
+        assert qr["phase"] == ("init-complete" if INIT else "user-complete")
+        assert qr["build"] == ("init-qr1" if INIT else "user-qr1")
         assert int(qr["ttbr0"], 16) == root and root != int(qr["root"], 16)
         assert tuple(int(qr[k], 16) for k in
                      ("pid", "uid", "svcs", "kernel_deny", "text_deny", "nx_deny", "capdeny", "badptr", "reason", "entered")) == \
@@ -97,9 +102,25 @@ def case(el2=True, high=False, pan=False, native=False, failure=0, build=BUILD):
         loaded = read((text_pte & 0x0000fffffffff000) + (va & 4095), filesz)
         assert loaded == elf[offset:offset + filesz], "RX text changed"
         stack = read(stack_pte & 0x0000fffffffff000, 4096)
-        uts = stack[4096 - 512:4096 - 512 + 390]
+        start = usp - (TOP - 4096)
+        uts = stack[start:start + 390]
         assert uts[:6] == b"Aegis\0" and uts[260:268] == b"aarch64\0"
-        assert stack[-16:-12] == bytes.fromhex("c0035fd6")
+        nx_offset = entry_sp - 16 - (TOP - 4096)
+        assert stack[nx_offset:nx_offset + 4] == bytes.fromhex("c0035fd6")
+        if INIT:
+            assert tuple(int(qr[k], 16) for k in ("seed_bytes", "seeded", "wiped", "abi")) == (64, 1, 1, 1)
+            assert kernel("boot_seed", 128) == bytes(128), "private boot seed not erased"
+            # Handoff field offsets are fixed by this profile's shared C type.
+            assert read(image + loader["handoff"] + 144, 128) == bytes(128)
+            assert kernel("boot", 272)[144:272] == bytes(128), "seed copied into memory handoff"
+            words = struct.unpack_from("<30Q", stack, entry_sp - (TOP - 4096))
+            assert words[:4] == (1, TOP - 6, 0, 0)
+            aux = dict(zip(words[4::2], words[5::2]))
+            assert aux[3] == 0x400040 and aux[4] == 56 and aux[5] == 1
+            assert aux[6] == 4096 and aux[7] == 0 and aux[9] == USER["_start"]
+            assert all(aux[k] == 0 for k in (11, 12, 13, 14, 23))
+            assert aux[25] == TOP - 22 and aux[0] == 0
+            assert stack[-6:] == b"-init\0"
         timer = struct.unpack("<18Q", kernel("apple_timer_report", 144))
         assert timer[0] == 3 and timer[4:7] == (1, 1, 0)
         assert struct.unpack("<Q", kernel("apple_memory_report", 8))[0] == 5
@@ -136,11 +157,24 @@ def case(el2=True, high=False, pan=False, native=False, failure=0, build=BUILD):
             (BUILD / "user-qr.pgm").write_bytes(pgm.read_bytes())
         print(f"EL0 PASS: EL2={el2}, high={high}, PAN={pan}; 5 real syscalls, no caps, kernel/RX/NX denials")
 
+    def prepare_tree(path):
+        if not INIT or seed == "missing":
+            return
+        # Explicitly public test vector, not native entropy or a production fallback.
+        data = bytes(range(64)) if seed != "zero" else bytes(64)
+        prop = "rng-seed = [" + data.hex(" ") + "];"
+        if seed == "short":
+            prop = "rng-seed = [01 02 03 04];"
+        if seed == "duplicate":
+            prop += prop
+        path.write_text(path.read_text().replace("chosen {", "chosen {" + prop))
+
     run_case(image, build=build, el2=el2, version=3, stage=8,
              dtb_address=dtb, arena_address=fb, sparse_high_ram=high,
              width=width, height=height, stride=stride, size=height * stride,
              cpu="cortex-a76" if pan else "cortex-a72", ready=ready, bridge=True,
-             prepare_entry=prepare_entry, gic_version=2, qr_modules=129, post_check=check)
+             prepare_entry=prepare_entry, prepare_tree=prepare_tree,
+             gic_version=2, qr_modules=129, post_check=check)
 
 
 def mutate(kind):

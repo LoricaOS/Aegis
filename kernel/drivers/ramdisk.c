@@ -4,6 +4,9 @@
 #include "printk.h"
 #include "arch.h"
 #include <stdint.h>
+#ifdef APPLE_RUNTIME_CHECKPOINT
+#include "../arch/arm64/apple/kernel_runtime.h"
+#endif
 
 static uint8_t *s_base;   /* KVA pointer to mapped module */
 static uint64_t s_size;   /* byte size */
@@ -88,7 +91,13 @@ ramdisk_init(uint64_t phys_base, uint64_t size)
      * staged bytes, intermittently corrupting the fs (silent hangs in the
      * ext2 walk, or elsewhere once the corruption lands in reused pages).
      * No-op on cache-coherent hosts (x86). */
+#ifdef APPLE_RUNTIME_CHECKPOINT
+    uint64_t clean_start = apple_runtime_counter();
+#endif
     arch_dcache_civac_range(src, size);
+#ifdef APPLE_RUNTIME_CHECKPOINT
+    apple_runtime_report.cache += apple_runtime_counter() - clean_start;
+#endif
     /* Zero-extend to the ext2's true size. The ISO ships a TRUNCATED rootfs
      * image — trailing free/zero ext2 blocks are dropped at build time to shrink
      * the ISO (the fs is one block group with 4 KiB blocks, so it has no backup

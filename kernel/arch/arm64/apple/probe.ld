@@ -29,6 +29,7 @@ SECTIONS
     ASSERT(SIZEOF(.got) == 0, "unexpected GOT in relocatable probe")
     ASSERT((apple_probe_vectors & 2047) == 0, "unaligned vector table")
     ASSERT(apple_probe_vectors_end - apple_probe_vectors == 2048, "bad vector table size")
-    ASSERT(apple_probe_end < (DEFINED(apple_kernel_bridge) ? 0x1800000 : 0x200000),
+    ASSERT(apple_probe_end < (DEFINED(apple_rootfs_blob) ? 0x10000000 :
+                             DEFINED(apple_kernel_bridge) ? 0x1800000 : 0x200000),
            "entry image exceeds bounded footprint")
 }

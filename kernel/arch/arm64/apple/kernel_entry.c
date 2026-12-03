@@ -4,12 +4,16 @@
 #include "../arch.h"
 #include "../smp.h"
 #include "printk.h"
+#include "fb.h"
 #include "qr_report.h"
 #ifdef APPLE_MEMORY_CHECKPOINT
 #include "kernel_memory.h"
 #endif
 #ifdef APPLE_TIMER_CHECKPOINT
 #include "kernel_timer.h"
+#endif
+#ifdef APPLE_INIT_CHECKPOINT
+#include "kernel_user.h"
 #endif
 
 extern void kernel_main_arm64(void);
@@ -20,9 +24,12 @@ volatile struct {
 } apple_kernel_report;
 
 volatile uint64_t apple_kernel_atomic_report[4];
+#ifndef APPLE_NATIVE_BOOT
 static uint16_t exclusive_probe;
+#endif
 extern uint32_t printk_checkpoint_lock_state(void);
 
+#ifndef APPLE_NATIVE_BOOT
 static int atomic_preflight(void)
 {
     uint32_t status = 1, value = 0, attempts;
@@ -68,6 +75,7 @@ static int atomic_preflight(void)
     apple_qr_progress("atomic-passed", apple_kernel_atomic_report);
     return 1;
 }
+#endif /* !APPLE_NATIVE_BOOT */
 
 void apple_kernel_entry(const struct apple_kernel_handoff *h)
 {
@@ -76,8 +84,18 @@ void apple_kernel_entry(const struct apple_kernel_handoff *h)
     __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
     if (!h || h->magic != APPLE_KERNEL_HANDOFF_MAGIC ||
         h->kernel_size != (uint64_t)(_kernel_end - apple_kernel_base) ||
-        el != 4 || (sctlr & 0x1005) != 5)
+        el != 4 || (sctlr & 0x1005) != APPLE_KERNEL_CACHE_STATE)
         for (;;) __asm__ volatile("wfe");
+
+    /* CPACR_EL1.FPEN = 0b11: FP/SIMD usable at EL0 and EL1 without trapping.
+     * The Limine path does this in arm64_early_entry() and the Pi 5 native
+     * path in boot_probe.S; this entry is Apple's equivalent and had no such
+     * step. Two things need it: ctx_switch.S saves/restores q0-q31, so the
+     * first context switch faults (EC=0x07) if EL1 FP is trapped, and EL0
+     * user code (musl's NEON memcpy) must not trap either. ZEN stays 0. */
+    __asm__ volatile("msr cpacr_el1, %0" : : "r"(3UL << 20));
+    __asm__ volatile("isb");
+
     probe_console_init(&h->fb);
     probe_puts("AEGIS - REAL ARM64 KERNEL ENTRY\n");
 #ifdef APPLE_MEMORY_CHECKPOINT
@@ -85,16 +103,42 @@ void apple_kernel_entry(const struct apple_kernel_handoff *h)
 #else
     probe_puts("APPLE CHECKPOINT - NO ALLOCATOR OR DEVICES\n");
 #endif
+#ifdef APPLE_ICACHE_CHECKPOINT
+    probe_puts("DATA AND INSTRUCTION CACHES ON\n");
+#else
     probe_puts("DATA CACHE ON - INSTRUCTION CACHE OFF\n");
+#endif
     apple_kernel_report.stage = 1;
     apple_qr_progress("kernel-entry", 0);
+#ifndef APPLE_NATIVE_BOOT
     if (!atomic_preflight())
         for (;;) __asm__ volatile("wfe");
+#endif
+    /* APPLE_NATIVE_BOOT: no vector table is installed yet on this path, so a
+     * fault inside the checkpoint's exclusive-monitor probe would be silent.
+     * The real boot below installs VBAR early; the atomic preflight is
+     * checkpoint ceremony and is not part of getting to userland. */
+#ifdef APPLE_INIT_CHECKPOINT
+    /* Consume/wipe before any other handoff consumer copies the structure. */
+    apple_init_prepare(h);
+#endif
 #ifdef APPLE_MEMORY_CHECKPOINT
     apple_memory_prepare(h);
 #endif
 #ifdef APPLE_TIMER_CHECKPOINT
     apple_timer_prepare(h);
+#endif
+#ifdef APPLE_NATIVE_BOOT
+    /* Real boot, not a checkpoint: hand the shared path what the bridge passed
+     * in the handoff instead of halting. The memory checkpoint's prepare above
+     * already validated the arena, framebuffer and rootfs module, so nothing
+     * here trusts new firmware data. fb_init() runs later, from main.c, once
+     * paging exists; publishing first is what makes it pick this panel up. */
+    arch_set_module(h->rootfs_phys, h->rootfs_size);
+    arch_set_dtb_phys(h->dtb);
+    arch_native_set_fb(h->fb.base, h->fb.width, h->fb.height, h->fb.stride);
+    fb_set_pixel_format(h->fb.format == FDT_FB_XRGB2101010);
+    fb_set_text_scale(h->fb.width >= 1600 && h->fb.height >= 900 ? 4 : 1);
 #endif
     kernel_main_arm64();
     for (;;) __asm__ volatile("wfe");

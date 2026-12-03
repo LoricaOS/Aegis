@@ -114,6 +114,7 @@ mix64(uint64_t x)
  * because enough interrupt/device entropy has since accumulated. */
 static uint32_t s_seed_credits;
 static int      s_rng_ready;
+static int      s_initialized, s_boot_seeded;
 #define RNG_READY_CREDITS 64u
 
 #if defined(__x86_64__)
@@ -244,6 +245,34 @@ rekey(void)
     s_blocks_since_rekey = 0;
 }
 
+int
+random_seed_boot(const void *seed, size_t len)
+{
+    if (!seed || len < 64 || len > 128)
+        return -22;
+    irqflags_t fl = spin_lock_irqsave(&rng_lock);
+    if (!s_initialized || s_boot_seeded) {
+        spin_unlock_irqrestore(&rng_lock, fl);
+        return -11;
+    }
+    const uint8_t *bytes = seed;
+    for (size_t off = 0; off < len; off += 32) {
+        size_t n = len - off;
+        if (n > 32) n = 32;
+        for (size_t i = 0; i < n; i++)
+            s_state[4 + i / 4] ^= (uint32_t)bytes[off + i] << ((i & 3) * 8);
+        rekey();
+    }
+    /* Discard any output buffered before this trusted seed was installed. */
+    for (unsigned i = 0; i < sizeof(s_buf); i++)
+        s_buf[i] = 0;
+    s_buf_pos = 64;
+    s_boot_seeded = 1;
+    s_rng_ready = 1;
+    spin_unlock_irqrestore(&rng_lock, fl);
+    return 0;
+}
+
 /* ── Generate random bytes ───────────────────────────────────────────── */
 
 static void
@@ -370,6 +399,7 @@ random_init(void)
      * providing avalanche over all seed bits. */
     rekey();
 
+    s_initialized = 1;
     printk("[RNG] OK: ChaCha20 CSPRNG seeded (%s)\n",
            s_rng_ready ? "hardware RNG" : "timing only — awaiting entropy");
 }

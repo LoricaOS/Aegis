@@ -171,9 +171,19 @@ smp_start_aps(void)
     clean_dcache(s_idmap_l0, sizeof(s_idmap_l0));
     clean_dcache(s_idmap_l1, sizeof(s_idmap_l1));
 
-    /* Pick the PSCI conduit from the DTB (QEMU virt = HVC, Pi 5 = SMC).
-     * Default HVC when the DTB has no /psci node — the working QEMU path. */
-    s_psci_use_smc = (fdt_psci_conduit() == 1);
+    /* The conduit comes from the DTB's /psci node (QEMU virt = HVC, Pi 5 =
+     * SMC). No node means the platform has no PSCI at all — and guessing a
+     * conduit is not a safe default: on a machine that does not implement
+     * PSCI, CPU_ON does not fail politely, it traps. Apple Silicon has no
+     * PSCI (AIC instead of GIC); there the HVC was taken at EL2 and the
+     * loader's EL2 handler reported a fatal exception at the instruction
+     * after the hvc. Stay single-core rather than call into nothing. */
+    int conduit = fdt_psci_conduit();
+    if (conduit < 0) {
+        printk("[SMP] OK: no /psci node — PSCI unavailable, 1 CPU online\n");
+        return;
+    }
+    s_psci_use_smc = (conduit == 1);
     printk("[SMP] PSCI conduit: %s\n", s_psci_use_smc ? "SMC" : "HVC");
 
     uint32_t online = 1;

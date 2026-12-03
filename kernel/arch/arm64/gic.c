@@ -94,6 +94,8 @@ gic_cpu_init(uint32_t cpu)
     __asm__ volatile("isb");
 }
 
+static int s_gic_absent;
+
 void
 gic_init(void)
 {
@@ -109,6 +111,20 @@ gic_init(void)
      * hardware — an external abort at the very first GICR_WAKER access,
      * discovered testing this driver against QEMU before ever touching
      * real Pi 5 silicon. */
+#ifdef APPLE_NATIVE_BOOT
+    /* Apple Silicon has no GIC at all: its interrupt controller is AIC, which
+     * this tree does not drive yet. Without this the GICv3 branch below falls
+     * back to QEMU's constant distributor/redistributor addresses and touches
+     * registers that do not exist here. Present the absence instead, so the
+     * boot can proceed interrupt-free. */
+    if (!fdt_compat_exists("arm,gic-400") &&
+        !fdt_compat_exists("arm,cortex-a15-gic") &&
+        !fdt_compat_exists("arm,gic-v3")) {
+        s_gic_absent = 1;
+        printk("[GIC] absent: no GIC node (AIC platform); interrupts stay off\n");
+        return;
+    }
+#endif
     const char *v2_compat = 0;
     if (fdt_compat_exists("arm,gic-400"))
         v2_compat = "arm,gic-400";
@@ -180,6 +196,8 @@ gic_enable_ppi(uint32_t intid)
 void
 gic_enable_spi(uint32_t intid)
 {
+    if (s_gic_absent)
+        return;
     if (s_is_v2) {
         gicv2_enable_spi(intid);
         return;

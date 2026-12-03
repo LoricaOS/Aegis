@@ -1,0 +1,17 @@
+# Trusted boot seed + shared PID-1 stack ABI; no rootfs or device admission.
+APPLE_BUILD = build/appleinit
+APPLE_INIT = 1
+APPLE_USER = 1
+APPLE_SCHED = 1
+APPLE_TIMER = 1
+USER_DIR = build/appleinit
+KERNEL_TEST = test/apple_init_kernel_test.py
+include Makefile.applememory
+include tools/apple-user.mk
+kernel-layout: user-layout
+
+.PHONY: init-host-checks
+check: init-host-checks
+init-host-checks:
+	python3 -B test/boot_seed_test.py
+	python3 -B test/proc_startup_test.py

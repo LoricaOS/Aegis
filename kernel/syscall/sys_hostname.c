@@ -77,8 +77,9 @@ sys_sethostname(uint64_t name_uptr, uint64_t len)
         return SYS_ERR(EFAULT);
 
     char buf[HOSTNAME_MAX + 1];
-    if (len > 0)
-        copy_from_user(buf, (const void *)(uintptr_t)name_uptr, len);
+    if (len > 0 &&
+        copy_from_user(buf, (const void *)(uintptr_t)name_uptr, len))
+        return SYS_ERR(EFAULT);
     buf[len] = '\0';
 
     WITH_LOCKED(&s_host, h) {

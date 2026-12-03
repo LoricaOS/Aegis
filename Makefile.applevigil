@@ -1,0 +1,11 @@
+# Real /bin/vigil, normal proc_spawn_init, bounded first-main-output checkpoint.
+APPLE_BUILD = build/applevigil
+APPLE_VIGIL = 1
+USER_DIR = build/applevigil
+KERNEL_TEST = test/apple_vigil_kernel_test.py
+include Makefile.applerootfs
+
+.PHONY: vigil-host-checks
+check: vigil-host-checks
+vigil-host-checks:
+	python3 -B test/apple_vigil_state_test.py

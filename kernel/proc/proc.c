@@ -1,6 +1,7 @@
 #include "proc.h"
 #include "tty.h"
 #include "elf.h"
+#include "startup.h"
 #include "vmm.h"
 #include "pmm.h"
 #include "kva.h"
@@ -213,83 +214,16 @@ proc_spawn(const uint8_t *elf_data, size_t elf_len)
             vmm_zero_page(user_stack_phys);
             vmm_map_user_page(proc->pml4_phys,
                               USER_STACK_BASE + pn * 4096ULL, user_stack_phys,
-                              VMM_FLAG_PRESENT | VMM_FLAG_USER | VMM_FLAG_WRITABLE);
+                              VMM_FLAG_PRESENT | VMM_FLAG_USER | VMM_FLAG_WRITABLE | VMM_FLAG_NX);
         }
     }
 
-    /* Build SysV ABI initial stack.
-     * Layout (top → bottom): argv string, AT_RANDOM data, pointer table.
-     * Matches the layout used by sys_execve. */
+    /* Shared PID-1 ABI: real AT_RANDOM, complete ELF auxv metadata and
+     * architecture-correct initial alignment. Execve remains a separate path. */
     uint64_t rsp_init;
-    {
-        uint64_t sp_va = USER_STACK_TOP;
-
-        /* Write argv[0] string "- init" (login shell prefix) at top of stack */
-        char login_name[16];
-        login_name[0] = '-';
-        __builtin_memcpy(login_name + 1, "init", 5); /* includes '\0' */
-        uint64_t slen = __builtin_strlen(login_name) + 1;
-        sp_va -= slen;
-        vmm_write_user_bytes(proc->pml4_phys, sp_va, login_name, slen);
-        uint64_t str_va = sp_va;
-
-        /* Write 16 random bytes for AT_RANDOM */
-        sp_va -= 16;
-        {
-            uint8_t rand_bytes[16];
-            if (random_get_bytes(rand_bytes, 16) != 0)
-                panic_halt("[RNG] FAIL: init requires a seeded random pool");
-            vmm_write_user_bytes(proc->pml4_phys, sp_va, rand_bytes, 16);
-        }
-        uint64_t at_random_va = sp_va;
-
-        /* Align to 8 bytes for pointer table */
-        sp_va &= ~7ULL;
-
-        /* Pointer table: argc + argv[0] + NULL + envp NULL + auxv pairs + AT_NULL.
-         * Base: 4 + 10 + 2 = 16 qwords.  With interp: +4 = 20 qwords. */
-        uint64_t auxv_qwords = has_interp ? 16 : 12;
-        uint64_t table_qwords = 4 + auxv_qwords; /* argc,argv[0],NULL,envpNULL + auxv */
-        uint64_t table_bytes  = table_qwords * 8;
-        sp_va -= table_bytes;
-        /* Ensure RSP % 16 == 8 at _start per SysV ABI */
-        if ((sp_va % 16) != 8) sp_va -= 8;
-
-        uint64_t wp = sp_va;
-        vmm_write_user_u64(proc->pml4_phys, wp, 1ULL);        wp += 8; /* argc = 1 */
-        vmm_write_user_u64(proc->pml4_phys, wp, str_va);      wp += 8; /* argv[0] */
-        vmm_write_user_u64(proc->pml4_phys, wp, 0ULL);        wp += 8; /* argv NULL */
-        vmm_write_user_u64(proc->pml4_phys, wp, 0ULL);        wp += 8; /* envp NULL */
-        /* AT_PHDR (3) */
-        vmm_write_user_u64(proc->pml4_phys, wp, 3ULL);        wp += 8;
-        vmm_write_user_u64(proc->pml4_phys, wp, er.phdr_va);  wp += 8;
-        /* AT_PHNUM (5) */
-        vmm_write_user_u64(proc->pml4_phys, wp, 5ULL);        wp += 8;
-        vmm_write_user_u64(proc->pml4_phys, wp, (uint64_t)er.phdr_count); wp += 8;
-        /* AT_PAGESZ (6) */
-        vmm_write_user_u64(proc->pml4_phys, wp, 6ULL);        wp += 8;
-        vmm_write_user_u64(proc->pml4_phys, wp, 4096ULL);     wp += 8;
-        /* AT_ENTRY (9) */
-        vmm_write_user_u64(proc->pml4_phys, wp, 9ULL);        wp += 8;
-        vmm_write_user_u64(proc->pml4_phys, wp, er.entry);    wp += 8;
-        /* AT_RANDOM (25) */
-        vmm_write_user_u64(proc->pml4_phys, wp, 25ULL);       wp += 8;
-        vmm_write_user_u64(proc->pml4_phys, wp, at_random_va); wp += 8;
-        if (has_interp) {
-            /* AT_BASE (7) — interpreter load address */
-            vmm_write_user_u64(proc->pml4_phys, wp, 7ULL);    wp += 8;
-            vmm_write_user_u64(proc->pml4_phys, wp, INTERP_BASE); wp += 8;
-            /* AT_PHENT (4) — program header entry size */
-            vmm_write_user_u64(proc->pml4_phys, wp, 4ULL);    wp += 8;
-            vmm_write_user_u64(proc->pml4_phys, wp, 56ULL);   wp += 8;
-        }
-        /* AT_NULL */
-        vmm_write_user_u64(proc->pml4_phys, wp, 0ULL);        wp += 8;
-        vmm_write_user_u64(proc->pml4_phys, wp, 0ULL);        wp += 8;
-
-        /* rsp_va used for the iretq frame below */
-        rsp_init = sp_va;
-    }
+    if (proc_initial_stack(proc->pml4_phys, &er, has_interp ? &interp_er : 0,
+                           USER_STACK_BASE, USER_STACK_TOP, &rsp_init))
+        panic_halt("[PROC] FAIL: init requires writable stack and seeded random pool");
 
     /*
      * Build initial kernel stack.

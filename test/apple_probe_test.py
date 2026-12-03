@@ -20,6 +20,23 @@ import zlib
 ROOT = Path(__file__).resolve().parents[1]
 DTB = 0x43000000
 ARENA = 0x44000000
+
+# fb.c's foreground is the full-scale value for the frame's format, which is
+# exactly what the panel calls `white` in either layout: 0x00FFFFFF for BGRA
+# and 0x3FFFFFFF for x2r10g10b10. check_panel therefore needs one palette.
+
+
+def console_owns_frame(pixels, height, stride):
+    """True when the kernel's own console owns the whole frame.
+
+    The diagnostic panel only ever writes inside its own box, which starts 16
+    pixels in from every edge (see pixel()), so a panel-only boot leaves the top
+    16-scanline band exactly as the harness filled it (0xa5). fb_init() clears
+    the whole frame and draws in its own palette (0x00FFFFFF on black), so the
+    one value that cannot survive there is 0xa5 itself.
+    """
+    start = GUARD
+    return 0xa5 not in pixels[start:start + 16 * stride]
 WIDTH, HEIGHT, STRIDE = 320, 160, 1280
 GUARD = 64
 SIZE = STRIDE * HEIGHT
@@ -66,10 +83,28 @@ def tree(path, board, fmt, base, width=WIDTH, height=HEIGHT, stride=STRIDE,
 """)
 
 
-def check_panel(pixels, original, width, height, stride, white, qr=False, qr_modules=97):
+def check_panel(pixels, original, width, height, stride, white, qr=False, qr_modules=97,
+                timing_qr=False):
     assert pixels[:GUARD] == original[:GUARD]
     assert pixels[-GUARD:] == original[-GUARD:]
     pw, ph = min(width - 32, 1400), min(height - 32, 1100)
+    if console_owns_frame(pixels, height, stride):
+        # The kernel brought up its own console (fb_init), which owns the whole
+        # frame: it clears every pixel, then draws 8x16 cells across the full
+        # width in its own palette. The diagnostic panel still paints the QR box
+        # directly, in the panel palette. So every pixel in the frame is either
+        # cleared, a console glyph, or a QR pixel -- and something must be drawn.
+        allowed = (0, white)
+        lit = 0
+        for y in range(height):
+            start = GUARD + y * stride
+            values = array.array("I", pixels[start:start + stride])
+            if os.sys.byteorder != "little":
+                values.byteswap()
+            assert all(v in allowed for v in values), "pixel from neither console nor QR"
+            lit += sum(v != 0 for v in values)
+        assert lit > 0, "live console drew nothing"
+        return
     if qr:
         # Only the explicit bridge may paint the separately bounded QR box.
         # Its actual contents are decoded independently by apple_kernel_test.
@@ -99,8 +134,14 @@ def check_panel(pixels, original, width, height, stride, white, qr=False, qr_mod
             assert all(v in (0, white) for v in values), "bad format or out-of-panel store"
             lit += sum(v == white for v in values)
         else:
+            if row != before:
+                print("panel wrote outside its box: row=%d/%d stride=%d got=%s want=%s" %
+                      (y, height, stride, row[:12].hex(), before[:12].hex()), flush=True)
             assert row == before, "store outside console panel"
     assert lit > 0, "no text was drawn"
+    if timing_qr:
+        assert qr and width >= 1600 and height >= 900
+        return  # final left panel is an independently decoded timing QR, not text
     # The first visible character is A in both the normal and fault console.
     scale = 4 if width >= 1600 and height >= 900 else 1
     for y, mask in enumerate((14, 17, 17, 31, 17, 17, 17)):
@@ -137,7 +178,7 @@ def run_case(image_base, board="apple,j514s", fmt="x2r10g10b10", fb_base=None,
              post_check=None, dtb_address=DTB, arena_address=ARENA,
              sparse_high_ram=False, prepare_tree=None, cpu="cortex-a72",
              ready=None, bridge=False, prepare_entry=None, gic_version=None,
-             qr_modules=97, **geometry):
+             qr_modules=97, ram_megabytes=256, timeout_seconds=None, timing_qr=False, **geometry):
     build = build or BUILD
     syms = symbols_for(build)
     if fault:
@@ -168,7 +209,7 @@ def run_case(image_base, board="apple,j514s", fmt="x2r10g10b10", fb_base=None,
         args = [
             "qemu-system-aarch64", "-machine",
             machine, "-cpu", cpu,
-            "-m", "1026G" if sparse_high_ram else "256M",
+            "-m", "1026G" if sparse_high_ram else f"{ram_megabytes}M",
             "-nodefaults", "-display", "none", "-serial", "none",
             "-monitor", "none", "-S", "-no-reboot",
             "-qmp", f"unix:{qmp_path},server=on,wait=off",
@@ -185,7 +226,7 @@ def run_case(image_base, board="apple,j514s", fmt="x2r10g10b10", fb_base=None,
         with (tmp / "qemu.log").open("w+") as log:
             proc = subprocess.Popen(args, stdout=log, stderr=log)
             try:
-                deadline = time.monotonic() + (45 if bridge else 10)
+                deadline = time.monotonic() + (timeout_seconds or (45 if bridge else 10))
                 sock = socket.socket(socket.AF_UNIX)
                 sock.settimeout(5)
                 while True:
@@ -229,13 +270,13 @@ def run_case(image_base, board="apple,j514s", fmt="x2r10g10b10", fb_base=None,
                     pixels = (tmp / "pixels").read_bytes()
                     assert report[1] == (2 if el2 else 1) and report[4] == dtb_address, report
                     if painted:
-                        check_panel(pixels, original, geometry.get("width", WIDTH),
-                                    geometry.get("height", HEIGHT), arena_stride,
-                                    0x3fffffff if fmt == "x2r10g10b10" else 0xffffff,
-                                    qr=bridge, qr_modules=qr_modules)
                         command("pmemsave", val=image_base + syms["apple_probe_console_text"],
                                 size=8192, filename=str(tmp / "text"))
                         text = (tmp / "text").read_bytes().split(b"\0", 1)[0].decode("ascii")
+                        check_panel(pixels, original, geometry.get("width", WIDTH),
+                                    geometry.get("height", HEIGHT), arena_stride,
+                                    0x3fffffff if fmt == "x2r10g10b10" else 0xffffff,
+                                    qr=bridge, qr_modules=qr_modules, timing_qr=timing_qr)
                         if bridge:
                             assert "AEGIS APPLE KERNEL BRIDGE - PREPARING EL1\n" in text
                             assert "AEGIS V3" not in text

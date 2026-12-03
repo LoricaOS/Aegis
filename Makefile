@@ -209,7 +209,7 @@ USERSPACE_SRCS = \
     kernel/syscall/sys_disk.c kernel/syscall/futex.c \
     kernel/syscall/fd_waitq.c \
     kernel/syscall/uaccess_check.c \
-    kernel/proc/proc.c kernel/proc/elf.c
+    kernel/proc/proc.c kernel/proc/elf.c kernel/proc/startup.c
 
 BOOT_SRC  = kernel/arch/x86_64/boot.asm
 
