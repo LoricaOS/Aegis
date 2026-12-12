@@ -124,8 +124,8 @@ void cap_policy_detect_first_boot(void);
 
 /* Look up the policy for a binary by full exe_path.
  * Extracts basename (everything after last '/') and compares.
- * Returns pointer to entry, or NULL if no policy found. */
-const cap_policy_entry_t *cap_policy_lookup(const char *exe_path);
+ * Copies a stable entry to out (optional). Returns 1 if found, 0 otherwise. */
+int cap_policy_lookup(const char *exe_path, cap_policy_entry_t *out);
 
 /* True iff the first-boot exception is live (g_first_boot) AND this binary's
  * policy declares a firstboot-tier cap — i.e. this exec is the anchored setup

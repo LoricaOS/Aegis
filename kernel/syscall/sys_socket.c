@@ -163,10 +163,11 @@ static uint16_t s_ephem_next = EPHEM_PORT_BASE;
 static uint16_t
 ephem_port_next(void)
 {
+    irqflags_t fl = sock_lock_acquire();
     uint16_t p = s_ephem_next;
-    uint16_t off = (uint16_t)(p - EPHEM_PORT_BASE);
-    off = (uint16_t)((off + 1u) & (EPHEM_PORT_COUNT - 1u));
-    s_ephem_next = (uint16_t)(EPHEM_PORT_BASE + off);
+    s_ephem_next = (uint16_t)(EPHEM_PORT_BASE +
+        ((p - EPHEM_PORT_BASE + 1u) & (EPHEM_PORT_COUNT - 1u)));
+    sock_lock_release(fl);
     return p;
 }
 
@@ -245,7 +246,7 @@ sys_bind(uint64_t fd, uint64_t addr, uint64_t addrlen)
         k_sockaddr_un_t sun;
         __builtin_memset(&sun, 0, sizeof(sun));
         uint32_t copy_len = addrlen < sizeof(sun) ? (uint32_t)addrlen : (uint32_t)sizeof(sun);
-        copy_from_user(&sun, (const void *)(uintptr_t)addr, copy_len);
+        if (copy_from_user(&sun, (const void *)(uintptr_t)addr, copy_len) != 0) return SYS_ERR(EFAULT);
         if (sun.sun_family != AF_UNIX) return SYS_ERR(EINVAL);
         sun.sun_path[UNIX_PATH_MAX - 1] = '\0';
         int rc = unix_sock_bind(uid, sun.sun_path);
@@ -255,25 +256,25 @@ sys_bind(uint64_t fd, uint64_t addr, uint64_t addrlen)
     sock_t *s; uint32_t sid;
     uint64_t err = get_sock_from_pin(&pin, &s, &sid);
     if (err) return err;
+    if (s->state != SOCK_CREATED || s->local_port != 0) return SYS_ERR(EINVAL);
 
     if (s->domain == AF_INET6) {
         if (addrlen < sizeof(k_sockaddr_in6_t)) return SYS_ERR(EINVAL);
         if (!user_ptr_valid(addr, sizeof(k_sockaddr_in6_t))) return SYS_ERR(EFAULT);
         k_sockaddr_in6_t sa;
-        copy_from_user(&sa, (const void *)(uintptr_t)addr, sizeof(sa));
+        if (copy_from_user(&sa, (const void *)(uintptr_t)addr, sizeof(sa)) != 0) return SYS_ERR(EFAULT);
         if (sa.sin6_family != AF_INET6) return SYS_ERR(EINVAL);
         static const ip6_addr_t any;
         ip6_addr_t local; ipv6_get_linklocal(&local);
         if (!ipv6_addr_equal(&sa.sin6_addr, &any) &&
             !ipv6_addr_equal(&sa.sin6_addr, &local)) return SYS_ERR(EADDRNOTAVAIL);
-        s->local_ip6 = sa.sin6_addr;
         uint16_t port = ntohs(sa.sin6_port);
         if (port == 0) {
             if (udp_ensure_local_port(s, sid) != 0) return SYS_ERR(EADDRINUSE);
         } else {
-            s->local_port = port;
             if (udp_bind(port, sid) != 0) return SYS_ERR(EADDRINUSE);
         }
+        s->local_ip6 = sa.sin6_addr;
         s->state = SOCK_BOUND;
         return 0;
     }
@@ -283,7 +284,7 @@ sys_bind(uint64_t fd, uint64_t addr, uint64_t addrlen)
     if (!user_ptr_valid(addr, sizeof(k_sockaddr_in_t))) return SYS_ERR(EFAULT);
 
     k_sockaddr_in_t sa;
-    copy_from_user(&sa, (const void *)(uintptr_t)addr, sizeof(sa));
+    if (copy_from_user(&sa, (const void *)(uintptr_t)addr, sizeof(sa)) != 0) return SYS_ERR(EFAULT);
     if (sa.sin_family != AF_INET) return SYS_ERR(EINVAL);
 
     uint16_t port = ntohs(sa.sin_port);
@@ -298,7 +299,6 @@ sys_bind(uint64_t fd, uint64_t addr, uint64_t addrlen)
             return SYS_ERR(EACCES);
     }
 
-    s->local_ip = sa.sin_addr;
 
     /* Wildcard bind (port 0): assign an ephemeral port, as Linux does.  musl's
      * DNS resolver binds its UDP socket to 0.0.0.0:0 expecting an auto-assigned
@@ -314,25 +314,16 @@ sys_bind(uint64_t fd, uint64_t addr, uint64_t addrlen)
              * binds get distinct ports (no tick-granularity reuse). */
             s->local_port = ephem_port_next();
         }
+        s->local_ip = sa.sin_addr;
         s->state = SOCK_BOUND;
         return 0;
     }
 
+    if (s->type == SOCK_TYPE_DGRAM && udp_bind(port, sid) != 0)
+        return SYS_ERR(EADDRINUSE);
     s->local_port = port;
-    s->state      = SOCK_BOUND;
-
-    /* Register with TCP or UDP binding layer */
-    if (s->type == SOCK_TYPE_DGRAM) {
-        /* Release any previous binding first. Rebinding used to leak the old
-         * port registration, so after this socket closed and its slot was
-         * recycled the stale entry still pointed at the same sid — and the new
-         * owner of that slot received datagrams addressed to a port it never
-         * bound. */
-        if (s->local_port != 0 && s->local_port != port)
-            udp_unbind(s->local_port);
-        return udp_bind(port, sid) == 0 ? 0 : SYS_ERR(EADDRINUSE);
-    }
-    /* TCP: binding is stored in sock_t; actual listen registration happens in sys_listen */
+    s->local_ip = sa.sin_addr;
+    s->state = SOCK_BOUND;
     return 0;
 }
 
@@ -355,9 +346,9 @@ sys_listen(uint64_t fd, uint64_t backlog)
     if (s->type != SOCK_TYPE_STREAM) return SYS_ERR(EOPNOTSUPP);
     if (s->state < SOCK_BOUND) return SYS_ERR(EINVAL);  /* EINVAL: must bind first */
 
+    if (tcp_listen(s->local_port, sid) != 0) return SYS_ERR(EADDRINUSE);
     s->state = SOCK_LISTENING;
-
-    return tcp_listen(s->local_port, sid) == 0 ? 0 : SYS_ERR(EADDRINUSE);
+    return 0;
 }
 
 /* ── sys_accept ────────────────────────────────────────────────────────── */
@@ -396,63 +387,54 @@ do_accept(uint64_t fd, uint64_t addr, uint64_t addrlen, uint64_t flags)
     aegis_process_t *proc = current_proc();
 
     for (;;) {
-        /* Check accept queue */
-        /* Pop the queue ATOMICALLY. head/tail were read and advanced with no
-         * lock, so two threads accept()ing the same listener could both read
-         * the same accept_head and receive the SAME connection on two
-         * different fds — two processes then reading and writing one TCP
-         * stream. sock_lock is the listener's own lock and this is a couple of
-         * loads and a store. */
-        uint32_t conn_id;
-        int have_conn = 0;
-        {
-            irqflags_t afl = sock_lock_acquire();
-            if (ls->accept_head != ls->accept_tail) {
-                conn_id = ls->accept_queue[ls->accept_head];
-                ls->accept_head = (ls->accept_head + 1) & 7;
-                have_conn = 1;
-            }
-            sock_lock_release(afl);
-        }
-        if (have_conn) {
-
-            /* Allocate a new sock_t for this connected peer */
+        if (tcp_accept_ready(lsid)) {
             int new_sid = sock_alloc(SOCK_TYPE_STREAM);
             if (new_sid < 0) return (sock_unref(lsid), SYS_ERR(ENOMEM));
-            sock_t *ns = sock_get((uint32_t)new_sid);
-            ns->state       = SOCK_CONNECTED;
-            ns->domain      = AF_INET;
-            ns->tcp_conn_id = conn_id;
-            ns->nonblocking = (flags & SOCK_FLAG_NONBLOCK) ? 1 : 0;
-
-            /* Copy peer address from tcp_conn_t */
-            tcp_conn_get_addr(conn_id, &ns->remote_ip, &ns->remote_port,
-                              &ns->local_ip, &ns->local_port);
-
-            /* Point tcp_conn back to this new socket */
-            tcp_conn_set_sock(conn_id, (uint32_t)new_sid);
-
-            /* Fill caller's addr struct */
-            if (addr && addrlen) {
-                if (!user_ptr_valid(addr, sizeof(k_sockaddr_in_t)))
-                    return (sock_unref(lsid), SYS_ERR(EFAULT));
-                if (!user_ptr_valid(addrlen, sizeof(uint32_t)))
-                    return (sock_unref(lsid), SYS_ERR(EFAULT));
-                k_sockaddr_in_t sa;
-                sa.sin_family = AF_INET;
-                sa.sin_port   = htons(ns->remote_port);
-                sa.sin_addr   = ns->remote_ip;
-                __builtin_memset(sa.sin_zero, 0, 8);
-                uint32_t outlen = sizeof(sa);
-                copy_to_user((void *)(uintptr_t)addrlen, &outlen, sizeof(uint32_t));
-                copy_to_user((void *)(uintptr_t)addr, &sa, sizeof(sa));
+            tcp_conn_t accepted;
+            int conn_id = tcp_accept(lsid, (uint32_t)new_sid, &accepted);
+            if (conn_id < 0) {
+                sock_unref((uint32_t)new_sid);
+                continue;  /* stale queue entries were discarded */
             }
+            sock_t *ns = sock_get((uint32_t)new_sid);
+            ns->state = SOCK_CONNECTED;
+            ns->tcp_conn_id = (uint32_t)conn_id;
+            ns->nonblocking = (flags & SOCK_FLAG_NONBLOCK) ? 1 : 0;
+            ns->remote_ip = accepted.remote_ip;
+            ns->remote_port = accepted.remote_port;
+            ns->local_ip = accepted.local_ip;
+            ns->local_port = accepted.local_port;
 
+            if (addr && addrlen) {
+                uint32_t capacity;
+                if (!user_ptr_valid(addrlen, sizeof(capacity)) ||
+                    copy_from_user(&capacity, (const void *)(uintptr_t)addrlen,
+                                   sizeof(capacity)) != 0) {
+                    tcp_conn_abort((uint32_t)new_sid, (uint32_t)conn_id);
+                    sock_unref((uint32_t)new_sid);
+                    return (sock_unref(lsid), SYS_ERR(EFAULT));
+                }
+                k_sockaddr_in_t sa = {0};
+                sa.sin_family = AF_INET;
+                sa.sin_port = htons(ns->remote_port);
+                sa.sin_addr = ns->remote_ip;
+                uint32_t outlen = sizeof(sa);
+                uint32_t n = capacity < outlen ? capacity : outlen;
+                if ((n && (!user_ptr_valid(addr, n) ||
+                     copy_to_user((void *)(uintptr_t)addr, &sa, n) != 0)) ||
+                    copy_to_user((void *)(uintptr_t)addrlen, &outlen,
+                                 sizeof(outlen)) != 0) {
+                    tcp_conn_abort((uint32_t)new_sid, (uint32_t)conn_id);
+                    sock_unref((uint32_t)new_sid);
+                    return (sock_unref(lsid), SYS_ERR(EFAULT));
+                }
+            }
             uint32_t fd_flags = (flags & SOCK_FLAG_CLOEXEC) ? VFS_FD_CLOEXEC : 0;
             int new_fd = sock_open_fd((uint32_t)new_sid, proc, fd_flags);
             if (new_fd < 0) {
-                sock_free((uint32_t)new_sid);
-                return (sock_unref(lsid), SYS_ERR(ENOMEM));
+                tcp_conn_abort((uint32_t)new_sid, (uint32_t)conn_id);
+                sock_unref((uint32_t)new_sid);
+                return (sock_unref(lsid), SYS_ERR(EMFILE));
             }
             return (sock_unref(lsid), (uint64_t)new_fd);
         }
@@ -466,7 +448,7 @@ do_accept(uint64_t fd, uint64_t addr, uint64_t addrlen, uint64_t flags)
          * re-runs the authoritative dequeue above. */
         int rc;
         wait_event_interruptible(&ls->poll_waiters,
-            ls->accept_head != ls->accept_tail, rc);
+            tcp_accept_ready(lsid), rc);
         if (rc == BLOCK_EINTR)
             return (sock_unref(lsid), SYS_ERR(EINTR));
     }
@@ -614,10 +596,8 @@ udp_ensure_local_port(sock_t *s, uint32_t sid)
     for (i = 0; i < EPHEM_PORT_COUNT; i++) {
         uint16_t port = (uint16_t)(EPHEM_PORT_BASE +
                         (((uint32_t)base - EPHEM_PORT_BASE + i) & (EPHEM_PORT_COUNT - 1u)));
-        if (udp_bind(port, sid) == 0) {
-            s->local_port = port;
+        if (udp_bind(port, sid) == 0 || s->local_port != 0)
             return 0;
-        }
     }
     return -1;
 }

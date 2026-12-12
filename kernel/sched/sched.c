@@ -1255,6 +1255,8 @@ sched_block(void)
 void
 sched_wake_locked(aegis_task_t *task)
 {
+    if (!task || task->state == TASK_ZOMBIE)
+        return;
     /* Caller holds sched_lock.  Flip state to TASK_RUNNING and insert the
      * task into the RUNNING-only run queue if it is not already there.
      *

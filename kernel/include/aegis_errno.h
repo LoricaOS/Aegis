@@ -50,6 +50,7 @@
 #define ESRCH            3   /* No such process                     (~4) */
 #define EINTR            4   /* Interrupted syscall (wait_event rc) (~6) */
 #define EIO              5   /* I/O error                           (~3) */
+#define ENXIO            6   /* No such device or controlling terminal   */
 #define E2BIG            7   /* Argument list too long (exec/spawn stack) */
 #define ENOEXEC          8   /* Exec format error                   (~3) */
 #define EBADF            9   /* Bad file descriptor                (~14) */

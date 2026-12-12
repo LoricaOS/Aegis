@@ -120,7 +120,13 @@ syscall_dispatch(syscall_frame_t *frame, uint64_t num,
     case  26: num = 294; break;  /* inotify_init1 */
     case  27: num = 254; break;  /* inotify_add_watch */
     case  28: num = 255; break;  /* inotify_rm_watch (unimplemented) */
-    case 220: num = 56;  break;  /* clone */
+    case 220: {                 /* arm64 clone: TLS precedes child_tid */
+        uint64_t tls = arg4;
+        arg4 = arg5;
+        arg5 = tls;
+        num = 56;
+        break;
+    }
     case 221: num = 59;  break;  /* execve */
     case 216: num = 25;  break;  /* mremap (aarch64 __NR_mremap == 216) */
     case 222: num = 9;   break;  /* mmap */

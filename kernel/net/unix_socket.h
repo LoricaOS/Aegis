@@ -76,6 +76,8 @@ typedef struct {
     /* Pending connections waiting for accept */
     aegis_task_t  *connect_waiter; /* task blocked in connect() */
 
+    uint32_t       listen_pid, listen_uid, listen_gid;
+
     /* Peer credentials (captured at connect time) */
     uint32_t       peer_pid;
     uint32_t       peer_uid;

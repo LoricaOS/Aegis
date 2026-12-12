@@ -229,11 +229,13 @@ int
 udp_bind(uint16_t port, uint32_t sock_id)
 {
     if (port == 0) return -1;
-    if (sock_id == SOCK_NONE) return -1;
+    sock_t *sock = sock_get(sock_id);
+    if (!sock || sock->type != SOCK_TYPE_DGRAM) return -1;
     irqflags_t fl = spin_lock_irqsave(&udp_lock);
     uint32_t i;
     for (i = 0; i < UDP_BINDINGS_MAX; i++) {
-        if (s_udp[i].port == port) {
+        if (s_udp[i].port == port ||
+            (s_udp[i].port != 0 && s_udp[i].sock_id == sock_id)) {
             spin_unlock_irqrestore(&udp_lock, fl);
             return -1; /* EADDRINUSE */
         }
@@ -242,6 +244,7 @@ udp_bind(uint16_t port, uint32_t sock_id)
         if (s_udp[i].port == 0) {
             s_udp[i].port    = port;
             s_udp[i].sock_id = sock_id;
+            sock->local_port = port;
             spin_unlock_irqrestore(&udp_lock, fl);
             return 0;
         }
@@ -256,14 +259,14 @@ udp_bind(uint16_t port, uint32_t sock_id)
  * gets closed leaks its port binding (DHCP retry was the symptom that
  * exposed it: second bind to port 68 failed). */
 void
-udp_unbind(uint16_t port)
+udp_unbind(uint16_t port, uint32_t sock_id)
 {
     if (port == 0) return;
     irqflags_t fl = spin_lock_irqsave(&udp_lock);
     uint32_t i;
     /* udp_bind enforces port uniqueness, so at most one entry matches. */
     for (i = 0; i < UDP_BINDINGS_MAX; i++) {
-        if (s_udp[i].port == port) {
+        if (s_udp[i].port == port && s_udp[i].sock_id == sock_id) {
             s_udp[i].port    = 0;
             s_udp[i].sock_id = SOCK_NONE;
             break;

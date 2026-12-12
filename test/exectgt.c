@@ -37,11 +37,31 @@ static long k_open(const char *p)
     return sys3(SYS_openat, AT_FDCWD, (long)p, 0 /* O_RDONLY */);
 }
 
-void _start(void)
+/* Capture the ABI stack before a C prologue changes SP. */
+#ifdef __aarch64__
+__asm__(".global _start\n_start:\nmov x0, sp\nbl test_main\n1: b 1b\n");
+#else
+__asm__(".global _start\n_start:\nmov %rsp, %rdi\nand $-16, %rsp\ncall test_main\n1: jmp 1b\n");
+#endif
+
+__attribute__((used)) static void test_main(const unsigned long *stack)
 {
     const char *m = "[KTEST] exec-target running\n";
     unsigned n = 0; while (m[n]) n++;
     sys3(SYS_write, 2, (long)m, n);
+
+    /* The test policy adds NET_SOCKET, absent in the caller. The new image
+     * must receive AT_SECURE=1 so an ELF interpreter rejects unsafe LD_* env. */
+    unsigned long argc = *stack++;
+    if (argc > 64) sys3(SYS_exit, 46, 0, 0);
+    stack += argc + 1;
+    unsigned envc = 0;
+    while (*stack && envc++ < 32) stack++;
+    stack++;
+    int secure = 0;
+    for (unsigned i = 0; i < 32 && stack[0]; i++, stack += 2)
+        if (stack[0] == 23 && stack[1] == 1) secure = 1;
+    if (!secure) sys3(SYS_exit, 47, 0, 0);
 
     /* Service-tier privilege-laundering guard: this binary ships a policy of
      * `service DISK_ADMIN` (test rootfs /etc/aegis/caps.d/exectest). DISK_ADMIN

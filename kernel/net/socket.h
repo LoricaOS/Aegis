@@ -65,9 +65,6 @@ typedef struct {
      * tcp_conn_recv() and the tcp_conn_t.sock_id back-reference. */
     uint32_t      sock_id;
     uint32_t      tcp_conn_id;   /* index into tcp_conn table; SOCK_NONE if none */
-    /* accept queue: ring of completed tcp_conn_id values */
-    uint32_t      accept_queue[8];
-    uint8_t       accept_head, accept_tail;
     /* UDP receive ring — lazily kva-allocated (UDP_RX_SLOTS slots) only for
      * SOCK_DGRAM sockets, NULL otherwise.  Was an inline udp_rx[UDP_RX_SLOTS]
      * array = ~12 KB embedded in EVERY slot (all 128, TCP and free alike) =

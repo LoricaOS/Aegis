@@ -124,13 +124,10 @@ sys_exit(uint64_t arg1)
         /* clear_child_tid: write 0 and futex wake (for pthread_join) */
         if (sched_current()->clear_child_tid) {
             uint32_t zero = 0;
-            /* Fault in the (possibly lazy-mmap'd) TLS page before writing —
-             * vmm_write_user_bytes silently drops writes to not-present pages. */
-            if (user_ptr_valid(sched_current()->clear_child_tid, sizeof(zero)))
-                vmm_write_user_bytes(proc->pml4_phys,
-                                     sched_current()->clear_child_tid,
-                                     &zero, sizeof(zero));
-            futex_wake_addr(sched_current()->clear_child_tid, 1, proc->pml4_phys);
+            uint64_t addr = sched_current()->clear_child_tid;
+            if (user_ptr_valid(addr, sizeof(zero)) &&
+                copy_to_user((void *)(uintptr_t)addr, &zero, sizeof(zero)) == 0)
+                futex_wake_addr(addr, 1, proc->pml4_phys);
         }
 
         /* Session leader exit: SIGHUP + SIGCONT to foreground group */
@@ -338,23 +335,29 @@ sys_clone(syscall_frame_t *frame, uint64_t flags, uint64_t child_stack,
      * bits don't get silently downgraded to a plain thread/fork clone. The
      * recognised set (incl. the legacy CLONE_DETACHED that musl sets) is in
      * CLONE_IMPLEMENTED_MASK above. */
-    if (cl & ~(uint32_t)CLONE_IMPLEMENTED_MASK)
+    if ((flags >> 32) || (cl & ~(uint32_t)CLONE_IMPLEMENTED_MASK))
         return SYS_ERR(EINVAL);
 
-    /* Without CLONE_VM this is a plain fork. Pass the caller's rdi/rsi/rdx
-     * (= flags/child_stack/ptid for a clone) so the child inherits them. */
-    if (!(cl & CLONE_VM))
+    /* Reject invalid return/TLS addresses before either clone route. */
+    uint64_t user_rsp = child_stack ? child_stack : FRAME_SP(frame);
+    if (user_rsp > USER_ADDR_MAX ||
+        ((cl & CLONE_SETTLS) && tls > USER_ADDR_MAX) ||
+        ((cl & CLONE_PARENT_SETTID) && ptid > USER_ADDR_MAX - sizeof(uint32_t)) ||
+        ((cl & (CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID)) &&
+         ctid > USER_ADDR_MAX - sizeof(uint32_t)))
+        return SYS_ERR(EFAULT);
+
+    if (!(cl & CLONE_VM)) {
+        /* The fork route does not implement clone's TLS/TID/sharing options. */
+        if (cl & ~CLONE_DETACHED)
+            return SYS_ERR(EINVAL);
         return sys_fork(frame, flags, child_stack, ptid);
-
-    /* ── Thread creation (CLONE_VM set) ─────────────────────────────────── */
-
-    /* H4: Reject kernel addresses for TLS pointer. */
-    if ((cl & CLONE_SETTLS) && tls >= 0xFFFF800000000000ULL)
-        return SYS_ERR(EFAULT);
-
-    /* H3: Reject kernel addresses for CLONE_CHILD_CLEARTID pointer. */
-    if ((cl & CLONE_CHILD_CLEARTID) && ctid >= 0xFFFF800000000000ULL)
-        return SYS_ERR(EFAULT);
+    }
+    /* Independent processes cannot concurrently borrow an unowned PML4.
+     * Thread groups and suspended-parent vfork have explicit teardown rules. */
+    if (!(cl & (CLONE_THREAD | CLONE_VFORK)) ||
+        ((cl & CLONE_THREAD) && (cl & CLONE_VFORK)))
+        return SYS_ERR(EINVAL);
 
     aegis_task_t    *parent_task = sched_current();
     if (!parent_task || !parent_task->is_user)
@@ -527,7 +530,6 @@ sys_clone(syscall_frame_t *frame, uint64_t flags, uint64_t child_stack,
      * → iretq to user space.  Only difference: when child_stack != 0, use
      * child_stack instead of frame->user_rsp for the iretq RSP slot. */
     uint64_t *sp = (uint64_t *)(kstack + 4 * 4096);
-    uint64_t user_rsp = child_stack ? child_stack : FRAME_SP(frame);
 
 #ifdef __aarch64__
     extern void fork_child_return(void);
@@ -605,29 +607,29 @@ sys_clone(syscall_frame_t *frame, uint64_t flags, uint64_t child_stack,
     /* Update TSS RSP0 for parent (it remains current) */
     arch_set_kernel_stack(parent_task->kernel_stack_top);
 
-    /* 8. Add child to run queue. */
+    /* Finish user stores before publishing a runnable child. copy_to_user
+     * enforces WRITE and breaks COW; the physical-window helper does neither. */
+    uint32_t tid_val = child->pid;
+    if (((cl & CLONE_PARENT_SETTID) &&
+         (!user_ptr_valid(ptid, sizeof(tid_val)) ||
+          copy_to_user((void *)(uintptr_t)ptid, &tid_val, sizeof(tid_val)))) ||
+        ((cl & CLONE_CHILD_SETTID) &&
+         (!user_ptr_valid(ctid, sizeof(tid_val)) ||
+          copy_to_user((void *)(uintptr_t)ctid, &tid_val, sizeof(tid_val))))) {
+        if (cl & CLONE_THREAD) parent->thread_count--;
+        kva_free_pages(kstack, 4);
+        vma_free(child);
+        fd_table_unref(child->fd_table);
+        kva_free_pages(child, 2);
+        return SYS_ERR(EFAULT);
+    }
+    if (is_vfork) {
+        child->vfork_parent = parent_task;
+        parent_task->waiting_for = child->pid;
+        vfork_freeze_add(parent->tgid);
+    }
     sched_add(&child->task);
     __atomic_fetch_add(&s_fork_count, 1, __ATOMIC_RELAXED);
-
-    /* 9. CLONE_PARENT_SETTID: write child tid to parent's *ptid. */
-    if (cl & CLONE_PARENT_SETTID) {
-        if (user_ptr_valid(ptid, 4)) {
-            uint32_t tid_val = child->pid;
-            vmm_write_user_bytes(parent->pml4_phys, ptid,
-                                 &tid_val, sizeof(tid_val));
-        }
-    }
-
-    /* 10. CLONE_CHILD_SETTID: write child tid to child's *ctid.
-     * Same address space (CLONE_VM), so use parent's PML4. */
-    if (cl & CLONE_CHILD_SETTID) {
-        uint32_t tid_val = child->pid;
-        /* ctid is in the child's lazily-mmap'd TLS (shared CLONE_VM space, so
-         * current==parent); fault it in or the tid write is silently dropped. */
-        if (user_ptr_valid(ctid, sizeof(tid_val)))
-            vmm_write_user_bytes(parent->pml4_phys, ctid,
-                                 &tid_val, sizeof(tid_val));
-    }
 
     /* 11. CLONE_VFORK: block parent until the child leaves the shared address
      * space. Aegis wakes the vfork parent on child EXIT (the SIGCHLD path in
@@ -638,21 +640,7 @@ sys_clone(syscall_frame_t *frame, uint64_t flags, uint64_t child_stack,
      * set so sched_exit's wake scan targets this parent. The `child` TCB stays
      * valid until the parent reaps it (after this returns), so the read is
      * safe. */
-    if (cl & CLONE_VFORK) {
-        /* The child borrows our address space (step 2 shared the PML4). Mark it
-         * so the child's execve un-shares (fresh PML4 + vma_table) instead of
-         * freeing OUR pages, and wakes us. Block until the child execs (clears
-         * vfork_parent) or exits (becomes a zombie). Loop: sched_block() may
-         * return early (lost-wakeup guard), and running concurrently while the
-         * child still shares our VM would corrupt both. */
-        child->vfork_parent = parent_task;
-        parent_task->waiting_for = child->pid;
-        /* Freeze this thread group's OTHER threads for the vfork window so none
-         * of them races the child in the shared address space (the child shares
-         * our PML4 until it execs).  Cleared by the child's execve (before it
-         * wakes us) or by sched_exit if the child dies first.  vfork_freeze_add
-         * is self-locking (takes sched_lock); we do not hold it here. */
-        vfork_freeze_add(parent->tgid);
+    if (is_vfork) {
         /* Block via sched_block_locked so the condition recheck and the
          * transition to TASK_BLOCKED are ONE critical section under sched_lock,
          * closing the same lost-wakeup window fixed in sys_waitpid: a child that

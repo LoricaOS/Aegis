@@ -11,6 +11,8 @@
 extern uint8_t g_use_xsave;
 #endif
 
+extern spinlock_t sched_lock;
+
 #define TASK_RUNNING  0U
 #define TASK_BLOCKED  1U
 #define TASK_ZOMBIE   2U

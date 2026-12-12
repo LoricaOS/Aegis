@@ -23,6 +23,17 @@
 _Static_assert(sizeof(execve_argbuf_t) <= EXECVE_ARGBUF_PAGES * 4096,
                "EXECVE_ARGBUF_PAGES too small for execve_argbuf_t");
 
+/* Tell the dynamic loader when policy grants authority the caller lacked. */
+static int
+exec_gains_caps(const cap_slot_t *before, const cap_slot_t *after)
+{
+    for (uint32_t i = 0; i < CAP_TABLE_SIZE; i++)
+        if (after[i].kind != CAP_KIND_NULL &&
+            cap_check(before, CAP_TABLE_SIZE, after[i].kind, after[i].rights) != 0)
+            return 1;
+    return 0;
+}
+
 /* Copy a NULL-terminated user array of C-strings into a FLAT kernel buffer:
  * up to `max` entries, appended NUL-separated into strbuf[strbuf_sz], with a
  * NULL-terminated pointer table ptrs[0..n] pointing into strbuf. Returns the
@@ -40,7 +51,8 @@ copy_user_argv(uint64_t arr_uptr, char *strbuf, int strbuf_sz, char *ptrs[], int
         if (!user_ptr_valid(ptr_addr, 8))
             return -1;
         uint64_t str_ptr;
-        copy_from_user(&str_ptr, (const void *)(uintptr_t)ptr_addr, 8);
+        if (copy_from_user(&str_ptr, (const void *)(uintptr_t)ptr_addr, 8))
+            return -1;
         if (!str_ptr)
             break;  /* NULL terminator */
         ptrs[n] = &strbuf[off];
@@ -50,7 +62,8 @@ copy_user_argv(uint64_t arr_uptr, char *strbuf, int strbuf_sz, char *ptrs[], int
             if (!user_ptr_valid(str_ptr, 1))
                 return -1;
             char c;
-            copy_from_user(&c, (const void *)(uintptr_t)str_ptr, 1);
+            if (copy_from_user(&c, (const void *)(uintptr_t)str_ptr, 1))
+                return -1;
             strbuf[off++] = c;
             str_ptr++;
             if (c == '\0')
@@ -104,6 +117,9 @@ sys_execve(syscall_frame_t *frame,
            uint64_t path_uptr, uint64_t argv_uptr, uint64_t envp_uptr)
 {
     aegis_process_t *proc = current_proc();
+    cap_slot_t prior_caps[CAP_TABLE_SIZE];
+    __builtin_memcpy(prior_caps, proc->caps, sizeof(prior_caps));
+    int prior_admin = proc->admin_session;
     if (!random_is_ready())
         return SYS_ERR(EAGAIN);
     /* Allocate argv working area from kva — too large for kernel stack. */
@@ -125,7 +141,8 @@ sys_execve(syscall_frame_t *frame,
             if (!user_ptr_valid(path_uptr + i, 1))
                 { ret = SYS_ERR(EFAULT); goto done; }
             char c;
-            copy_from_user(&c, (const void *)(uintptr_t)(path_uptr + i), 1);
+            if (copy_from_user(&c, (const void *)(uintptr_t)(path_uptr + i), 1))
+                { ret = SYS_ERR(EFAULT); goto done; }
             path[i] = c;
             if (c == '\0') break;
         }
@@ -385,6 +402,8 @@ reload_binary:
         proc->admin_session = 1;
         proc->admin_session_firstboot = 1;   /* not credential-backed */
     }
+    int secure_exec = exec_gains_caps(prior_caps, proc->caps) ||
+                      (proc->admin_session && !prior_admin);
 
     /* C2: Reset signal state across exec — pending signals, mask, and all
      * signal dispositions must be cleared.  Matches POSIX exec semantics:
@@ -432,7 +451,7 @@ reload_binary:
              * process's already-granted caps. */
             if (!elf_interp_trusted(er.interp, (uint16_t)proc->uid,
                                     (uint16_t)proc->gid,
-                                    cap_policy_lookup(path) != 0)) {
+                                    cap_policy_lookup(path, 0))) {
                 printk("[EXEC] refused untrusted PT_INTERP: %s\n", er.interp);
                 sched_exit(); __builtin_unreachable();
             }
@@ -554,11 +573,11 @@ reload_binary:
      * + envc (envp pointers)
      * + 1 (envp NULL)
      * + auxv pairs × 2 qwords each:
-     *     7 base: PHDR, PHNUM, PAGESZ, ENTRY, RANDOM, PHENT, NULL
+     *     8 base: PHDR, PHNUM, PAGESZ, ENTRY, RANDOM, PHENT, SECURE, NULL
      *   + 1 if interp: AT_BASE
      */
     {
-    uint64_t auxv_qwords = has_interp ? 16 : 14;
+    uint64_t auxv_qwords = has_interp ? 18 : 16;
     uint64_t table_qwords = (uint64_t)(argc2) + (uint64_t)envc + 3 + auxv_qwords;
     uint64_t table_bytes  = table_qwords * 8ULL;
 
@@ -660,6 +679,12 @@ reload_binary:
             vmm_write_user_u64(proc->pml4_phys, wp, 7ULL); wp += 8;
             vmm_write_user_u64(proc->pml4_phys, wp, INTERP_BASE); wp += 8;
         }
+
+        /* AT_SECURE makes the loader ignore unsafe environment overrides. */
+        if (vmm_write_user_u64(proc->pml4_phys, wp, 23ULL) != 0 ||
+            vmm_write_user_u64(proc->pml4_phys, wp + 8, secure_exec) != 0)
+            { sched_exit(); __builtin_unreachable(); }
+        wp += 16;
 
         /* auxv: AT_NULL (end sentinel) */
         if (vmm_write_user_u64(proc->pml4_phys, wp, 0ULL) != 0)
@@ -922,7 +947,7 @@ sys_spawn(uint64_t path_uptr, uint64_t argv_uptr,
              * was X_OK-checked against above. */
             if (!elf_interp_trusted(er.interp, (uint16_t)parent->uid,
                                     (uint16_t)parent->gid,
-                                    cap_policy_lookup(path) != 0)) {
+                                    cap_policy_lookup(path, 0))) {
                 printk("[EXEC] refused untrusted PT_INTERP: %s\n", er.interp);
                 goto fail_child;
             }
@@ -969,6 +994,7 @@ sys_spawn(uint64_t path_uptr, uint64_t argv_uptr,
 
     /* 8. Build ABI initial stack (same layout as execve) */
     uint64_t sp_va = USER_STACK_TOP_EXEC;
+    uint64_t secure_auxv_va = 0;
 
     /* Stack-underflow guards (mirrors execve): argc<=64 + envc<=32 strings of up
      * to 256 bytes each can total 24 KB, exceeding the 16 KB stack. execve kills
@@ -1024,7 +1050,7 @@ sys_spawn(uint64_t path_uptr, uint64_t argv_uptr,
 
     /* Pointer table: argc + argv + NULL + envp + NULL + auxv */
     {
-        uint64_t auxv_qwords = has_interp ? 16 : 12;
+        uint64_t auxv_qwords = has_interp ? 18 : 14;
         uint64_t table_qwords = (uint64_t)argc + 2 + (uint64_t)envc + 1 + auxv_qwords;
         uint64_t table_bytes  = table_qwords * 8ULL;
 
@@ -1074,6 +1100,10 @@ sys_spawn(uint64_t path_uptr, uint64_t argv_uptr,
             vmm_write_user_u64(child->pml4_phys, wp, 4ULL); wp += 8;  /* AT_PHENT */
             vmm_write_user_u64(child->pml4_phys, wp, 56ULL); wp += 8;
         }
+
+        vmm_write_user_u64(child->pml4_phys, wp, 23ULL); wp += 8; /* AT_SECURE */
+        secure_auxv_va = wp;
+        vmm_write_user_u64(child->pml4_phys, wp, 0ULL); wp += 8;
 
         vmm_write_user_u64(child->pml4_phys, wp, 0ULL); wp += 8;  /* AT_NULL */
         vmm_write_user_u64(child->pml4_phys, wp, 0ULL); wp += 8;
@@ -1314,6 +1344,15 @@ sys_spawn(uint64_t path_uptr, uint64_t argv_uptr,
             child->admin_session = 0;
             child->admin_session_firstboot = 0;
         }
+    }
+
+    /* Publish the final policy/attenuation result before the child can run. */
+    if (vmm_write_user_u64(child->pml4_phys, secure_auxv_va,
+            exec_gains_caps(parent->caps, child->caps) ||
+            (child->admin_session && !parent->admin_session)) != 0) {
+        kva_free_pages(kstack, 4);
+        result = SYS_ERR(EFAULT);
+        goto fail_child;
     }
 
     /* 13. File descriptor table. */

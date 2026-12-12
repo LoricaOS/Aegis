@@ -55,8 +55,8 @@ uint64_t
 sys_set_tid_address(uint64_t arg1)
 {
     aegis_task_t *task = sched_current();
-    if (arg1 && arg1 >= 0xFFFF800000000000ULL)
-        return SYS_ERR(EFAULT);  /* EFAULT — reject kernel addresses */
+    if (arg1 && !user_ptr_valid(arg1, sizeof(uint32_t)))
+        return SYS_ERR(EFAULT);
     task->clear_child_tid = arg1;
     if (!task->is_user) return 1;
     return (uint64_t)((aegis_process_t *)task)->pid;
@@ -132,9 +132,8 @@ uint64_t
 sys_arch_prctl(uint64_t arg1, uint64_t arg2)
 {
     if (arg1 == ARCH_SET_FS) {
-        /* Reject kernel addresses — user process must not set FS base to
-         * kernel space. Corrupts musl TLS → cascading garbage syscalls. */
-        if (arg2 >= 0xFFFF800000000000ULL)
+        /* WRMSR itself faults on noncanonical addresses. */
+        if (arg2 > USER_ADDR_MAX)
             return SYS_ERR(EFAULT);
         sched_current()->fs_base = arg2;
         arch_set_fs_base(arg2);

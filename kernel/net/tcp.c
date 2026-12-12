@@ -87,9 +87,11 @@ static spinlock_t tcp_lock = SPINLOCK_INIT;
  * tcp_connect) must go through this, never a bare kmemset(&s_tcp[i], ...). */
 static void tcp_claim_slot(uint32_t i)
 {
+    uint64_t generation = s_tcp[i].generation + 1;
     uint8_t *rb = s_tcp[i].rbuf;
     uint8_t *sb = s_tcp[i].sbuf;
     kmemset(&s_tcp[i], 0, sizeof(s_tcp[i]));
+    s_tcp[i].generation = generation;
     s_tcp[i].rbuf = rb;
     s_tcp[i].sbuf = sb;
     /* NOT zero: 0 is a perfectly valid socket id (s_socks[0]), so a memset
@@ -418,29 +420,6 @@ static tcp_conn_t *tcp_alloc(void)
     return NULL;
 }
 
-/* tcp_conn_abort — RST the peer and free the conn slot. Used when a handshake
- * has completed but the connection can never be delivered to accept() (the
- * listener's backlog is full or the listener vanished). Leaving such a conn
- * ESTABLISHED leaks its s_tcp[] slot forever: an ESTABLISHED conn with no
- * queued data arms no retransmit timer, so nothing ever reaps it, and the table
- * is shared with every outbound connect() — a peer completing many handshakes
- * to a slow/non-accepting listener would exhaust it (remote DoS). Acquires
- * tcp_lock; must be called OUTSIDE it (respects sock_lock > tcp_lock: callers
- * invoke it after sock_get has released sock_lock). */
-static void tcp_conn_abort(uint32_t conn_id)
-{
-    irqflags_t fl = spin_lock_irqsave(&tcp_lock);
-    if (conn_id < TCP_MAX_CONNS) {
-        tcp_conn_t *c = &s_tcp[conn_id];
-        if (c->state != TCP_CLOSED) {
-            if (c->dev)
-                tcp_send_segment(c->dev, c, TCP_RST | TCP_ACK, NULL, 0);
-            c->state = TCP_CLOSED;   /* slot reclaimable by tcp_alloc */
-        }
-    }
-    spin_unlock_irqrestore(&tcp_lock, fl);
-}
-
 /* wake_poll_waiters — wake any sys_poll / sys_epoll_wait registered on
  * sock_id's embedded poll_waiters waitq. Safe to call with NONE / freed
  * sids; sock_get returns NULL.  Must be called OUTSIDE tcp_lock to
@@ -474,8 +453,6 @@ void tcp_rx(netdev_t *dev, ip4_addr_t src_ip, ip4_addr_t dst_ip,
      * failure.  Done in the post-unlock section (sock_lock > tcp_lock). */
     uint32_t connect_fail_sock_id = SOCK_NONE;
     /* Deferred accept queue push (SYN_RCVD → ESTABLISHED). */
-    uint32_t accept_listener_id = SOCK_NONE;
-    uint32_t accept_conn_id = 0;
 
     tcp_pseudo_hdr_t ph;
     ph.src     = src_ip;
@@ -546,7 +523,7 @@ void tcp_rx(netdev_t *dev, ip4_addr_t src_ip, ip4_addr_t dst_ip,
              * SOCK_NONE (not the 0 that tcp_claim_slot zeroes it to) so the
              * `sock_id != SOCK_NONE` wake guards don't fire a spurious
              * sock_wake(0)/epoll_notify(0) on slot 0. accept() assigns the
-             * real id via tcp_conn_set_sock. */
+             * real id via tcp_accept. */
             conn->sock_id     = SOCK_NONE;
             /* RFC 7323: enable window scaling on this connection only if the
              * incoming SYN carried a Window Scale option.  If so, record the
@@ -609,14 +586,19 @@ void tcp_rx(netdev_t *dev, ip4_addr_t src_ip, ip4_addr_t dst_ip,
                 conn->state    = TCP_ESTABLISHED;
                 printk("[TCP] ESTABLISHED port=%u\n", (uint32_t)conn->local_port);
                 conn->retransmit_at = 0;
-                /* Defer accept() queue push + wake to after tcp_lock release */
-                if (conn->listener_id != SOCK_NONE) {
-                    accept_listener_id = conn->listener_id;
-                    accept_conn_id = (uint32_t)(conn - s_tcp);
+                tcp_conn_t *listener = tcp_find_listener(conn->local_ip,
+                                                         conn->local_port);
+                if (!listener || listener->sock_id != conn->listener_id ||
+                    (uint8_t)(listener->accept_tail - listener->accept_head) >= 8) {
+                    tcp_send_segment(dev, conn, TCP_RST | TCP_ACK, NULL, 0);
+                    conn->state = TCP_CLOSED;
+                } else {
+                    unsigned slot = listener->accept_tail++ & 7;
+                    listener->accept_queue[slot] = (uint32_t)(conn - s_tcp);
+                    listener->accept_generation[slot] = conn->generation;
                     if (wake_count < TCP_RX_WAKE_MAX) {
                         wake_ids[wake_count] = conn->listener_id;
-                        wake_epoll_events[wake_count] = EPOLLIN;
-                        wake_count++;
+                        wake_epoll_events[wake_count++] = EPOLLIN;
                     }
                 }
             }
@@ -1010,24 +992,6 @@ out:
         if (sk && sk->state == SOCK_CONNECTING) sk->state = SOCK_CLOSED;
     }
 
-    /* Accept queue push for SYN_RCVD → ESTABLISHED. */
-    if (accept_listener_id != SOCK_NONE) {
-        sock_t *ls = sock_get(accept_listener_id);
-        int queued = 0;
-        if (ls) {
-            uint8_t next_tail = (uint8_t)((ls->accept_tail + 1) & 7);
-            if (next_tail != ls->accept_head) {
-                ls->accept_queue[ls->accept_tail] = accept_conn_id;
-                ls->accept_tail = next_tail;
-                queued = 1;
-            }
-        }
-        /* Backlog full or listener gone: abort instead of leaking an ESTABLISHED
-         * slot nobody will ever accept (see tcp_conn_abort). sock_get has already
-         * released sock_lock, so taking tcp_lock here honors sock_lock > tcp_lock. */
-        if (!queued)
-            tcp_conn_abort(accept_conn_id);
-    }
 
     {
         uint32_t w;
@@ -1264,7 +1228,7 @@ tcp_listen(uint16_t port, uint32_t sock_id)
  * still SYN_RCVD), and closing the listener discards that queue, so nothing
  * would ever close them and each leaks an s_tcp[] slot. They are identified by
  * sock_id == SOCK_NONE, which is precisely "no socket owns this yet" — accept()
- * assigns the real id via tcp_conn_set_sock, so an ALREADY-ACCEPTED connection
+ * assigns the real id via tcp_accept, so an ALREADY-ACCEPTED connection
  * fails that test and is left untouched. That distinction is load-bearing:
  * listener_id is never cleared on accept, so matching on it alone would RST
  * live, accepted connections out from under their owners when the listener
@@ -1286,8 +1250,7 @@ tcp_unlisten(uint32_t owner, uint16_t port)
         if (s_tcp[i].listener_id != owner) continue;
         if (s_tcp[i].sock_id != SOCK_NONE) continue;  /* accepted — not ours */
         /* Never delivered to a socket: RST the peer rather than leave it
-         * believing an ESTABLISHED connection survives (same reasoning as
-         * tcp_conn_abort, inlined here to keep one tcp_lock acquisition). */
+         * believing an ESTABLISHED connection survives (abort while holding tcp_lock). */
         if (s_tcp[i].dev)
             tcp_send_segment(s_tcp[i].dev, &s_tcp[i], TCP_RST | TCP_ACK, NULL, 0);
         s_tcp[i].state = TCP_CLOSED;
@@ -1632,25 +1595,60 @@ tcp_conn_close(uint32_t sock_id, uint32_t conn_id)
     return 0;
 }
 
-/* tcp_conn_get_addr: fill remote/local address. */
-void
-tcp_conn_get_addr(uint32_t conn_id, ip4_addr_t *rip, uint16_t *rport,
-                  ip4_addr_t *lip, uint16_t *lport)
+/* An accepted connection that could not be published has no user to finish
+ * a FIN handshake. Release it immediately, checking ownership before reset. */
+void tcp_conn_abort(uint32_t sock_id, uint32_t conn_id)
 {
-    if (conn_id >= TCP_MAX_CONNS) return;
-    tcp_conn_t *c = &s_tcp[conn_id];
-    if (rip)   *rip   = c->remote_ip;
-    if (rport) *rport = c->remote_port;
-    if (lip)   *lip   = c->local_ip;
-    if (lport) *lport = c->local_port;
+    irqflags_t fl = spin_lock_irqsave(&tcp_lock);
+    tcp_conn_t *c = tcp_conn_owned_locked(conn_id, sock_id);
+    if (!c || c->state == TCP_CLOSED) {
+        spin_unlock_irqrestore(&tcp_lock, fl);
+        return;
+    }
+    tcp_conn_t wire = *c;
+    c->state = TCP_CLOSED;
+    spin_unlock_irqrestore(&tcp_lock, fl);
+    tcp_send_segment(wire.dev, &wire, TCP_RST | TCP_ACK, NULL, 0);
 }
 
-/* tcp_conn_set_sock: update sock_id back-reference after accept. */
-void
-tcp_conn_set_sock(uint32_t conn_id, uint32_t sock_id)
+static tcp_conn_t *tcp_listener_locked(uint32_t sock_id)
 {
-    if (conn_id >= TCP_MAX_CONNS) return;
-    s_tcp[conn_id].sock_id = sock_id;
+    for (unsigned i = 0; i < TCP_MAX_CONNS; i++)
+        if (s_tcp[i].state == TCP_LISTEN && s_tcp[i].sock_id == sock_id)
+            return &s_tcp[i];
+    return NULL;
+}
+
+int tcp_accept_ready(uint32_t listener_id)
+{
+    irqflags_t fl = spin_lock_irqsave(&tcp_lock);
+    tcp_conn_t *listener = tcp_listener_locked(listener_id);
+    int ready = listener && listener->accept_head != listener->accept_tail;
+    spin_unlock_irqrestore(&tcp_lock, fl);
+    return ready;
+}
+
+int tcp_accept(uint32_t listener_id, uint32_t sock_id, tcp_conn_t *out)
+{
+    irqflags_t fl = spin_lock_irqsave(&tcp_lock);
+    tcp_conn_t *listener = tcp_listener_locked(listener_id);
+    int result = -EAGAIN;
+    while (listener && listener->accept_head != listener->accept_tail) {
+        unsigned slot = listener->accept_head++ & 7;
+        uint32_t id = listener->accept_queue[slot];
+        if (id >= TCP_MAX_CONNS) continue;
+        tcp_conn_t *c = &s_tcp[id];
+        if (c->generation != listener->accept_generation[slot] ||
+            c->listener_id != listener_id || c->sock_id != SOCK_NONE ||
+            (c->state != TCP_ESTABLISHED && c->state != TCP_CLOSE_WAIT))
+            continue;
+        c->sock_id = sock_id;
+        *out = *c;
+        result = (int)id;
+        break;
+    }
+    spin_unlock_irqrestore(&tcp_lock, fl);
+    return result;
 }
 
 /* tcp_conn_get: return pointer to tcp_conn_t for conn_id, or NULL if invalid. */

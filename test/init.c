@@ -69,6 +69,9 @@ static long sys3(long n, long a, long b, long c) { return sys6(n, a, b, c, 0, 0,
 #define SYS_rt_sigreturn 139
 #define SYS_sigaltstack  132
 #define SYS_mmap         222
+#define SYS_mprotect     226
+#define SYS_munmap       215
+#define SYS_set_tid_address 96
 #define SYS_mremap       216
 #define SYS_brk          214
 #define SYS_clock_gettime  113
@@ -106,6 +109,9 @@ static long sys3(long n, long a, long b, long c) { return sys6(n, a, b, c, 0, 0,
 #define SYS_rt_sigreturn 15
 #define SYS_sigaltstack  131
 #define SYS_mmap         9
+#define SYS_mprotect     10
+#define SYS_munmap       11
+#define SYS_set_tid_address 218
 #define SYS_mremap       25
 #define SYS_brk          12
 #define SYS_clock_gettime  228
@@ -214,6 +220,18 @@ static long k_stat_blocks(const void *st)
 #define PROT_RW        0x3        /* PROT_READ | PROT_WRITE */
 #define MAP_ANON_PRIV  0x22       /* MAP_PRIVATE | MAP_ANONYMOUS */
 #define MREMAP_MAYMOVE 1
+
+/* Linux clone places TLS before child-TID on arm64, after it on x86. */
+static long k_clone(long flags, long stack, long ptid, long ctid, long tls)
+{
+#ifdef __aarch64__
+    return sys6(SYS_clone, flags, stack, ptid, tls, ctid, 0);
+#else
+    return sys6(SYS_clone, flags, stack, ptid, ctid, tls, 0);
+#endif
+}
+
+static volatile int g_vm_control;
 
 static unsigned slen(const char *s) { unsigned n = 0; while (s[n]) n++; return n; }
 static void out(const char *s) { sys3(SYS_write, 2, (long)s, slen(s)); }
@@ -378,6 +396,152 @@ void _start(void)
         } else out("[KTEST] FAIL fork/cow\n");
     }
 
+    /* mprotect must preserve private fork isolation across a read-only
+     * source mapping, including PROT_NONE save/restore. Revoking WRITE on a
+     * COW mapping must also revoke the fault handler's permission to write. */
+    total++;
+    {
+        int ok = 1;
+        long page = sys6(SYS_mmap, 0, 4096, PROT_RW, MAP_ANON_PRIV, -1, 0);
+        if (page <= 0) ok = 0;
+        for (int mode = 0; mode < 3 && ok; mode++) {
+            sys3(SYS_mprotect, page, 4096, PROT_RW);
+            *(volatile unsigned *)page = 0x1234;
+            if (mode < 2) ok &= sys3(SYS_mprotect, page, 4096, 1) == 0;
+            long pid = k_clone(SIGCHLD, 0, 0, 0, 0);
+            if (pid == 0) {
+                if (mode == 1 && sys3(SYS_mprotect, page, 4096, 0) != 0)
+                    sys3(SYS_exit, 98, 0, 0);
+                if (sys3(SYS_mprotect, page, 4096, mode == 2 ? 1 : PROT_RW) != 0)
+                    sys3(SYS_exit, 98, 0, 0);
+                *(volatile unsigned *)page = 0x5678;
+                sys3(SYS_exit, 7, 0, 0);
+            }
+            int st = 0;
+            if (pid <= 0 || sys6(SYS_wait4, pid, (long)&st, 0, 0, 0, 0) != pid)
+                ok = 0;
+            else if (mode == 2) ok &= (st & 0x7f) == 11; /* SIGSEGV */
+            else ok &= st == (7 << 8);
+            ok &= *(volatile unsigned *)page == 0x1234;
+        }
+        if (page > 0) sys3(SYS_munmap, page, 4096, 0);
+        if (ok) { pass++; out("[KTEST] PASS mprotect COW isolation and write revocation\n"); }
+        else out("[KTEST] FAIL mprotect COW isolation or revocation\n");
+    }
+
+    /* Exit clear_child_tid must neither bypass read-only permission nor
+     * modify another process's still-shared private frame. */
+    total++;
+    {
+        int ok = 1;
+        long page = sys6(SYS_mmap, 0, 4096, PROT_RW, MAP_ANON_PRIV, -1, 0);
+        if (page <= 0) ok = 0;
+        if (ok) {
+            *(volatile unsigned *)page = 0x7654;
+            ok &= sys3(SYS_mprotect, page, 4096, 1) == 0;
+            long pid = k_clone(SIGCHLD, 0, 0, 0, 0);
+            if (pid == 0) {
+                long tid = sys3(SYS_set_tid_address, page, 0, 0);
+                sys3(SYS_exit, tid > 0 ? 0 : 98, 0, 0);
+            }
+            int st = 0;
+            ok &= pid > 0 && sys6(SYS_wait4, pid, (long)&st, 0, 0, 0, 0) == pid && st == 0;
+            ok &= *(volatile unsigned *)page == 0x7654;
+            sys3(SYS_munmap, page, 4096, 0);
+        }
+        if (ok) { pass++; out("[KTEST] PASS clear-tid respects readonly COW\n"); }
+        else out("[KTEST] FAIL clear-tid readonly COW\n");
+    }
+
+    total++;
+    {
+        int ok = 1;
+        const char *path = "/tmp/.kt-mmap-access";
+        long fd = sys6(SYS_openat, AT_FDCWD, (long)path, 0x242, 0600, 0, 0);
+        if (fd < 0) ok = 0;
+        if (fd >= 0) { ok &= sys3(SYS_write, fd, (long)"mmap", 4) == 4; sys3(SYS_close, fd, 0, 0); }
+        fd = sys6(SYS_openat, AT_FDCWD, (long)path, 1, 0, 0, 0);
+        ok &= fd >= 0 && sys6(SYS_mmap, 0, 4096, 1, 2, fd, 0) == -13;
+        if (fd >= 0) sys3(SYS_close, fd, 0, 0);
+        fd = sys6(SYS_openat, AT_FDCWD, (long)path, 0, 0, 0, 0);
+        ok &= fd >= 0 && sys6(SYS_mmap, 0, 4096, PROT_RW, 1, fd, 0) == -13;
+        long page = fd >= 0 ? sys6(SYS_mmap, 0, 4096, 1, 1, fd, 0) : -1;
+        ok &= page > 0;
+        if (page > 0) { ok &= *(volatile char *)page == 'm'; sys3(SYS_munmap, page, 4096, 0); }
+        if (fd >= 0) sys3(SYS_close, fd, 0, 0);
+        k_unlink(path);
+        if (ok) { pass++; out("[KTEST] PASS mmap fd read/write authority\n"); }
+        else out("[KTEST] FAIL mmap fd authority\n");
+    }
+
+    total++;
+    {
+#ifdef __aarch64__
+        const long bad = 0x0001000000000000L;
+#else
+        const long bad = 0x0000800000000000L;
+#endif
+        const long thread = 0x100 | 0x800 | 0x10000;
+        int ok = k_clone(0x100 | SIGCHLD, 0, 0, 0, 0) == -22;
+        ok &= k_clone(thread | 0x80000, 0, 0, 0, bad) == -14;
+        ok &= k_clone(SIGCHLD | 0x80000, 0, 0, 0, bad) == -14;
+        ok &= k_clone(thread | 0x200000, 0, 0, bad - 2, 0) == -14;
+        ok &= k_clone(thread | 0x100000, 0, bad - 2, 0, 0) == -14;
+        ok &= k_clone(thread, bad, 0, 0, 0) == -14;
+        ok &= k_clone(SIGCHLD, bad, 0, 0, 0) == -14;
+        ok &= k_clone((1L << 40) | SIGCHLD, 0, 0, 0, 0) == -22;
+#ifndef __aarch64__
+        ok &= sys3(158 /* arch_prctl */, 0x1002 /* ARCH_SET_FS */, bad, 0) == -14;
+#endif
+        long page = sys6(SYS_mmap, 0, 4096, PROT_RW, MAP_ANON_PRIV, -1, 0);
+        long stk = sys6(SYS_mmap, 0, 65536, PROT_RW, MAP_ANON_PRIV, -1, 0);
+        if (page <= 0 || stk <= 0) ok = 0;
+        if (page > 0 && stk > 0) {
+            *(volatile unsigned *)page = 0x9876;
+            sys3(SYS_mprotect, page, 4096, 1);
+            ok &= k_clone(thread | 0x100000, stk + 32768, page, 0, 0) == -14;
+            ok &= k_clone(thread | 0x1000000, stk + 32768, 0, page, 0) == -14;
+            ok &= *(volatile unsigned *)page == 0x9876;
+        }
+        if (page > 0) sys3(SYS_munmap, page, 4096, 0);
+        if (stk > 0) sys3(SYS_munmap, stk, 65536, 0);
+        if (ok) { pass++; out("[KTEST] PASS clone VM TLS stack and TID boundaries\n"); }
+        else out("[KTEST] FAIL clone VM TLS stack or TID boundaries\n");
+    }
+
+    /* Positive vfork control: the suspended parent observes a shared write
+     * only after the child exits. Existing thread tests below cover THREAD. */
+    total++;
+    {
+        int ok = 1;
+        long stk = sys6(SYS_mmap, 0, 65536, PROT_RW, MAP_ANON_PRIV, -1, 0);
+        if (stk <= 0) ok = 0;
+        if (ok) {
+            g_vm_control = 0;
+            long pid = k_clone(0x100 | 0x4000 | SIGCHLD, stk + 32768, 0, 0, 0);
+            if (pid == 0) { g_vm_control = 1; sys3(SYS_exit, 0, 0, 0); }
+            int st = 0;
+            ok &= pid > 0 && g_vm_control == 1;
+            ok &= pid > 0 && sys6(SYS_wait4, pid, (long)&st, 0, 0, 0, 0) == pid && st == 0;
+            sys3(SYS_munmap, stk, 65536, 0);
+        }
+        if (ok) { pass++; out("[KTEST] PASS vfork shared VM control\n"); }
+        else out("[KTEST] FAIL vfork shared VM control\n");
+    }
+
+#ifndef __aarch64__
+    total++;
+    {
+        unsigned long flags;
+        /* Timer interrupts occur while user DF is set. The kernel must clear
+         * its own DF before C, while preserving the interrupted user's flag. */
+        __asm__ volatile("std; mov $50000000, %%ecx; 1: dec %%ecx; jnz 1b; pushfq; pop %0; cld"
+                         : "=r"(flags) : : "rcx", "cc", "memory");
+        if (flags & (1UL << 10)) { pass++; out("[KTEST] PASS interrupt user DF preserved\n"); }
+        else out("[KTEST] FAIL interrupt user DF\n");
+    }
+#endif
+
     /* 7. Signal delivery + sigreturn. Install a SIGUSR1 handler, kill self,
      *    and check the handler ran and returned cleanly. On arm64 this
      *    exercises signal_deliver (incl. the x30=restorer fix) and
@@ -517,20 +681,26 @@ void _start(void)
             k_rmdir("/ktrl");
         } else ok = 0;
 
-        long q = sys6(SYS_mmap, 0, 4096, PROT_RW, MAP_ANON_PRIV, -1, 0);
-        if (q > 0) {
+        /* Keep a guard before the test page so mmap cannot merge it into a
+         * neighbor's VMA; reserve then free its growth page explicitly. */
+        long reserve = sys6(SYS_mmap, 0, 12288, 0, MAP_ANON_PRIV, -1, 0);
+        long q = reserve > 0 ? reserve + 4096 : -1;
+        if (q > 0 && sys3(SYS_mprotect, q, 4096, PROT_RW) == 0 &&
+            sys3(SYS_munmap, q + 4096, 4096, 0) == 0) {
+            *(volatile unsigned *)q = 0x13579;
             /* Wraps the address space when unchecked. */
             if (sys6(SYS_mremap, q, 4096, -8192L, MREMAP_MAYMOVE, 0, 0) > 0)
                 ok = 0;
-            /* Huge but non-wrapping: the unpreemptible-scan wedge. If this
-             * regresses, the harness times out rather than failing here. */
+            /* Huge but non-wrapping: the unpreemptible-scan wedge. */
             if (sys6(SYS_mremap, q, 4096, 0x7FFFFFFFFFFF0000L,
                      MREMAP_MAYMOVE, 0, 0) > 0)
                 ok = 0;
-            /* The mapping must be untouched and still growable afterwards. */
-            if (sys6(SYS_mremap, q, 4096, 8192, MREMAP_MAYMOVE, 0, 0) != q)
+            if (*(volatile unsigned *)q != 0x13579 ||
+                sys6(SYS_mremap, q, 4096, 8192, MREMAP_MAYMOVE, 0, 0) != q ||
+                *(volatile unsigned *)q != 0x13579)
                 ok = 0;
         } else ok = 0;
+        if (reserve > 0) sys3(SYS_munmap, reserve, 12288, 0);
 
         if (ok) { pass++; out("[KTEST] PASS readlink/mremap underflow guards\n"); }
         else out("[KTEST] FAIL readlink/mremap underflow guards\n");
