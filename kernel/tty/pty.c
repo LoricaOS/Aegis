@@ -10,6 +10,7 @@
 #include "../sched/waitq.h"
 #include "../sched/wait_event.h"
 #include "../lib/ringbuf.h"
+#include "../include/aegis_errno.h"
 #include <stdint.h>
 
 /* ── Static pool ──────────────────────────────────────────────────── */
@@ -142,18 +143,18 @@ pty_slave_write_out(tty_t *tty, const char *buf, uint32_t len)
  * data available, master closes (hangup), or a signal interrupts.
  * Woken by master_write_fn / master_close_fn (waitq_wake_all(slave_waiters)).
  *
- * Returns 1 on success (char in *out), 0 if interrupted, -5 on hangup.
+ * Returns 1 on success, 0 for empty poll or timeout, -EINTR on signal
+ * or -EIO on hangup.
  */
 static int
-pty_slave_read_raw(tty_t *tty, char *out, int *interrupted)
+pty_slave_read_raw(tty_t *tty, char *out, uint64_t deadline_ns)
 {
 	pty_pair_t *pair = (pty_pair_t *)tty->ctx;
-	*interrupted = 0;
 
 	/*
 	 * Blocking raw read.  The authoritative data/hangup/signal checks run
 	 * under pair->lock at the top of the loop; the block itself goes through
-	 * wait_event_interruptible on slave_waiters (the same queue sys_poll and
+	 * wait_event on slave_waiters (the same queue sys_poll and
 	 * master_write_fn / master_close_fn use), with the lock dropped first —
 	 * wait_event's condition is a lockless hint, re-validated authoritatively
 	 * under pair->lock here.  The lock is fully released before returning,
@@ -171,52 +172,42 @@ pty_slave_read_raw(tty_t *tty, char *out, int *interrupted)
 			spin_unlock_irqrestore(&pair->lock, fl);
 			return 1;
 		}
+		if (!deadline_ns) {
+			spin_unlock_irqrestore(&pair->lock, fl);
+			return 0;
+		}
 		/* Master closed -- hangup */
 		if (!pair->master_open) {
 			spin_unlock_irqrestore(&pair->lock, fl);
-			return -5; /* EIO */
+			return -EIO;
 		}
 		/* Check for pending signals before blocking */
 		if (signal_check_pending()) {
 			spin_unlock_irqrestore(&pair->lock, fl);
-			*interrupted = 1;
-			return 0;
+			return -EINTR;
 		}
-		/* Block until the master writes data or closes.  Drop the lock
-		 * first; wait_event re-validates the condition lockless and the
-		 * loop re-checks authoritatively under pair->lock above.  A
-		 * signal sets rc=-4: report it as an interrupt (matches the
-		 * pre-block signal check). */
 		spin_unlock_irqrestore(&pair->lock, fl);
 		int rc;
-		wait_event_interruptible(&pair->slave_waiters,
-		    ringbuf_count(pair->input_head, pair->input_tail, PTY_BUF_SIZE) > 0
-		    || !pair->master_open, rc);
-		if (rc == -4) {
-			*interrupted = 1;
-			return 0;
+		if (deadline_ns == TTY_WAIT_FOREVER) {
+			wait_event_interruptible(&pair->slave_waiters,
+			    !ringbuf_empty(pair->input_head, pair->input_tail)
+			    || !pair->master_open, rc);
+		} else {
+			/* Schedule in 10 ms ticks, but check actual elapsed time
+			 * after each wake, including early timer ticks. */
+			uint64_t now = arch_clock_mono_ns();
+			if (now >= deadline_ns)
+				return 0;
+			uint64_t ticks = (deadline_ns - now + 9999999) / 10000000;
+			uint64_t wake = arch_get_ticks() + ticks;
+			wait_event_timeout(&pair->slave_waiters,
+			    !ringbuf_empty(pair->input_head, pair->input_tail)
+			    || !pair->master_open, wake, rc);
 		}
+		if (rc == BLOCK_EINTR)
+			return -EINTR;
 		/* Resumes here; loop re-checks authoritatively under lock. */
 	}
-}
-
-/* pty_slave_poll_raw -- non-blocking single-char poll from the master's
- * input ring buffer.  Returns 1 if a character was available (stored in
- * *out), 0 if the buffer is empty.  Used when VMIN=0. */
-static int
-pty_slave_poll_raw(tty_t *tty, char *out)
-{
-	pty_pair_t *pair = (pty_pair_t *)tty->ctx;
-	int got = 0;
-	/* Hold pair->lock across the count check and the pull so the ring
-	 * indices are not raced against a concurrent master_write_fn. */
-	irqflags_t fl = spin_lock_irqsave(&pair->lock);
-	if (ringbuf_count(pair->input_head, pair->input_tail, PTY_BUF_SIZE) > 0) {
-		*out = (char)ringbuf_pull(pair->input_buf, &pair->input_tail, PTY_BUF_SIZE);
-		got = 1;
-	}
-	spin_unlock_irqrestore(&pair->lock, fl);
-	return got;
 }
 
 /* ── Controlling terminal helper ──────────────────────────────────── */
@@ -625,7 +616,6 @@ ptmx_open(int flags, vfs_file_t *out)
 	tty_init_defaults(&pair->tty);
 	pair->tty.write_out = pty_slave_write_out;
 	pair->tty.read_raw  = pty_slave_read_raw;
-	pair->tty.poll_raw  = pty_slave_poll_raw;
 	pair->tty.ctx       = pair;
 
 	/* POSIX: opening the PTY *master* never acquires a controlling

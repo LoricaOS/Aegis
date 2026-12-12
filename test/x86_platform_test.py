@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise x86 ECAM and LAPIC fallback with host-side firmware and MMIO."""
+"""Exercise x86 boot modules, ECAM and LAPIC fallback with host-side firmware and MMIO."""
 
 import os
 from pathlib import Path
@@ -108,8 +108,43 @@ static void timer_bsp_tick(void) { polled++; }
 code += "\n".join((function(acpi, "parse_mcfg"), pcie, function(lapic, "lapic_timer_handler")))
 code += r'''
 
+/* Use the real boot parser without x86-only inline assembly on arm64 hosts. */
+#define ARCH_H
+#include "bootinfo.h"
+typedef bootinfo_region_t aegis_mem_region_t;
+typedef struct {
+    uint64_t addr;
+    uint32_t pitch, width, height;
+    uint8_t bpp, type;
+} arch_fb_info_t;
+#define printk(...) ((void)0)
+#include "arch_mm.c"
+#undef printk
+
 int main(void)
 {
+    /* 17-byte module tags include an empty name, padded to 8-byte alignment.
+     * A fourth module must not displace the unaligned firmware image. */
+    _Alignas(8) uint32_t info[] = {
+        0, 0,
+        3, 17, 0x100000, 0x140000, 0, 0,
+        3, 17, 0x140000, 0x150000, 0, 0,
+        3, 17, 0xffffe123, 0xffffffff, 0, 0,
+        3, 17, 0x160000, 0x161000, 0, 0,
+        0, 8,
+    };
+    info[0] = sizeof(info);
+    uint64_t phys, size;
+    assert(!arch_get_module3(&phys, &size));
+    arch_mm_init(info);
+    assert(arch_get_module(&phys, &size) && phys == 0x100000 && size == 0x40000);
+    assert(arch_get_module2(&phys, &size) && phys == 0x140000 && size == 0x10000);
+    assert(arch_get_module3(&phys, &size) && phys == 0xffffe123 && size == 0x1edc);
+    const aegis_mem_region_t *reserved = arch_mm_get_reserved_regions();
+    assert(arch_mm_reserved_region_count() >= 5);
+    assert(reserved[4].base == 0xffffe000 && reserved[4].len == 0x2000);
+    puts("x86 Multiboot2 firmware reservation: ok");
+
     memset(config, 0xff, sizeof(config));
     config[0][0] = 0x20001000;
     config[1][0] = 0x20011001;
@@ -161,6 +196,7 @@ with tempfile.TemporaryDirectory(prefix="aegis-x86-platform-") as tmp:
     subprocess.run([
         os.environ.get("HOSTCC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
         "-I", str(ARCH), "-I", str(ROOT / "kernel/core"), "-I", str(ROOT / "kernel/mm"),
+        "-I", str(ROOT / "kernel/drivers"),
         str(source), "-o", str(binary),
     ], check=True, timeout=30)
     subprocess.run([str(binary)], check=True, timeout=10)

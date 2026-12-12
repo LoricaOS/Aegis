@@ -7,7 +7,8 @@
  *
  * Command model (§5.7): every command is a chain [request (OUT) | response (IN)]
  * on the control queue; the response is a virtio_gpu_ctrl_hdr whose type tells
- * success (VIRTIO_GPU_RESP_OK_*). Synchronous poll-in-call, like virtio-blk.
+ * success (VIRTIO_GPU_RESP_OK_*). Boot is single-threaded. At runtime the
+ * compositor waits with IRQs enabled and owns the queue for the whole frame.
  *
  * This is the GPU/OpenCL program's foundation; 3D/virgl + compute build on it.
  *
@@ -41,7 +42,8 @@
 
 /* Cap the backing at 1920×1080×4 = 2025 pages; covers 1080p. */
 #define GPU_MAX_FB_PAGES   2160u
-#define GPU_POLL_BUDGET    50000000u
+#define GPU_TIMEOUT_NS     100000000ull  /* 100 ms per command */
+#define GPU_POLL_LIMIT     1000000u      /* backstop if the boot clock stalls */
 
 typedef struct __attribute__((packed)) {
     uint32_t type;
@@ -108,6 +110,8 @@ typedef struct __attribute__((packed)) {
 
 static virtio_dev_t s_gpu;
 static virtq_t      s_ctrlq;
+static uint16_t     s_head;
+static int          s_inflight;
 
 static uintptr_t s_cmd_va;   /* request scratch (one page) */
 static uint64_t  s_cmd_pa;
@@ -129,35 +133,40 @@ _memset(void *d, int v, uint32_t n)
         *p++ = (uint8_t)v;
 }
 
-/* Run one command chain (n OUT segments already built in segs[0..n-2], the IN
- * response segment in segs[n-1]); return the response hdr type, or 0 on failure. */
+/* A timeout does not revoke the device's access to the DMA pages. Reuse
+ * them only after the device returns the exact chain we handed it. */
+static int
+gpu_reap(void)
+{
+    uint16_t cid;
+    uint32_t len;
+    if (!virtq_poll_used(&s_ctrlq, &cid, &len) || cid != s_head)
+        return 0;
+    virtq_free_chain(&s_ctrlq, s_head);
+    s_inflight = 0;
+    return 1;
+}
+
+/* The caller exclusively owns the queue and scratch pages from staging
+ * through response consumption. Return the response type or 0 on failure. */
 static uint32_t
 gpu_exec(const virtq_buf_t *segs, int nseg)
 {
-    uint16_t head;
-    irqflags_t fl = spin_lock_irqsave(&s_ctrlq.lock);
-    if (virtq_publish_chain(&s_ctrlq, segs, nseg, &head) < 0) {
-        spin_unlock_irqrestore(&s_ctrlq.lock, fl);
+    if (virtq_publish_chain(&s_ctrlq, segs, nseg, &s_head) < 0)
         return 0;
-    }
+    s_inflight = 1;
     virtq_notify(&s_ctrlq);
 
-    uint16_t cid;
-    uint32_t len;
-    int done = 0;
-    uint32_t budget;
-    for (budget = 0; budget < GPU_POLL_BUDGET; budget++) {
-        if (virtq_poll_used(&s_ctrlq, &cid, &len)) {
-            virtq_free_chain(&s_ctrlq, cid);
-            done = 1;
+    uint64_t start = arch_clock_mono_ns();
+    for (uint32_t i = 0; i < GPU_POLL_LIMIT; i++) {
+        if (gpu_reap())
+            return ((volatile virtio_gpu_ctrl_hdr_t *)s_resp_va)->type;
+        if (arch_clock_mono_ns() - start >= GPU_TIMEOUT_NS)
             break;
-        }
         arch_pause();
     }
-    spin_unlock_irqrestore(&s_ctrlq.lock, fl);
-    if (!done)
-        return 0;
-    return ((volatile virtio_gpu_ctrl_hdr_t *)s_resp_va)->type;
+    printk("[GPU] WARN: command timeout, waiting for late completion\n");
+    return 0;
 }
 
 /* Simple [request | response] command: request already staged at s_cmd_va. */
@@ -169,6 +178,8 @@ gpu_cmd(uint32_t req_len, uint32_t resp_len)
     segs[1].phys = s_resp_pa; segs[1].len = resp_len; segs[1].write = 1;
     return gpu_exec(segs, 2);
 }
+
+static int gpu_present(void);
 
 void
 virtio_gpu_init(void)
@@ -309,8 +320,6 @@ virtio_gpu_init(void)
         VIRTIO_GPU_RESP_OK_NODATA)
         return;
 
-    s_active = 1;
-
     /* 5. Test pattern: a diagonal RGB gradient (BGRX little-endian = 0xXXRRGGBB). */
     uint32_t x, y;
     for (y = 0; y < hgt; y++) {
@@ -322,17 +331,20 @@ virtio_gpu_init(void)
             row[x] = ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
         }
     }
-    virtio_gpu_flush();
+    /* Stay in the boot IRQ state until the scheduler is ready. */
+    if (!gpu_present())
+        return;
+    s_active = 1;
 
     printk("[GPU] OK: virtio-gpu %ux%u scanout 0 (%u pages backing)\n",
            w, hgt, pages);
 }
 
-void
-virtio_gpu_flush(void)
+static int
+gpu_present(void)
 {
-    if (!s_active)
-        return;
+    if (s_inflight && !gpu_reap())
+        return 0;
 
     virtio_gpu_transfer_to_host_2d_t *t =
         (virtio_gpu_transfer_to_host_2d_t *)s_cmd_va;
@@ -342,7 +354,9 @@ virtio_gpu_flush(void)
     t->r.height     = s_fb_h;
     t->offset       = 0;
     t->resource_id  = GPU_RESOURCE_ID;
-    (void)gpu_cmd(sizeof(*t), sizeof(virtio_gpu_ctrl_hdr_t));
+    if (gpu_cmd(sizeof(*t), sizeof(virtio_gpu_ctrl_hdr_t)) !=
+        VIRTIO_GPU_RESP_OK_NODATA)
+        return 0;
 
     virtio_gpu_resource_flush_t *f = (virtio_gpu_resource_flush_t *)s_cmd_va;
     _memset(f, 0, sizeof(*f));
@@ -350,7 +364,26 @@ virtio_gpu_flush(void)
     f->r.width      = s_fb_w;
     f->r.height     = s_fb_h;
     f->resource_id  = GPU_RESOURCE_ID;
-    (void)gpu_cmd(sizeof(*f), sizeof(virtio_gpu_ctrl_hdr_t));
+    return gpu_cmd(sizeof(*f), sizeof(virtio_gpu_ctrl_hdr_t)) ==
+           VIRTIO_GPU_RESP_OK_NODATA;
+}
+
+void
+virtio_gpu_flush(void)
+{
+    if (!s_active)
+        return;
+
+    /* Only sys_fb_flush calls this, with no locks held. Syscall entry
+     * masks IRQs on both architectures. Enable them even while waiting
+     * for another presenter, so a preempted owner can run. No ISR uses
+     * the control queue or the shared scratch buffers. */
+    irqflags_t flags = arch_irq_save();
+    arch_enable_irq();
+    spin_lock(&s_ctrlq.lock);
+    (void)gpu_present();
+    spin_unlock(&s_ctrlq.lock);
+    arch_irq_restore(flags);
 }
 
 int

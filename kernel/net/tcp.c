@@ -1561,9 +1561,13 @@ tcp_conn_send(uint32_t sock_id, uint32_t conn_id, const void *data, uint16_t len
         sendable = 0;  /* window already full — timer will flush */
     }
     netdev_t *dev = c->dev;
-    /* Arm the retransmit timer for the now-outstanding data. */
-    c->retransmit_at    = (uint32_t)arch_get_ticks() + TCP_RTO_INITIAL;
-    c->retransmit_count = 0;
+    /* Buffering behind a full window must not postpone a pending retry
+     * or reset its backoff. The first write into a closed window still
+     * needs a timer so tcp_tick can send a zero-window probe. */
+    if (sendable || !c->retransmit_at) {
+        c->retransmit_at    = (uint32_t)arch_get_ticks() + TCP_RTO_INITIAL;
+        c->retransmit_count = 0;
+    }
     tcp_conn_t wire = *c;
 
     /* Release tcp_lock before transmitting: ip_send → arp_resolve may block

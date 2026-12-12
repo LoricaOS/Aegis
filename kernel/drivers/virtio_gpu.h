@@ -20,7 +20,7 @@ int virtio_gpu_active(void);
 
 /* Present the current backing framebuffer to the screen (TRANSFER_TO_HOST_2D +
  * RESOURCE_FLUSH of the full scanout). No-op if virtio-gpu is not active.
- * This is the hook a future compositor calls after drawing a frame. */
+ * Task context only, no locks held. Temporarily enables interrupts. */
 void virtio_gpu_flush(void);
 
 /* Return the linear BGRX framebuffer backing + geometry, or NULL/0 if inactive.

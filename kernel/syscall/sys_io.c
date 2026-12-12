@@ -291,11 +291,8 @@ sys_writev(uint64_t arg1, uint64_t arg2, uint64_t arg3)
             /* Same stale-stack leak as sys_write — see the comment there. */
             if (copy_from_user(staging,
                                (const void *)(uintptr_t)(iov.iov_base + vec_written),
-                               chunk) != 0) {
-                if (total == 0)
-                    goto fault;
-                goto done;
-            }
+                               chunk) != 0)
+                goto fault;
             int r = f->ops->write(f->priv, staging, chunk);
             if (r <= 0) {
                 if (r < 0 && total == 0) {
@@ -305,8 +302,9 @@ sys_writev(uint64_t arg1, uint64_t arg2, uint64_t arg3)
                 goto done;
             }
             vec_written += (uint64_t)r;
+            /* A later chunk may fail after the backend advanced its cursor. */
+            total += (uint64_t)r;
         }
-        total += vec_written;
     }
 done:
     /* Advance the file offset by bytes written — same reason as sys_write, and

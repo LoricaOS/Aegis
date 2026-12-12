@@ -289,6 +289,31 @@ static tcp_conn_t *receive_conn(tcp_state_t state, uint32_t next) {
     c->retransmit_at=1000;
     return c;
 }
+static void test_window_blocked_writes(void) {
+    tcp_conn_t *c=receive_conn(TCP_ESTABLISHED,500);
+    c->snd_una=c->snd_nxt; c->retransmit_at=0; c->snd_wnd=1;
+    assert(tcp_conn_send(2,0,"a",1)==1 && sent==1);
+    ticks=c->retransmit_at; tcp_tick();
+    assert(sent==2 && c->retransmit_count==1);
+    uint32_t retry=c->retransmit_at;
+    ticks=retry-1;
+    assert(tcp_conn_send(2,0,"b",1)==1 && sent==2);
+    assert(c->retransmit_at==retry && c->retransmit_count==1);
+    ticks=retry; tcp_tick();
+    assert(sent==3 && c->retransmit_count==2);
+
+    /* An idle connection with a zero window still needs a first probe. */
+    c=receive_conn(TCP_CLOSE_WAIT,500);
+    c->snd_una=c->snd_nxt; c->retransmit_at=0; c->snd_wnd=0;
+    assert(tcp_conn_send(2,0,"a",1)==1 && !sent);
+    assert(c->retransmit_at==ticks+TCP_RTO_INITIAL);
+    ticks=c->retransmit_at; tcp_tick();
+    assert(sent==1 && !c->retransmit_count);
+    retry=c->retransmit_at;
+    assert(tcp_conn_send(2,0,"b",1)==1 && sent==1);
+    assert(c->retransmit_at==retry && retry==ticks+TCP_RTO_MAX);
+    puts("window-blocked writes preserve retry and zero-window probe timers: ok");
+}
 static tcp_state_t fin_state(tcp_state_t state) {
     return state==TCP_ESTABLISHED ? TCP_CLOSE_WAIT :
            state==TCP_FIN_WAIT_1 ? TCP_CLOSING : TCP_TIME_WAIT;
@@ -397,7 +422,7 @@ static void test_timewait_reacks_fin(void) {
 }
 int main(void) {
     test_passive_memory(); test_allocation_failure(); test_outbound();
-    test_broadcast(); test_fin();
+    test_broadcast(); test_window_blocked_writes(); test_fin();
     test_finwait2_reclaim(); test_timewait_reacks_fin();
     reset(); assert(!pages && !held);
     puts("TCP/IPv4 audit regressions: all passed");

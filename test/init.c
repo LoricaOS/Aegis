@@ -12,6 +12,7 @@
  */
 
 #include "../kernel/cap/cap.h"
+#include "../kernel/tty/tty.h"
 
 #ifdef __aarch64__
 /* aarch64: nr in x8, args x0-x5, svc #0, ret in x0. */
@@ -99,6 +100,9 @@ static long sys3(long n, long a, long b, long c) { return sys6(n, a, b, c, 0, 0,
 #define SYS_ppoll        73    /* aarch64 has no poll(2); dispatch maps 73→271 */
 #define SYS_getdents64   61
 #define SYS_read         63
+#define SYS_writev       66
+#define SYS_ioctl        29
+#define SYS_lseek        62
 #define SYS_exit_group   94
 #define SYS_recvfrom     207
 #define SYS_getrandom    278
@@ -138,6 +142,9 @@ static long sys3(long n, long a, long b, long c) { return sys6(n, a, b, c, 0, 0,
 #define SYS_ppoll        271
 #define SYS_getdents64   217
 #define SYS_read         0
+#define SYS_writev       20
+#define SYS_ioctl        16
+#define SYS_lseek        8
 #define SYS_exit_group   231
 #define SYS_recvfrom     45
 #define SYS_getrandom    318
@@ -425,6 +432,33 @@ __attribute__((used)) static void test_main(const unsigned long *stack)
     total++;
     if (sys3(SYS_write, 1, (long)"ok\n", 3) == 3) { pass++; out("[KTEST] PASS write\n"); }
     else out("[KTEST] FAIL write\n");
+
+    /* Before forking (no pending SIGCHLD), time an empty read on the
+     * first PTY, then verify that an available byte is returned. */
+    total++;
+    {
+        long master = sys6(SYS_openat, AT_FDCWD, (long)"/dev/ptmx", 2, 0, 0, 0);
+        unsigned locked = 0;
+        int ok = master >= 0 &&
+                 sys3(SYS_ioctl, master, 0x40045431 /* TIOCSPTLCK */, (long)&locked) == 0;
+        long slave = ok ? sys6(SYS_openat, AT_FDCWD, (long)"/dev/pts/0",
+                               2 | 0400 /* O_RDWR | O_NOCTTY */, 0, 0, 0) : -1;
+        k_termios_t term = {0};
+        term.c_cc[K_VTIME] = 1; /* VMIN=0, wait up to 100 ms */
+        ok = slave >= 0 && sys3(SYS_ioctl, slave, TCSETS, (long)&term) == 0;
+        long start[2], end[2];
+        char byte;
+        ok = ok && sys3(SYS_clock_gettime, 1, (long)start, 0) == 0 &&
+             sys3(SYS_read, slave, (long)&byte, 1) == 0 &&
+             sys3(SYS_clock_gettime, 1, (long)end, 0) == 0 &&
+             (end[0] - start[0]) * 1000000000L + end[1] - start[1] >= 100000000L &&
+             sys3(SYS_write, master, (long)"x", 1) == 1 &&
+             sys3(SYS_read, slave, (long)&byte, 1) == 1 && byte == 'x';
+        if (master >= 0) sys3(SYS_close, master, 0, 0);
+        if (slave >= 0) sys3(SYS_close, slave, 0, 0);
+        if (ok) { pass++; out("[KTEST] PASS PTY first-byte timeout and data\n"); }
+        else out("[KTEST] FAIL PTY first-byte timeout and data\n");
+    }
 
     total++;
     {
@@ -1273,6 +1307,27 @@ __attribute__((used)) static void test_main(const unsigned long *stack)
         total++;
         if (ok) { pass++; out("[KTEST] PASS ramfs mkdir/rmdir (/tmp)\n"); }
         else out("[KTEST] FAIL ramfs mkdir/rmdir\n");
+
+        /* Start one byte into a page. Each writev adds one page until
+         * ramfs reaches its file limit partway through the second vector.
+         * The next backend call fails with ENOSPC. */
+        total++;
+        static char page[4096];
+        struct { void *base; unsigned long len; } vec[] = {{page, 1}, {page, 4095}};
+        long fd = sys6(SYS_openat, AT_FDCWD, (long)"/tmp/kt-wv", 0x41, 0600, 0, 0);
+        ok = fd >= 0 && sys3(SYS_write, fd, (long)page, 1) == 1;
+        long pos = 1, written = 0;
+        while (ok) {
+            written = sys3(SYS_writev, fd, (long)vec, 2);
+            pos += written;
+            if (written != 4096) break;
+        }
+        ok = ok && written == 4095 && sys3(SYS_lseek, fd, 0, 1 /* SEEK_CUR */) == pos &&
+             sys3(SYS_writev, fd, (long)vec, 2) == -28 /* ENOSPC */;
+        if (fd >= 0) sys3(SYS_close, fd, 0, 0);
+        k_unlink("/tmp/kt-wv");
+        if (ok) { pass++; out("[KTEST] PASS writev partial vector count and offset\n"); }
+        else out("[KTEST] FAIL writev partial vector count and offset\n");
     }
 
     /* 10. clock_nanosleep honors TIMER_ABSTIME. Read monotonic t0, sleep until

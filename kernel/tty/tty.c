@@ -9,6 +9,7 @@
 #include "spinlock.h"
 #include "cap.h"
 #include "kbd_vfs.h"
+#include "arch.h"
 #include <stdint.h>
 
 static spinlock_t tty_global_lock = SPINLOCK_INIT;
@@ -268,7 +269,6 @@ int tty_read(tty_t *tty, char *buf, uint32_t len)
 {
     uint32_t copied = 0;
     char ch;
-    int interrupted;
     irqflags_t fl;
 
     if (len == 0)
@@ -294,23 +294,22 @@ int tty_read(tty_t *tty, char *buf, uint32_t len)
     char cc_vquit  = (char)tty->termios.c_cc[K_VQUIT];
     char cc_veof   = (char)tty->termios.c_cc[K_VEOF];
     char cc_verase = (char)tty->termios.c_cc[K_VERASE];
+    uint8_t vmin   = tty->termios.c_cc[K_VMIN];
+    uint8_t vtime  = tty->termios.c_cc[K_VTIME];
     spin_unlock_irqrestore(&tty_global_lock, fl);
 
     /* RAW mode: return one byte at a time */
     if (!(lflag & K_ICANON)) {
+        /* VMIN=0 starts one first-byte timer for the entire read, even
+         * when ISIG consumes a character. VTIME is in deciseconds. */
+        uint64_t deadline = TTY_WAIT_FOREVER;
+        if (!vmin)
+            deadline = vtime && !sched_current()->read_nonblock
+                     ? arch_clock_mono_ns() + vtime * 100000000ULL : 0;
         for (;;) {
-            uint8_t vmin = tty->termios.c_cc[K_VMIN];
-
-            /* VMIN=0: non-blocking — poll for available data, return 0 if none */
-            if (vmin == 0 && tty->poll_raw) {
-                if (!tty->poll_raw(tty, &ch))
-                    return 0;   /* no data — POSIX: return 0 for VMIN=0 */
-            } else {
-                interrupted = 0;
-                int rc = tty->read_raw(tty, &ch, &interrupted);
-                if (rc <= 0)
-                    return interrupted ? -4 : rc;
-            }
+            int rc = tty->read_raw(tty, &ch, deadline);
+            if (rc <= 0)
+                return rc;
             /* CR→NL if ICRNL */
             if ((iflag & K_ICRNL) && ch == '\r')
                 ch = '\n';
@@ -368,14 +367,10 @@ int tty_read(tty_t *tty, char *buf, uint32_t len)
         spin_unlock_irqrestore(&tty_global_lock, fl);
         if (ready) break;
 
-        interrupted = 0;
         /* read_raw may block (sched_block) — lock is NOT held */
-        int rc = tty->read_raw(tty, &ch, &interrupted);
-        if (rc <= 0) {
-            if (interrupted)
-                return -4; /* EINTR */
+        int rc = tty->read_raw(tty, &ch, TTY_WAIT_FOREVER);
+        if (rc <= 0)
             return rc;
-        }
 
         /* CR→NL translation */
         if ((iflag & K_ICRNL) && ch == '\r')

@@ -84,7 +84,7 @@ COMMON += r'''
 #define SIG_IGN 1
 #define SIGWINCH 28
 struct fd_table { spinlock_t lock; vfs_file_t fds[PROC_MAX_FDS]; };
-typedef struct { int is_user; } aegis_task_t;
+typedef struct { int is_user, read_nonblock; } aegis_task_t;
 typedef struct {
     aegis_task_t task;
     uint32_t pid, sid, pgid, uid, gid;
@@ -283,8 +283,9 @@ static int tty_pgrp_in_session(uint32_t pgid,uint32_t sid) {
 static volatile uint32_t s_deferred_pgrp;
 #define SYS_ERR(e) ((uint64_t)(int64_t)-(e))
 static int consumed;
-static int raw(tty_t *tty,char *out,int *interrupted) {
-    (void)tty;*out='x';*interrupted=0;consumed++;return 1;
+static uint64_t arch_clock_mono_ns(void) { return 0; }
+static int raw(tty_t *tty,char *out,uint64_t deadline) {
+    (void)tty;(void)deadline;*out='x';consumed++;return 1;
 }
 '''
 TTY = TTY.replace("static tty_t *tty_console(void)","tty_t *tty_console(void)")
