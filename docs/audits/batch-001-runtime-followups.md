@@ -1,0 +1,12 @@
+# Batch 001 runtime follow-ups
+
+This repair batch covers AEG-0016 through AEG-0022 on `5e0d385`. The following findings are deferred for review.
+
+| Potential issue | Evidence and next check |
+|---|---|
+| x86 PCI discovery can outgrow the device list | The PCI scan stores discovered functions in a fixed-size array. Check how a platform with more functions than the array can represent should expose its boot and peripheral devices. [PCI scan](../../kernel/arch/x86_64/pcie.c) |
+| FAT-root is labeled ext2 in `/proc/mounts` | The formatter hardcodes the root filesystem name even when it gets capacity and device information from the FAT backend. Check callers that parse the filesystem type before changing the reported name. [Mount reporting](../../kernel/fs/procfs.c) |
+| HDA free-space accounting can treat a playback underrun as a full ring | The cyclic playback cursor can pass the producer cursor. The unsigned difference then looks larger than the ring and yields zero free bytes. Check how playback should resynchronize a late producer. [HDA ring accounting](../../kernel/drivers/hda.c) · [Intel HDA link-position register](https://www.intel.com/content/dam/www/public/us/en/documents/product-specifications/high-definition-audio-specification.pdf#page=48) |
+| An HDA writer can resume after another task stops playback | The stop path clears the ring and wakes blocked writers. A write that was already waiting can observe the empty ring and refill it. Check how existing writes should be interrupted when a session is stopped. [HDA write and stop paths](../../kernel/drivers/hda.c) |
+| HDA writes can block on descriptors opened with `O_NONBLOCK` | `sys_write` passes the nonblocking flag per task, but the HDA sink waits when its playback ring is full. The audio descriptor also lacks a readiness callback. Review both polled readiness and short-write behavior together. [Write syscall](../../kernel/syscall/sys_io.c) · [Audio descriptor](../../kernel/fs/initrd.c) · [HDA write](../../kernel/drivers/hda.c) |
+| Kernel virtual address ranges stop being reusable when the freelist fills | The x86 capability suites under QEMU q35 and microvm logged `freelist full (128 entries), leaked range` while still passing. The kernel VA allocator uses this freelist for freed ranges. Check how quickly repeated mapping churn consumes the reusable address space over a longer boot. [Kernel VA allocator](../../kernel/mm/kva.c) · [Freelist overflow](../../kernel/lib/va_freelist.c) |

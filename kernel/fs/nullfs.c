@@ -45,7 +45,7 @@ static int      nf_read_inode(uint32_t i, ext2_inode_t *o) { (void)i; (void)o; r
 static int      nf_write_inode(uint32_t i, const ext2_inode_t *o){ (void)i; (void)o; return -EPERM; }
 static int      nf_read(uint32_t i, void *b, uint64_t off, uint32_t n){ (void)i; (void)b; (void)off; (void)n; return -ENOENT; }
 static int      nf_read_val(uint32_t i, void *b, uint64_t off, uint32_t n, uint32_t g){ (void)i; (void)b; (void)off; (void)n; (void)g; return -ENOENT; }
-static int      nf_write(uint32_t i, const void *b, uint32_t off, uint32_t n){ (void)i; (void)b; (void)off; (void)n; return -EPERM; }
+static int      nf_write(uint32_t i, const void *b, uint64_t off, uint32_t n){ (void)i; (void)b; (void)off; (void)n; return -EPERM; }
 static int      nf_readdir(uint32_t d, uint64_t idx, char *nm, uint8_t *ty){ (void)d; (void)idx; (void)nm; (void)ty; return -ENOENT; }
 static int64_t  nf_file_size(uint32_t i)                   { (void)i; return -ENOENT; }
 static int      nf_truncate(uint32_t i)                    { (void)i; return -EPERM; }

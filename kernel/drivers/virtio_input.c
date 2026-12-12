@@ -160,7 +160,7 @@ vinput_setup_one(int skip, vinput_dev_t *v)
         return -1;
     if (virtio_setup_queue(&v->dev, 0, &v->eventq) < 0 ||
         virtio_setup_queue(&v->dev, 1, &v->statusq) < 0) {
-        v->dev.common->device_status = VIRTIO_STATUS_FAILED;
+        virtio_fail(&v->dev);
         return -1;
     }
 

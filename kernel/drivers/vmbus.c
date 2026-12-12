@@ -14,7 +14,6 @@
 #include <stddef.h>
 
 #define VMBUS_MAX_CHANNELS 32u
-#define VMBUS_POLL_BUDGET  200000000u
 #define VMBUS_TARGET_VCPU  0u
 
 /* ── wire structs (transcribed; sizes asserted) ───────────────────────────── */

@@ -1,9 +1,7 @@
 /* pcie.h — PCIe ECAM config space access and device enumeration
  *
- * Uses MCFG MMIO base from acpi.c. Scans all bus/device/function
- * combinations. Builds a table of discovered pcie_device_t entries.
- * On systems without MCFG (e.g. -machine pc), prints a skip message
- * and returns 0 devices — callers must handle this gracefully.
+ * Scans the segment-zero ECAM buses from acpi.c. On systems without
+ * ECAM (e.g. QEMU i440fx), uses legacy PCI config access.
  */
 #ifndef PCIE_H
 #define PCIE_H

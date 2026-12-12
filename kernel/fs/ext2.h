@@ -157,7 +157,7 @@ int ext2_read(uint32_t inode_num, void *buf, uint64_t offset, uint32_t len);
 uint32_t ext2_inode_gen(uint32_t inode_num);
 int ext2_read_validated(uint32_t inode_num, void *buf, uint64_t offset,
                         uint32_t len, uint32_t expect_gen);
-int ext2_write(uint32_t inode_num, const void *buf, uint32_t offset, uint32_t len);
+int ext2_write(uint32_t inode_num, const void *buf, uint64_t offset, uint32_t len);
 /* ext2_truncate — drop a regular file to length 0, freeing ALL its data blocks
  * (direct + indirect trees + pointer blocks).  Used by the O_TRUNC open path,
  * which previously zeroed only i_size and leaked every block. Returns 0 / -1. */

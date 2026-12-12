@@ -26,7 +26,7 @@
  */
 typedef struct {
     uint32_t   ino;           /* ext2 inode number */
-    uint32_t   write_offset;  /* current sequential write position */
+    uint64_t   write_offset;  /* current sequential write position */
     /* Slot-claim flag. Only ever moved 0->1 by an atomic CAS in
      * ext2_pool_alloc (a plain test-then-set let two CPUs claim the same
      * slot), and 1->0 by the last ext2_pool_free. */

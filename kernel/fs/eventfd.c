@@ -22,7 +22,7 @@ static void          eventfd_close_fn(void *priv);
 static void          eventfd_dup_fn(void *priv);
 static int           eventfd_stat_fn(void *priv, k_stat_t *st);
 static uint16_t      eventfd_poll_fn(void *priv);
-static struct waitq *eventfd_read_get_waitq_fn(void *priv);
+static struct waitq *eventfd_get_waitq_fn(void *priv);
 
 const vfs_ops_t g_eventfd_ops = {
     .read      = eventfd_read_fn,
@@ -32,7 +32,7 @@ const vfs_ops_t g_eventfd_ops = {
     .dup       = eventfd_dup_fn,
     .stat      = eventfd_stat_fn,
     .poll      = eventfd_poll_fn,
-    .get_waitq = eventfd_read_get_waitq_fn,
+    .get_waitq = eventfd_get_waitq_fn,
 };
 
 /*
@@ -62,6 +62,7 @@ eventfd_read_fn(void *priv, void *buf, uint64_t off, uint64_t len)
                 return -EINTR;
             continue;
         }
+        int was_full = e->count == EFD_VALMAX;
         uint64_t val;
         if (e->flags & EFD_SEMAPHORE) {
             val = 1;
@@ -73,8 +74,11 @@ eventfd_read_fn(void *priv, void *buf, uint64_t off, uint64_t len)
         spin_unlock_irqrestore(&e->lock, fl);
 
         __builtin_memcpy(buf, &val, 8);
-        /* Draining freed counter space — wake writers + POLLOUT pollers. */
+        /* Every read frees space for writers. A full counter becoming writable
+         * also wakes POLLOUT pollers on the shared readiness queue. */
         waitq_wake_all(&e->write_waiters);
+        if (was_full)
+            waitq_wake_all(&e->read_waiters);
         return 8;
     }
 }
@@ -130,12 +134,8 @@ eventfd_poll_fn(void *priv)
 }
 
 static struct waitq *
-eventfd_read_get_waitq_fn(void *priv)
+eventfd_get_waitq_fn(void *priv)
 {
-    /* One queue is enough for poll registration: any state change (a write
-     * makes it readable, a read makes it writable) wakes read_waiters. Writers
-     * also wake read_waiters; readers wake write_waiters. sys_poll registers on
-     * this one; the producer paths wake both queues so nothing is missed. */
     return &((eventfd_t *)priv)->read_waiters;
 }
 

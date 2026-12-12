@@ -143,6 +143,7 @@ battery_read(int *percent, int *charging, int *ac)
     if (pct < 0) pct = 0;
     *percent = pct;
     *charging = (sbac != 0 && sbac < 0x8000);
-    *ac = *charging || pct >= 99;
+    /* The MMIO fields lack adapter status. Only charging indicates AC. */
+    *ac = *charging;
     return 1;
 }

@@ -112,7 +112,7 @@ timer_irq(void)
         waitq_wake_all(&g_timer_waitq);
     }
     if (s_shutdown)
-        arch_debug_exit(0x01);
+        arch_debug_exit(0);  /* PSCI SYSTEM_OFF */
     sched_tick();
 }
 

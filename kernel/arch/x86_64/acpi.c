@@ -8,6 +8,7 @@
 #include "acpi.h"
 #include "fs_ops.h"
 #include "arch.h"
+#include "arch_vmm.h"
 #include "signal.h"
 #include "printk.h"
 #include "vmm.h"
@@ -17,15 +18,13 @@
 #include <stdint.h>
 #include <stddef.h>
 
-uint64_t g_mcfg_base      = 0;
-uint8_t  g_mcfg_start_bus = 0;
-uint8_t  g_mcfg_end_bus   = 0;
-int      g_madt_found     = 0;
+uint64_t g_mcfg_bus_phys[ACPI_MCFG_BUS_COUNT];
+int      g_mcfg_found = 0;
+int      g_madt_found = 0;
 
 /* SMP CPU info parsed from MADT */
 smp_cpu_t  g_smp_cpus[SMP_MAX_CPUS];
 uint32_t   g_smp_cpu_count  = 0;
-uint8_t    g_bsp_apic_id    = 0;
 
 /* I/O APIC info from MADT */
 uint64_t   g_ioapic_addr     = 0;
@@ -409,23 +408,26 @@ parse_fadt(uint64_t hdr_phys)
 static void parse_mcfg(uint64_t hdr_phys)
 {
     uint32_t length = phys_read32(hdr_phys + 4);
-    /* MCFG header is acpi_sdt_header_t (36 bytes) + 8-byte reserved = 44
-     * bytes before the first allocation entry. */
-    uint64_t p   = hdr_phys + sizeof(acpi_mcfg_t);
-    uint64_t end = hdr_phys + length;
-
-    while (p + sizeof(acpi_mcfg_alloc_t) <= end) {
-        uint64_t base    = phys_read64(p + 0);
+    const uint64_t phys_limit = ARCH_PTE_ADDR(UINT64_MAX) + 4096u;
+    for (uint32_t off = sizeof(acpi_mcfg_t);
+         off + sizeof(acpi_mcfg_alloc_t) <= length;
+         off += sizeof(acpi_mcfg_alloc_t)) {
+        uint64_t p = hdr_phys + off;
+        uint64_t base    = phys_read64(p);
         uint16_t segment = (uint16_t)phys_read32(p + 8);   /* only 16 bits */
-        uint8_t  sbus    = phys_read8(p + 10);
-        uint8_t  ebus    = phys_read8(p + 11);
+        unsigned start   = phys_read8(p + 10);
+        unsigned end     = phys_read8(p + 11);
+        if (segment != 0 || start > end || (!base && !start) ||
+            (base & (ACPI_MCFG_BUS_SIZE - 1)) ||
+            base > phys_limit - (uint64_t)(end + 1) * ACPI_MCFG_BUS_SIZE)
+            continue;
 
-        if (segment == 0 && g_mcfg_base == 0) {
-            g_mcfg_base      = base;
-            g_mcfg_start_bus = sbus;
-            g_mcfg_end_bus   = ebus;
+        /* MCFG reports the base for bus 0 even when the range starts later. */
+        for (unsigned bus = start; bus <= end; bus++) {
+            if (!g_mcfg_bus_phys[bus])
+                g_mcfg_bus_phys[bus] = base + (uint64_t)bus * ACPI_MCFG_BUS_SIZE;
         }
-        p += sizeof(acpi_mcfg_alloc_t);
+        g_mcfg_found = 1;
     }
 }
 
@@ -641,16 +643,7 @@ void acpi_init(void)
         }
     }
 
-    /* Detect BSP APIC ID via CPUID leaf 1 (EBX[31:24]) */
-    {
-        uint32_t eax, ebx, ecx, edx;
-        __asm__ volatile("cpuid"
-                         : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
-                         : "a"(1));
-        g_bsp_apic_id = (uint8_t)(ebx >> 24);
-    }
-
-    if (g_mcfg_base != 0)
+    if (g_mcfg_found)
         printk("[ACPI] OK: MCFG+MADT parsed, %u CPUs\n",
                (unsigned)g_smp_cpu_count);
     else

@@ -4,6 +4,27 @@
 #include "printk.h"
 #include <stdint.h>
 
+/* Return 1 if the default disposition ignores the signal or stops the task. */
+static int
+signal_handle_default(aegis_process_t *proc, int signum)
+{
+    switch (signum) {
+    case SIGCHLD:
+    case SIGCONT:
+        return 1;
+    case SIGSTOP:
+    case SIGTSTP:
+    case SIGTTIN:
+    case SIGTTOU:
+        proc->stop_signum = (uint32_t)signum;
+        /* Publish the stop and notify the parent together under sched_lock. */
+        sched_stop(&proc->task);  /* returns when the task is resumed */
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 #ifdef __aarch64__
 /* ARM64 signal delivery — builds a signal frame on the user stack
  * and redirects ELR to the signal handler. On sigreturn, the saved
@@ -42,7 +63,7 @@ signal_deliver(cpu_state_t *s)
     /* SIG_DFL — terminate for most signals */
     if (sa->sa_handler == SIG_DFL) {
         (void)__atomic_and_fetch(&proc->pending_signals, ~(1ULL << signum), __ATOMIC_RELAXED);
-        if (signum == SIGCHLD || signum == SIGCONT) return; /* ignore */
+        if (signal_handle_default(proc, signum)) return;
         proc->term_signal = (uint32_t)signum;
         proc->exit_status = 128 + signum;
         sched_exit();
@@ -141,7 +162,7 @@ signal_deliver_sysret(syscall_frame_t *frame, uint64_t *saved_rdi_ptr)
     }
     if (sa->sa_handler == SIG_DFL) {
         (void)__atomic_and_fetch(&proc->pending_signals, ~(1ULL << signum), __ATOMIC_RELAXED);
-        if (signum == SIGCHLD || signum == SIGCONT) return 0;
+        if (signal_handle_default(proc, signum)) return 0;
         proc->term_signal = (uint32_t)signum;
         proc->exit_status = 128 + signum;
         sched_exit();
@@ -252,15 +273,7 @@ signal_deliver(cpu_state_t *s)
     k_sigaction_t *sa = &proc->sigactions[signum];
 
     if (sa->sa_handler == SIG_DFL) {
-        if (signum == SIGCHLD || signum == SIGCONT) return; /* ignore */
-        if (signum == SIGTSTP || signum == SIGSTOP ||
-            signum == SIGTTIN || signum == SIGTTOU) {
-            proc->stop_signum = (uint32_t)signum;
-            /* sched_stop publishes the state and notifies parent waiters
-             * together under sched_lock (no wake-before-stop window). */
-            sched_stop((aegis_task_t *)task);  /* yields; returns on SIGCONT */
-            return;
-        }
+        if (signal_handle_default(proc, signum)) return;
         signal_terminate(proc, signum);  /* all other SIG_DFL signals */
     }
 
@@ -347,7 +360,7 @@ signal_deliver(cpu_state_t *s)
  *                 so that `pop rdi` in syscall_entry.asm loads the signal number
  *                 as the first argument to the handler.
  *
- * Returns 0 if no signal or SIG_DFL action (sched_exit never returns for SIG_DFL).
+ * Returns 0 if there is no signal or a nonfatal default action.
  * Returns 1 if a user handler was installed (caller sets rax=0, does sysret).
  *
  * syscall_frame_t includes callee-saved registers (rbx, rbp, r12-r15)
@@ -375,15 +388,7 @@ signal_deliver_sysret(syscall_frame_t *frame, uint64_t *saved_rdi_ptr)
     k_sigaction_t *sa = &proc->sigactions[signum];
 
     if (sa->sa_handler == SIG_DFL) {
-        if (signum == SIGCHLD || signum == SIGCONT) return 0; /* ignore */
-        if (signum == SIGTSTP || signum == SIGSTOP ||
-            signum == SIGTTIN || signum == SIGTTOU) {
-            proc->stop_signum = (uint32_t)signum;
-            /* As on the iret path, publish the stop before notifying the
-             * parent's live signal recipient and waiters in sched_stop. */
-            sched_stop((aegis_task_t *)task);  /* yields; returns on SIGCONT */
-            return 0;
-        }
+        if (signal_handle_default(proc, signum)) return 0;
         signal_terminate(proc, signum);  /* never returns */
     }
 

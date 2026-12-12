@@ -1,0 +1,12 @@
+# Batch 001 boot and readiness follow-ups
+
+This repair batch covers AEG-0001, AEG-0004 and AEG-0005 on `5e0d385`. The findings below are deferred for review.
+
+| Potential issue | Evidence and next check |
+|---|---|
+| x86 boot ignores failure of the selected root filesystem | The x86 ramdisk branch calls the selected filesystem's mount operation and discards the result. Compare its expected failure behavior with ARM64, including x86 builds with FAT-root. [x86 boot](../../kernel/core/main.c) |
+| An empty ARM64 root module can look like an absent module | The boot handoff reports the root module by its address and size, and ARM64 uses a nonzero size to recognize it. Check whether the supported bootloaders can pass an empty module and whether the handoff should distinguish it from disk-only boot. [ARM64 module handoff](../../kernel/arch/arm64/arch_mm.c) · [ARM64 boot](../../kernel/arch/arm64/main.c) |
+| ARM64 can select a FAT backend at build time but skip disk-root mounting at boot | The ARM64 Makefile selects FAT when configured without ext2. The ARM64 boot function only attempts a root mount in the ext2 branch. Check whether that configuration should boot from FAT or be rejected at configuration time. [ARM64 build](../../Makefile.arm64) · [ARM64 boot](../../kernel/arch/arm64/main.c) |
+| A continue signal can arrive just before a task stops | Signal senders wake an already-stopped task on `SIGCONT` or `SIGKILL`. The target can have selected a stop disposition but still appear runnable until `sched_stop` acquires the scheduler lock. Review that transition and whether pending stop and continue signals should cancel one another. [Signal delivery](../../kernel/signal/signal.c) · [Scheduler stop](../../kernel/sched/sched.c) |
+| Readiness can change before poll registers its waiters | `sys_poll` and `do_poll_k` sample readiness, then register their waiters and block. A change between the sample and registration can still wait for the next timer tick. Review whether those paths should recheck after registration, as epoll does. [Poll](../../kernel/syscall/sys_poll.c) · [Epoll](../../kernel/net/epoll.c) |
+| Blocking eventfd writes return `EAGAIN` when the requested value cannot fit | The write path checks available counter space and returns immediately on overflow regardless of the descriptor's mode. Check whether callers depend on the existing behavior before implementing a blocking wait. [Eventfd](../../kernel/fs/eventfd.c) |

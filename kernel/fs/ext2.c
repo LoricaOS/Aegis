@@ -945,7 +945,7 @@ int ext2_read(uint32_t inode_num, void *buf, uint64_t offset, uint32_t len)
             if (s_dev->read(s_dev, (uint64_t)blk * spb, run * spb,
                             out + bytes_read) < 0) {
                 ext2_lock_release(fl);
-                return (int)bytes_read;
+                return bytes_read ? (int)bytes_read : -EIO;
             }
             bytes_read += run * s_block_size;
             continue;
@@ -953,7 +953,7 @@ int ext2_read(uint32_t inode_num, void *buf, uint64_t offset, uint32_t len)
             uint8_t *data = cache_get_slot(blk);
             if (!data) {
                 ext2_lock_release(fl);
-                return (int)bytes_read;
+                return bytes_read ? (int)bytes_read : -EIO;
             }
             __builtin_memcpy(out + bytes_read, data + in_block, can_copy);
         }
@@ -2307,22 +2307,14 @@ static uint32_t ext2_bmap_alloc(ext2_inode_t *inode, uint32_t file_block)
 }
 
 int ext2_write(uint32_t inode_num, const void *buf,
-               uint32_t offset, uint32_t len)
+               uint64_t offset, uint32_t len)
 {
     if (!s_mounted || len == 0)
         return 0;
 
-    /* Reject writes that would overflow the driver's max file size BEFORE
-     * touching the disk.  All byte offsets below are computed in 64-bit so
-     * this comparison can never wrap; offset and len are each at most
-     * UINT32_MAX, so (uint64_t)offset + len fits in 33 bits.  Capping the
-     * end offset at EXT2_MAX_FILE_SIZE (< 4 GiB) guarantees every cur_offset,
-     * file_block and the final i_size fit in uint32_t — the historical
-     * uint32 wrap (offset + bytes_written rolling past 4 GiB and aliasing
-     * file_block 0 / filesystem metadata) is structurally impossible. */
-    uint64_t end_off  = (uint64_t)offset + (uint64_t)len;
+    /* Check the full seek position before adding len or narrowing for i_size. */
     uint64_t max_size = ext2_max_file_size();
-    if ((uint64_t)offset > max_size || end_off > max_size)
+    if (offset > max_size || len > max_size - offset)
         return -EFBIG;
 
     irqflags_t fl = ext2_lock_acquire();
@@ -2343,10 +2335,7 @@ int ext2_write(uint32_t inode_num, const void *buf,
     uint32_t orig_size = inode.i_size;   /* save before write loop */
 
     while (bytes_written < len) {
-        /* 64-bit accumulator: cannot wrap.  Bounded above by end_off which
-         * we already capped at EXT2_MAX_FILE_SIZE, so the truncation to
-         * uint32_t for file_block/in_block is always exact. */
-        uint64_t cur_offset = (uint64_t)offset + (uint64_t)bytes_written;
+        uint64_t cur_offset = offset + bytes_written;
         uint32_t file_block = (uint32_t)(cur_offset / s_block_size);
         uint32_t in_block   = (uint32_t)(cur_offset % s_block_size);
         uint32_t can_write  = s_block_size - in_block;
@@ -2364,6 +2353,8 @@ int ext2_write(uint32_t inode_num, const void *buf,
                 uint32_t actual_end = (uint32_t)((uint64_t)offset +
                                                  (uint64_t)bytes_written);
                 inode.i_size = (actual_end > orig_size) ? actual_end : orig_size;
+                if (bytes_written > 0)
+                    inode.i_mtime = inode.i_ctime = ext2_now();
                 ext2_write_inode(inode_num, &inode);
                 ext2_lock_release(fl);
                 return (bytes_written > 0) ? (int)bytes_written : -EIO;
@@ -2595,14 +2586,15 @@ int ext2_mkdir(const char *path, uint16_t mode, int has_install)
         }
     }
 
-    uint32_t new_ino = ext2_alloc_inode(0);
-    if (new_ino == 0) {
+    uint32_t blk = ext2_alloc_block(0);
+    if (blk == 0) {
         ext2_lock_release(fl);
         return -1;
     }
 
-    uint32_t blk = ext2_alloc_block(0);
-    if (blk == 0) {
+    uint32_t new_ino = ext2_alloc_inode(0);
+    if (new_ino == 0) {
+        ext2_free_block(blk);
         ext2_lock_release(fl);
         return -1;
     }

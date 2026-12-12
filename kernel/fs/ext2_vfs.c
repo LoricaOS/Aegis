@@ -169,7 +169,7 @@ ext2_vfs_write_fn(void *priv, const void *buf, uint64_t len)
 static void
 ext2_vfs_seek_fn(void *priv, uint64_t offset)
 {
-    ((ext2_fd_priv_t *)priv)->write_offset = (uint32_t)offset;
+    ((ext2_fd_priv_t *)priv)->write_offset = offset;
 }
 
 static void

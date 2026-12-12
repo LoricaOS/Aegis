@@ -104,7 +104,25 @@ void *kmemcpy(void *d,const void *s,size_t n) { return memcpy(d,s,n); }
 void *kmemset(void *d,int c,size_t n) { return memset(d,c,n); }
 int kmemcmp(const void *a,const void *b,size_t n) { return memcmp(a,b,n); }
 uint64_t host_ticks=1000;
-void arch_clock_gettime(uint64_t *s,uint64_t *n) { *s=1;*n=0; }
+static uint64_t host_clock_seconds = 1;
+void arch_clock_gettime(uint64_t *s,uint64_t *n) { *s=host_clock_seconds;*n=0; }
+static void check_large_seeks(vfs_file_t *f, uint64_t max_size, int expected_error) {
+    const uint64_t offsets[] = {max_size, UINT64_C(1) << 32, (UINT64_C(1) << 32) + 1, UINT64_MAX};
+    char data[2];
+    assert(f->ops->write(f->priv, "AB", 2) == 2);
+    for (unsigned i = 0; i < sizeof offsets / sizeof offsets[0]; i++) {
+        f->ops->seek(f->priv, offsets[i]);
+        assert(f->ops->write(f->priv, "X", 0) == 0);
+        assert(f->ops->write(f->priv, "X", 1) == expected_error);
+    }
+    assert(f->ops->read(f->priv, data, 0, sizeof data) == sizeof data);
+    assert(!memcmp(data, "AB", sizeof data));
+    f->ops->seek(f->priv, 1);
+    assert(f->ops->write(f->priv, "X", 1) == 1);
+    assert(f->ops->read(f->priv, data, 0, sizeof data) == sizeof data);
+    assert(!memcmp(data, "AX", sizeof data));
+    puts("file writes after large seeks: size limit, no overwrite and valid reseek PASS");
+}
 ''' + function('kernel/cap/cap.c', 'cap_check') + '\n' + function('kernel/cap/cap.c', 'cap_grant')
 OPEN_GATE = ('#define ADMIN_CRED_MIN_TICKS 200u\nstatic volatile uint64_t s_admin_cred_last_read;\n'
              + function('kernel/fs/vfs.c', 'vfs_open_ext2_inode') + '\n'
@@ -175,15 +193,75 @@ int main(void) {
 FAT = r'''
 @CANON@
 #include "kernel/fs/fat.c"
-static uint8_t disk[128][512];
-static int fail_write, fail_read_lba=-1;
-static int disk_read(blkdev_t*d,uint64_t l,uint32_t n,void*b){(void)d;if(l+n>128||(fail_read_lba>=0&&l<=(uint64_t)fail_read_lba&&l+n>(uint64_t)fail_read_lba))return -1;memcpy(b,disk[l],n*512);return 0;}
-static int disk_write(blkdev_t*d,uint64_t l,uint32_t n,const void*b){(void)d;if(fail_write||l+n>128)return -1;memcpy(disk[l],b,n*512);return 0;}
-blkdev_t *blkdev_get(const char *s){(void)s;return 0;}
+static uint8_t disk[272][512];
+static int fail_write, fail_read_lba=-1, fail_write_lba=-1;
+static blkdev_t *test_dev;
+static int disk_read(blkdev_t *dev, uint64_t lba, uint32_t count, void *buf) {
+ if (lba + count > dev->block_count ||
+     (fail_read_lba >= 0 && lba <= (uint64_t)fail_read_lba && lba + count > (uint64_t)fail_read_lba))
+     return -1;
+ memcpy(buf, disk[lba], count * sizeof disk[0]);
+ return 0;
+}
+static int disk_write(blkdev_t *dev, uint64_t lba, uint32_t count, const void *buf) {
+ if (fail_write || lba + count > dev->block_count ||
+     (fail_write_lba >= 0 && lba <= (uint64_t)fail_write_lba && lba + count > (uint64_t)fail_write_lba))
+     return -1;
+ memcpy(disk[lba], buf, count * sizeof disk[0]);
+ return 0;
+}
+blkdev_t *blkdev_get(const char *name) {
+ return test_dev && !strcmp(name, test_dev->name) ? test_dev : 0;
+}
 @OPEN@
 @FIRSTBOOT@
+static void fat_space(blkdev_t *dev) {
+ uint64_t total, free;
+ uint32_t ino;
+ test_dev = dev;
+ dev->block_count = sizeof disk / sizeof disk[0];
+ memset(disk, 0, sizeof disk);
+ disk[0][12] = 2; /* 512-byte sectors */
+ disk[0][13] = 2; /* 1 KiB clusters */
+ disk[0][14] = 1; /* reserved sectors */
+ disk[0][16] = 2; /* FAT copies */
+ disk[0][32] = 11; disk[0][33] = 1; /* 267 sectors, 130 data clusters */
+ disk[0][36] = 3; /* FAT sectors per copy */
+ disk[0][44] = 2; /* root cluster */
+ const uint32_t eoc = 0x0fffffff, reserved_bits = 0xf0000000, bad = 0x0ffffff7;
+ memcpy(disk[1] + 2 * 4, &eoc, sizeof eoc);
+ memcpy(disk[1] + 3 * 4, &reserved_bits, sizeof reserved_bits);
+ memcpy(disk[2] + 3 * 4, &bad, sizeof bad); /* last data cluster */
+ memcpy(disk + 4, disk + 1, 3 * sizeof disk[0]);
+
+ fail_read_lba = 2;
+ assert(!fat_ops.mount(dev->name));
+ assert(fat_ops.statfs(&total, &free) == -EIO);
+ fail_read_lba = -1;
+ assert(!fat_ops.mount(dev->name));
+ assert(!fat_ops.statfs(&total, &free) && total == 130 && free == 128);
+ assert(!fat_ops.create("/space", 0600, 1) && !fat_ops.open("/space", &ino));
+ assert(fat_ops.write(ino, "x", 0, 1) == 1);
+ assert(!fat_ops.statfs(&total, &free) && total == 130 && free == 127);
+ assert(!fat_ops.unlink("/space", 1));
+ assert(!fat_ops.statfs(&total, &free) && free == 128);
+
+ assert(!fat_ops.create("/mirror", 0600, 1) && !fat_ops.open("/mirror", &ino));
+ fail_write_lba = 4;
+ assert(fat_ops.write(ino, "x", 0, 1) < 0);
+ assert(!fat_ops.statfs(&total, &free) && free == 127); /* primary write succeeded */
+ fail_write_lba = 1;
+ assert(fat_ops.write(ino, "x", 0, 1) < 0);
+ assert(fat_ops.statfs(&total, &free) == -EIO);
+ fail_write_lba = -1;
+
+ memset(disk + 1, 0xff, 3 * sizeof disk[0]);
+ assert(!fat_ops.mount(dev->name));
+ assert(!fat_ops.statfs(&total, &free) && total == 130 && free == 0);
+ puts("fat: mounted capacity, allocation and reclamation, failed reads/writes, full volume PASS");
+}
 int main(void) {
- blkdev_t dev={.block_count=128,.block_size=512,.read=disk_read,.write=disk_write};
+ blkdev_t dev={.name="hostfat",.block_count=128,.block_size=512,.read=disk_read,.write=disk_write};
  s_dev=&dev;s_bps=512;s_spc=1;s_fat_lba=1;s_data_lba=3;s_root_cluster=2;s_total_clusters=96;s_nfats=1;s_fat_size=1;s_next_free=3;
  assert(!fat_set(2,0x0fffffff));
  assert(fat_under_prot("/BiN/login"));assert(fat_under_prot("/LiB/loader"));assert(!fat_under_prot("/binary"));assert(fat_under_prot("/./BiN//login"));assert(fat_under_prot("/BiN/../LiB/loader"));assert(fat_path_guarded("/EtC"));
@@ -198,6 +276,8 @@ int main(void) {
  for(int i=10;i<128;i++)memset(disk[i],0xA5,512);
  assert(fat_write(ino,"A",0,1)==1);assert(fat_write(ino,"Z",1700,1)==1);
  uint8_t data[1701];assert(fat_read(ino,data,0,sizeof data)==sizeof data);assert(data[0]=='A'&&data[1700]=='Z');for(int i=1;i<1700;i++)assert(!data[i]);
+ assert(!vfs_open_ext2_inode(ino,0,VFS_O_RDWR,&f,0,0));
+ check_large_seeks(&f,UINT32_MAX,-ENOSPC);f.ops->close(f.priv);
  fail_write=1;assert(fat_write(ino,"x",3000,1)<0);fail_write=0;
  assert(!fat_mkdir("/etc/aegis",0755,1));marker_absent();
  fail_read_lba=cluster_lba(s_root_cluster);marker_unavailable(-EIO);fail_read_lba=-1;marker_absent();
@@ -212,6 +292,7 @@ int main(void) {
  s_dev=0;marker_unavailable(-ENODEV);s_dev=&dev;
  puts("fat firstboot: missing marker, directory/FAT read faults, corrupt chain, present marker PASS");
  puts("fat: equivalent-name protection, account authority, foreign descriptors, sparse zeroing PASS");
+ fat_space(&dev);
 }
 '''
 MEMFD = r'''
@@ -327,6 +408,33 @@ static void credential_opens(void){
  for(unsigned i=0;i<EXT2_FD_POOL;i++)assert(!s_ext2_pool[i].in_use);
  puts("credential opens: exact inode AUTH READ, aliases, DAC isolation, mutation denial, uid0 denial, throttle PASS");
 }
+/* Either allocation can run out first. A failed mkdir must leave the other
+ * resource's bitmap and both of its free counts intact. */
+static void mkdir_allocation_failures(void) {
+ ext2_bgd_t group = s_bgd[0];
+ uint32_t free_inodes = s_sb.s_free_inodes_count, free_blocks = s_sb.s_free_blocks_count;
+ uint8_t bitmap[1024];
+ assert(s_block_size == sizeof bitmap);
+
+ memcpy(bitmap, cache_get_slot(group.bg_inode_bitmap), sizeof bitmap);
+ s_sb.s_free_blocks_count = s_bgd[0].bg_free_blocks_count = 0;
+ assert(ext2_mkdir("/no-blocks", 0700, 1) < 0);
+ assert(s_sb.s_free_inodes_count == free_inodes);
+ assert(s_bgd[0].bg_free_inodes_count == group.bg_free_inodes_count);
+ assert(!memcmp(bitmap, cache_get_slot(group.bg_inode_bitmap), sizeof bitmap));
+ s_sb.s_free_blocks_count = free_blocks;
+ s_bgd[0].bg_free_blocks_count = group.bg_free_blocks_count;
+
+ memcpy(bitmap, cache_get_slot(group.bg_block_bitmap), sizeof bitmap);
+ s_sb.s_free_inodes_count = s_bgd[0].bg_free_inodes_count = 0;
+ assert(ext2_mkdir("/no-inodes", 0700, 1) < 0);
+ assert(s_sb.s_free_blocks_count == free_blocks);
+ assert(s_bgd[0].bg_free_blocks_count == group.bg_free_blocks_count);
+ assert(!memcmp(bitmap, cache_get_slot(group.bg_block_bitmap), sizeof bitmap));
+ s_sb.s_free_inodes_count = free_inodes;
+ s_bgd[0].bg_free_inodes_count = group.bg_free_inodes_count;
+ puts("ext2: mkdir preserves free resources on block or inode exhaustion PASS");
+}
 static void drop_cache(void){assert(!ext2_sync());memset(s_cache,0,sizeof s_cache);icache_clear();}
 /* Point every entry of block `blk` at `target`. */
 static void crafted_pointers(uint32_t blk,uint32_t target){
@@ -356,12 +464,14 @@ static void crafted_block_map(uint32_t ino){
  ext2_inode_t f;assert(!ext2_read_inode(ino,&f));
  f.i_mode=EXT2_S_IFREG|0600;f.i_size=13*s_block_size;
  memset(f.i_block,0,sizeof f.i_block);
- f.i_block[12]=20;                    /* pointer block, at sectors 40-41 */
+ f.i_block[12]=ext2_alloc_block(0);assert(f.i_block[12]);
+ ext2_zero_block(f.i_block[12]);
+ f.i_blocks=s_block_size/512;
  assert(!ext2_write_inode(ino,&f));drop_cache();
  uint8_t buf[2048];memset(buf,0xA5,sizeof buf);
  assert(ext2_read(ino,buf,0,1024)==1024);
  for(unsigned i=0;i<1024;i++)assert(!buf[i]);   /* real hole → zeros */
- fail_read_lba=20*2;memset(buf,0xA5,sizeof buf);
+ fail_read_lba=f.i_block[12]*f.i_blocks;memset(buf,0xA5,sizeof buf);
  assert(ext2_read(ino,buf,12*s_block_size,1024)==-EIO);
  for(unsigned i=0;i<1024;i++)assert((uint8_t)buf[i]==0xA5); /* buffer untouched */
  assert(ext2_read(ino,buf,11*s_block_size,2048)==1024);  /* short read at the fault */
@@ -402,17 +512,81 @@ static void crafted_dir_scan(uint32_t ino){
  assert(out==ino);
  s_block_size=1024;drop_cache();   /* leave the fixture as it was */
 }
+static void ext2_read_errors(void){
+ const unsigned block = s_block_size;
+ uint8_t data[2048];
+ uint32_t ino;
+ ext2_inode_t inode;
+ vfs_file_t f;
+ assert(sizeof data == 2 * block);
+ assert(!ext2_create("/read-errors", 0600, 1));
+ assert(!ext2_open("/read-errors", &ino));
+ assert(ext2_write(ino, "x", sizeof data - 1, 1) == 1);
+ assert(!ext2_read_inode(ino, &inode));
+ assert(!inode.i_block[0] && inode.i_block[1]);
+ assert(!vfs_open("/read-errors", VFS_O_RDONLY, 0, &f));
+ drop_cache();
+ fail_read_lba = inode.i_block[1] * (block / 512);
+ assert(f.ops->read(f.priv, data, block, block) == -EIO); /* direct */
+ assert(f.ops->read(f.priv, data, block, 1) == -EIO);     /* cache fill */
+ assert(f.ops->read(f.priv, data, 0, sizeof data) == (int)block);
+ assert(f.ops->read(f.priv, data, 0, block + 1) == (int)block);
+ assert(f.ops->read(f.priv, data, sizeof data, 1) == 0); /* EOF */
+ fail_read_lba = -1;
+ assert(f.ops->read(f.priv, data, sizeof data - 1, 1) == 1 && data[0] == 'x');
+ f.ops->close(f.priv);
+ assert(!ext2_unlink("/read-errors", 1));
+ puts("ext2: initial and partial data read errors, EOF and retry PASS");
+}
+static void ext2_partial_write_times(void) {
+ _Alignas(4096) char data[2048];
+ char prefix[1024];
+ vfs_file_t f;
+ k_stat_t before, after;
+ uint32_t free_blocks = s_sb.s_free_blocks_count;
+ uint16_t group_free_blocks = s_bgd[0].bg_free_blocks_count;
+ assert(sizeof prefix == s_block_size && sizeof data == 2 * sizeof prefix);
+ memset(data, 'x', sizeof data);
+ assert(!ext2_create("/partial-write", 0600, 1));
+ assert(!vfs_open("/partial-write", VFS_O_RDWR, 0, &f));
+ assert(!f.ops->stat(f.priv, &before));
+ s_sb.s_free_blocks_count = s_bgd[0].bg_free_blocks_count = 1;
+
+ host_clock_seconds++;
+ assert(f.ops->write(f.priv, data, sizeof data) == sizeof prefix);
+ assert(!f.ops->stat(f.priv, &after));
+ assert(after.st_size == sizeof prefix);
+ assert(after.st_mtime == host_clock_seconds && after.st_ctime == host_clock_seconds);
+ assert(after.st_mtime > before.st_mtime && after.st_ctime > before.st_ctime);
+ assert(f.ops->read(f.priv, prefix, 0, sizeof prefix) == sizeof prefix);
+ assert(!memcmp(prefix, data, sizeof prefix));
+
+ host_clock_seconds++;
+ assert(f.ops->write(f.priv, data, 1) == -EIO);
+ assert(!f.ops->stat(f.priv, &before));
+ assert(before.st_mtime == after.st_mtime && before.st_ctime == after.st_ctime);
+ s_sb.s_free_blocks_count = free_blocks - 1;
+ s_bgd[0].bg_free_blocks_count = group_free_blocks - 1;
+ f.ops->close(f.priv);
+ assert(!ext2_unlink("/partial-write", 1));
+ puts("ext2: partial write updates mtime/ctime, zero progress preserves them PASS");
+}
 int main(void){
  blkdev_t dev={.block_count=256,.block_size=512,.read=disk_read,.write=disk_write};s_dev=&dev;s_mounted=1;s_block_size=1024;s_num_groups=1;
  s_sb.s_inodes_count=32;s_sb.s_blocks_count=128;s_sb.s_blocks_per_group=128;s_sb.s_inodes_per_group=32;s_sb.s_inode_size=128;s_sb.s_first_data_block=1;
  s_bgd[0].bg_block_bitmap=2;s_bgd[0].bg_inode_bitmap=3;s_bgd[0].bg_inode_table=4;s_bgd[0].bg_free_blocks_count=110;s_bgd[0].bg_free_inodes_count=22;
+ s_sb.s_free_blocks_count=s_bgd[0].bg_free_blocks_count;s_sb.s_free_inodes_count=s_bgd[0].bg_free_inodes_count;
  memset(disk[4],0xff,2);disk[6][0]=0xff;disk[6][1]=3;
  ext2_inode_t root={.i_mode=EXT2_S_IFDIR|0777,.i_links_count=2};assert(!ext2_write_inode(2,&root));
  assert(!ext2_dir_add_entry(2,2,".",EXT2_FT_DIR));assert(!ext2_dir_add_entry(2,2,"..",EXT2_FT_DIR));
+ ext2_read_errors();
+ ext2_partial_write_times();
  assert(!ext2_create("/held",0600,1));uint32_t ino;assert(!ext2_open("/held",&ino));assert(ext2_write(ino,"safe",0,4)==4);
  ext2_fd_priv_t *held=ext2_pool_alloc(ino);assert(held);assert(!ext2_unlink("/held",1));char data[8];assert(s_ext2_ops.read(held,data,0,4)==4&&!memcmp(data,"safe",4));
  assert(!ext2_create("/other",0600,1));uint32_t other;assert(!ext2_open("/other",&other)&&other!=ino);ext2_pool_free(held);ext2_inode_t old;assert(!ext2_read_inode(ino,&old)&&old.i_dtime);
  assert(ext2_write(2,"BAD",0,3)==-EISDIR);vfs_file_t f;assert(vfs_open_ext2_inode(2,0,VFS_O_WRONLY,&f,1,0)==-EISDIR);assert(vfs_open_ext2_inode(other,0,VFS_O_TRUNC,&f,1,0)==-EINVAL);
+ assert(!vfs_open_ext2_inode(other,0,VFS_O_RDWR,&f,0,0));
+ check_large_seeks(&f,ext2_max_file_size(),-EFBIG);f.ops->close(f.priv);
  host_proc.uid=11;host_proc.gid=11;assert(!ext2_mkdir("/private",0700,1));assert(!ext2_create("/private/readable",0644,1));
  host_proc.uid=12;host_proc.gid=12;uint32_t x;assert(ext2_open("/private/readable",&x)==-EACCES);assert(ext2_symlink("/private/link","/other",1)<0);assert(ext2_link("/other","/private/link",1)<0);
  host_proc.uid=0;host_proc.gid=0;assert(!ext2_mkdir("/grant",0777,1));assert(!ext2_mkdir("/grant/child",0777,1));assert(!ext2_mkdir("/outside",0777,1));
@@ -427,6 +601,7 @@ int main(void){
  assert(!ext2_create("/etc/aegis/configured",0644,1));marker_present();for(unsigned i=0;i<EXT2_FD_POOL;i++)assert(!s_ext2_pool[i].in_use);
  drop_cache();fail_read_lba=(int)plba;marker_unavailable(-EIO);fail_read_lba=-1;marker_present();
  s_mounted=0;marker_unavailable(-ENODEV);s_mounted=1;
+ mkdir_allocation_failures();
  credential_opens();
  assert(!ext2_create("/crafted",0600,1));uint32_t crafted;assert(!ext2_open("/crafted",&crafted));
  crafted_block_map(crafted);

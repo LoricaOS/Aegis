@@ -14,6 +14,7 @@
 #include "printk.h"
 #include "arch.h"
 #include "spinlock.h"
+#include "../limits.h"
 #include "../lib/string.h"
 #include <stdint.h>
 #include <stddef.h>
@@ -40,8 +41,6 @@
 
 #include "scsi.h"  /* SCSI CDB opcodes */
 
-#define SECTOR      512u
-#define MAX_SECTORS 8u            /* one 4 KiB contiguous bounce page */
 #define STOR_DATA_PAGES 4u        /* 16 KiB rings */
 
 typedef struct __attribute__((packed)) {
@@ -103,10 +102,10 @@ stor_control(vstor_packet_t *pkt)
     return 0;
 }
 
-/* Execute a SCSI CDB. data_len 0 = no data; to_host: 1=read, 0=write.
- * Returns 0 on SRB success. Caller holds s_lock. */
+/* Execute a SCSI CDB. data_len 0 = no data.
+ * Returns 0 on complete success. Caller holds s_lock. */
 static int
-stor_execute(const uint8_t *cdb, uint8_t cdb_len, uint32_t data_len, int to_host)
+stor_execute(const uint8_t *cdb, uint8_t cdb_len, uint32_t data_len, int is_read)
 {
     vstor_packet_t pkt;
     kmemset(&pkt, 0, sizeof(pkt));
@@ -120,7 +119,7 @@ stor_execute(const uint8_t *cdb, uint8_t cdb_len, uint32_t data_len, int to_host
     kmemcpy(srb->cdb, cdb, cdb_len);
     if (data_len == 0) {
         srb->data_in = DATA_IN_NONE; srb->srb_flags = 0;
-    } else if (to_host) {
+    } else if (is_read) {
         srb->data_in = DATA_IN_READ; srb->srb_flags = SRB_FLAGS_DATA_IN;
     } else {
         srb->data_in = DATA_IN_WRITE; srb->srb_flags = SRB_FLAGS_DATA_OUT;
@@ -137,44 +136,56 @@ stor_execute(const uint8_t *cdb, uint8_t cdb_len, uint32_t data_len, int to_host
 
     vstor_packet_t resp;
     uint32_t len; uint16_t type; uint64_t rtid;
-    if (!vmbus_recv_wait(s_ch, &resp, sizeof(resp), &len, &type, &rtid))
+    uint32_t poll;
+    for (poll = 0; poll < VMBUS_POLL_BUDGET; poll++) {
+        if (vmbus_recv(s_ch, &resp, sizeof(resp), &len, &type, &rtid) && rtid == tid)
+            break;
+        arch_pause();
+    }
+    if (poll == VMBUS_POLL_BUDGET ||
+        len < offsetof(vstor_packet_t, u.vm_srb.cdb) ||
+        type != VMBUS_PKT_COMPLETION || resp.operation != VSTOR_OP_COMPLETE_IO)
         return -1;
+
     uint8_t ss = resp.u.vm_srb.srb_status & 0x3Fu;
-    if (ss != SRB_STATUS_SUCCESS && resp.u.vm_srb.scsi_status != 0) {
-        printk("[STORVSC] SRB cdb=0x%x srb_status=0x%x scsi=0x%x\n",
-               (unsigned)cdb[0], (unsigned)resp.u.vm_srb.srb_status,
-               (unsigned)resp.u.vm_srb.scsi_status);
+    if (resp.status != 0 || ss != SRB_STATUS_SUCCESS ||
+        resp.u.vm_srb.scsi_status != 0 ||
+        resp.u.vm_srb.data_transfer_length != data_len) {
+        printk("[STORVSC] cdb=0x%x status=0x%x srb=0x%x scsi=0x%x bytes=%u/%u\n",
+               (unsigned)cdb[0], (unsigned)resp.status,
+               (unsigned)resp.u.vm_srb.srb_status, (unsigned)resp.u.vm_srb.scsi_status,
+               (unsigned)resp.u.vm_srb.data_transfer_length, (unsigned)data_len);
         return -1;
     }
     return 0;
 }
 
 static int
-stor_rw(uint64_t lba, uint32_t nsec, int is_write)
+stor_rw(uint64_t lba, uint32_t blocks, uint32_t bytes, int is_write)
 {
     uint8_t cdb[16];
     kmemset(cdb, 0, sizeof(cdb));
     cdb[0] = is_write ? SCSI_WRITE10 : SCSI_READ10;
     cdb[2] = (uint8_t)(lba >> 24); cdb[3] = (uint8_t)(lba >> 16);
     cdb[4] = (uint8_t)(lba >> 8);  cdb[5] = (uint8_t)lba;
-    cdb[7] = (uint8_t)(nsec >> 8); cdb[8] = (uint8_t)nsec;
-    return stor_execute(cdb, 10, nsec * SECTOR, is_write ? 0 : 1);
+    cdb[7] = (uint8_t)(blocks >> 8); cdb[8] = (uint8_t)blocks;
+    return stor_execute(cdb, 10, bytes, !is_write);
 }
 
 static int
 hv_blk_read(blkdev_t *dev, uint64_t lba, uint32_t count, void *buf)
 {
-    (void)dev;
-    if (count == 0) return 0;
+    uint32_t max_blocks = AEGIS_PAGE_SIZE / dev->block_size;
     uint8_t *out = buf;
     while (count > 0) {
-        uint32_t chunk = count < MAX_SECTORS ? count : MAX_SECTORS;
+        uint32_t chunk = count < max_blocks ? count : max_blocks;
+        uint32_t bytes = chunk * dev->block_size;
         irqflags_t fl = spin_lock_irqsave(&s_lock);
-        int rc = stor_rw(lba, chunk, 0);
-        if (rc == 0) kmemcpy(out, s_bounce, chunk * SECTOR);
+        int rc = stor_rw(lba, chunk, bytes, 0);
+        if (rc == 0) kmemcpy(out, s_bounce, bytes);
         spin_unlock_irqrestore(&s_lock, fl);
         if (rc < 0) return -1;
-        out += chunk * SECTOR; lba += chunk; count -= chunk;
+        out += bytes; lba += chunk; count -= chunk;
     }
     return 0;
 }
@@ -182,17 +193,17 @@ hv_blk_read(blkdev_t *dev, uint64_t lba, uint32_t count, void *buf)
 static int
 hv_blk_write(blkdev_t *dev, uint64_t lba, uint32_t count, const void *buf)
 {
-    (void)dev;
-    if (count == 0) return 0;
+    uint32_t max_blocks = AEGIS_PAGE_SIZE / dev->block_size;
     const uint8_t *in = buf;
     while (count > 0) {
-        uint32_t chunk = count < MAX_SECTORS ? count : MAX_SECTORS;
+        uint32_t chunk = count < max_blocks ? count : max_blocks;
+        uint32_t bytes = chunk * dev->block_size;
         irqflags_t fl = spin_lock_irqsave(&s_lock);
-        kmemcpy(s_bounce, in, chunk * SECTOR);
-        int rc = stor_rw(lba, chunk, 1);
+        kmemcpy(s_bounce, in, bytes);
+        int rc = stor_rw(lba, chunk, bytes, 1);
         spin_unlock_irqrestore(&s_lock, fl);
         if (rc < 0) return -1;
-        in += chunk * SECTOR; lba += chunk; count -= chunk;
+        in += bytes; lba += chunk; count -= chunk;
     }
     return 0;
 }
@@ -253,16 +264,20 @@ storvsc_init(void)
     }
     kmemset(cdb, 0, sizeof(cdb)); cdb[0] = SCSI_READ_CAPACITY10;
     int rc = stor_execute(cdb, 10, 8, 1);
-    uint64_t sectors = 0; uint32_t bsz = SECTOR;
+    uint64_t sectors = 0; uint32_t bsz = 0;
     if (rc == 0) {
         uint8_t *c = s_bounce;
         uint32_t last = ((uint32_t)c[0]<<24)|((uint32_t)c[1]<<16)|((uint32_t)c[2]<<8)|c[3];
         bsz = ((uint32_t)c[4]<<24)|((uint32_t)c[5]<<16)|((uint32_t)c[6]<<8)|c[7];
-        if (bsz == 0 || bsz > 4096) bsz = SECTOR;
         sectors = (uint64_t)last + 1u;
     }
     spin_unlock_irqrestore(&s_lock, fl);
     if (rc != 0) { printk("[STORVSC] READ CAPACITY failed\n"); return; }
+    if (bsz != 512 && bsz != 4096) {
+        printk("[STORVSC] unsupported logical block size %u\n", (unsigned)bsz);
+        kva_free_pages(s_bounce, 1);
+        return;
+    }
 
     s_blk.name[0]='h'; s_blk.name[1]='v'; s_blk.name[2]='d';
     s_blk.name[3]='i'; s_blk.name[4]='s'; s_blk.name[5]='k';

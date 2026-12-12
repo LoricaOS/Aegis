@@ -18,8 +18,8 @@ typedef struct {
     uint32_t   flags;          /* EFD_SEMAPHORE (other bits ignored here) */
     refcount_t refs;           /* open fd count; freed when it hits 0 */
     spinlock_t lock;
-    waitq_t    read_waiters;   /* blocked readers + POLLIN pollers */
-    waitq_t    write_waiters;  /* blocked writers + POLLOUT pollers */
+    waitq_t    read_waiters;   /* blocked readers and readiness pollers */
+    waitq_t    write_waiters;  /* writer wait queue */
 } eventfd_t;
 
 extern const vfs_ops_t g_eventfd_ops;
