@@ -14,6 +14,7 @@
 
 typedef struct {
     uint16_t port;      /* host byte order; 0 = free */
+    uint8_t bound_if;
     uint32_t sock_id;   /* index into socket table (Phase 26) */
 } udp_binding_t;
 
@@ -29,7 +30,7 @@ void udp_init(void)
  * (ip_send rejects payloads > 1480 — no fragmentation in v1.) */
 #define UDP_TX_MAX 1480
 
-int udp_send(netdev_t *dev, uint16_t src_port, ip4_addr_t dst_ip,
+int udp_send(netdev_t *dev, ip4_addr_t source, uint16_t src_port, ip4_addr_t dst_ip,
              uint16_t dst_port, const void *payload, uint16_t len)
 {
     if (!dev) return -1;
@@ -55,7 +56,7 @@ int udp_send(netdev_t *dev, uint16_t src_port, ip4_addr_t dst_ip,
     if (len)
         kmemcpy(pkt + sizeof(udp_hdr_t), payload, len);
 
-    return ip_send(dev, dst_ip, IP_PROTO_UDP, pkt, udp_len);
+    return ip_send_from(dev, source, dst_ip, IP_PROTO_UDP, pkt, udp_len);
 }
 
 int udp6_send(netdev_t *dev, uint16_t src_port, const ip6_addr_t *dst_ip,
@@ -103,7 +104,7 @@ udp_checksum_verify(uint32_t src_ip, uint32_t dst_ip,
 }
 
 static void
-udp_deliver(uint8_t family, ip4_addr_t src_ip, ip4_addr_t dst_ip,
+udp_deliver(netdev_t *dev, uint8_t family, ip4_addr_t src_ip, ip4_addr_t dst_ip,
             const ip6_addr_t *src_ip6, const ip6_addr_t *dst_ip6,
             const udp_hdr_t *hdr, uint16_t udp_claimed)
 {
@@ -116,6 +117,8 @@ udp_deliver(uint8_t family, ip4_addr_t src_ip, ip4_addr_t dst_ip,
 
     for (int i = 0; i < UDP_BINDINGS_MAX; i++) {
         if (s_udp[i].port != dst_port || s_udp[i].port == 0)
+            continue;
+        if (s_udp[i].bound_if && (!dev || s_udp[i].bound_if != dev->index))
             continue;
         uint32_t sid = s_udp[i].sock_id;
         if (sid == SOCK_NONE)
@@ -197,26 +200,33 @@ udp_out:
 void udp_rx(netdev_t *dev, ip4_addr_t src_ip, ip4_addr_t dst_ip,
             const void *udp_data, uint16_t len)
 {
-    (void)dev;
     if (len < sizeof(udp_hdr_t)) return;
     const udp_hdr_t *h = (const udp_hdr_t *)udp_data;
     uint16_t claimed = ntohs(h->length);
     if (claimed < sizeof(*h) || claimed > len) return;
     if (h->checksum && udp_checksum_verify(src_ip, dst_ip,
                                             (const uint8_t *)h, claimed) != 0) return;
-    udp_deliver(AF_INET, src_ip, dst_ip, 0, 0, h, claimed);
+    udp_deliver(dev, AF_INET, src_ip, dst_ip, 0, 0, h, claimed);
 }
 
 void udp6_rx(netdev_t *dev, const ip6_addr_t *src_ip, const ip6_addr_t *dst_ip,
              const void *udp_data, uint16_t len)
 {
-    (void)dev;
     if (len < sizeof(udp_hdr_t)) return;
     const udp_hdr_t *h = (const udp_hdr_t *)udp_data;
     uint16_t claimed = ntohs(h->length);
     if (claimed < sizeof(*h) || claimed > len || h->checksum == 0) return;
     if (ipv6_l4_checksum(src_ip, dst_ip, IP6_PROTO_UDP, h, claimed) != 0) return;
-    udp_deliver(AF_INET6, 0, 0, src_ip, dst_ip, h, claimed);
+    udp_deliver(dev, AF_INET6, 0, 0, src_ip, dst_ip, h, claimed);
+}
+
+int udp_bind_device(sock_t *sock, uint8_t index)
+{
+    irqflags_t fl = spin_lock_irqsave(&udp_lock);
+    int ok = !sock->local_port && sock->state == SOCK_CREATED;
+    if (ok) __atomic_store_n(&sock->bound_if, index, __ATOMIC_RELEASE);
+    spin_unlock_irqrestore(&udp_lock, fl);
+    return ok ? 0 : -1;
 }
 
 /* udp_bind: register a sock_id for the given port. Returns 0 or -1.
@@ -234,7 +244,8 @@ udp_bind(uint16_t port, uint32_t sock_id)
     irqflags_t fl = spin_lock_irqsave(&udp_lock);
     uint32_t i;
     for (i = 0; i < UDP_BINDINGS_MAX; i++) {
-        if (s_udp[i].port == port ||
+        if ((s_udp[i].port == port && (!sock->bound_if || !s_udp[i].bound_if ||
+                                      sock->bound_if == s_udp[i].bound_if)) ||
             (s_udp[i].port != 0 && s_udp[i].sock_id == sock_id)) {
             spin_unlock_irqrestore(&udp_lock, fl);
             return -1; /* EADDRINUSE */
@@ -243,6 +254,7 @@ udp_bind(uint16_t port, uint32_t sock_id)
     for (i = 0; i < UDP_BINDINGS_MAX; i++) {
         if (s_udp[i].port == 0) {
             s_udp[i].port    = port;
+            s_udp[i].bound_if = sock->bound_if;
             s_udp[i].sock_id = sock_id;
             sock->local_port = port;
             spin_unlock_irqrestore(&udp_lock, fl);
@@ -264,7 +276,7 @@ udp_unbind(uint16_t port, uint32_t sock_id)
     if (port == 0) return;
     irqflags_t fl = spin_lock_irqsave(&udp_lock);
     uint32_t i;
-    /* udp_bind enforces port uniqueness, so at most one entry matches. */
+    /* Separate interface bindings can share a port, never a socket ID. */
     for (i = 0; i < UDP_BINDINGS_MAX; i++) {
         if (s_udp[i].port == port && s_udp[i].sock_id == sock_id) {
             s_udp[i].port    = 0;

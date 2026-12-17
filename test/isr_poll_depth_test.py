@@ -45,6 +45,7 @@ static int expected_depth;
 typedef struct netdev { void *priv; void (*poll)(struct netdev *); } netdev_t;
 static netdev_t s_dev;
 static netdev_t *s_devices[] = { &s_dev };
+static void poll_links(void) { assert(__atomic_load_n(&g_in_isr_poll, __ATOMIC_SEQ_CST) > 0); }
 static struct { void (*fn)(void); } s_sources[1];
 static int s_count = 1;
 static struct {

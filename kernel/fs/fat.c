@@ -352,10 +352,16 @@ static int resolve(const char *path, uint32_t *ino_out, fat_dirent_t *d_out,
 /* ---- fs_ops: superblock ---------------------------------------------- */
 
 static int fat_mount(const char *devname) {
-    s_dev = blkdev_get(devname);
+    if (s_dev) return -EBUSY;
+    s_dev = blkdev_claim(devname);
     if (!s_dev) return -ENOENT;
     uint8_t bpb[SECTOR];
-    if (fat_read_lba(0, bpb) != 0) { s_dev = 0; return -EIO; }
+    if (s_dev->block_size != SECTOR || !s_dev->read || !s_dev->write ||
+        fat_read_lba(0, bpb) != 0) {
+        blkdev_release(s_dev);
+        s_dev = 0;
+        return -EIO;
+    }
     kmemcpy(&s_bps, bpb + 11, 2);
     s_spc = bpb[13];
     uint16_t reserved; kmemcpy(&reserved, bpb + 14, 2);
@@ -371,6 +377,7 @@ static int fat_mount(const char *devname) {
         total = total16;
     }
     if (s_bps != SECTOR || s_spc == 0 || nfats == 0 || fat_size == 0) {
+        blkdev_release(s_dev);
         s_dev = 0; return -EINVAL;                  /* not a FAT32 volume    */
     }
     /* Validate the BPB before deriving any geometry from it. These fields are
@@ -383,6 +390,7 @@ static int fat_mount(const char *devname) {
     uint64_t data_lba64 = (uint64_t)reserved + (uint64_t)nfats * fat_size;
     if (reserved == 0 || data_lba64 >= (uint64_t)total ||
         (s_dev->block_count && (uint64_t)total > s_dev->block_count)) {
+        blkdev_release(s_dev);
         s_dev = 0; return -EINVAL;
     }
     s_fat_lba  = reserved;
@@ -391,6 +399,7 @@ static int fat_mount(const char *devname) {
     /* The root cluster must itself be a real data cluster — it seeds every
      * path resolution, so a 0/1/out-of-range value walks off the volume. */
     if (s_total_clusters == 0 || !fat_cluster_ok(s_root_cluster)) {
+        blkdev_release(s_dev);
         s_dev = 0; return -EINVAL;
     }
     s_nfats = nfats;
@@ -406,7 +415,7 @@ static int fat_mount(const char *devname) {
 
 static int  fat_sync(void)                          { return 0; }
 static int  fat_statfs(uint64_t *t, uint64_t *f)    { if (t) *t = (uint64_t)s_total_clusters * s_spc / 2; if (f) *f = 0; return 0; }
-static void fat_mark_clean(void)                    { }
+static int  fat_mark_clean(void)                    { return 0; }
 static const char *fat_devname(void)                { return s_dev ? s_dev->name : "none"; }
 static irqflags_t fat_lock(void)                    { return fat_lock_acquire(); }
 static void fat_unlock(irqflags_t fl)               { fat_lock_release(fl); }
@@ -1002,9 +1011,10 @@ static int fat_write_impl(uint32_t ino, const void *buf, uint32_t off, uint32_t 
     return written ? (int)written : -EIO;
 }
 
-static int fat_write(uint32_t ino, const void *buf, uint32_t off, uint32_t len) {
+static int fat_write(uint32_t ino, const void *buf, uint64_t off, uint32_t len) {
+    if (off > UINT32_MAX) return -ENOSPC;
     irqflags_t fl = fat_lock_acquire();
-    int rc = fat_write_impl(ino, buf, off, len);
+    int rc = fat_write_impl(ino, buf, (uint32_t)off, len);
     fat_lock_release(fl);
     return rc;
 }
@@ -1123,7 +1133,7 @@ static int  fat_f_write(void *priv, const void *buf, uint64_t len) {
     if (r > 0) p->write_offset += (uint32_t)r;
     return r;
 }
-static void fat_f_seek(void *priv, uint64_t off)  { ((ext2_fd_priv_t *)priv)->write_offset = (uint32_t)off; }
+static void fat_f_seek(void *priv, uint64_t off)  { ((ext2_fd_priv_t *)priv)->write_offset = off; }
 static void fat_f_close(void *priv) { fat_pool_free((ext2_fd_priv_t *)priv); }
 static void fat_f_dup(void *priv)   {
     if (priv) refcount_inc(&((ext2_fd_priv_t *)priv)->ref_count);

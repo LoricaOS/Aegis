@@ -418,6 +418,16 @@ ramfs_busy(ramfs_t *inst)
 }
 
 
+void ramfs_destroy(ramfs_t *inst)
+{
+    /* No open descriptions or transient users remain. Named files can
+     * still own data pages even when no descriptors are open. */
+    for (uint32_t i = 0; i < RAMFS_MAX_INODES; i++) {
+        ramfs_inode_t *n = &inst->inodes[i];
+        if (n->in_use) rfs_free_pages(n->pages, n->npages);
+    }
+}
+
 void
 ramfs_init(ramfs_t *inst)
 {

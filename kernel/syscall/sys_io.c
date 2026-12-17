@@ -3,6 +3,9 @@
 #include "sched.h"
 #include "proc.h"
 #include "vfs.h"
+#include "fs_ops.h"
+#include "kva.h"
+#include "mount.h"
 /* EISDIR comes from aegis_errno.h via sys_impl.h. */
 #ifdef __x86_64__
 #include "hda.h"      /* hda_set_volume — output volume (HDA only) */
@@ -88,6 +91,92 @@ fd_content_write_allowed(const aegis_process_t *proc, const vfs_file_t *f)
     return 1;
 }
 
+/* The buffer is already a checked kernel copy. Disk writes use the same
+ * 64-bit position as reads, without borrowing the seek cursor for pwrite.
+ * Serialize append's EOF lookup with the matching write. Streams retain
+ * their offset-less callbacks. */
+static int write_chunk(vfs_file_t *f, const void *buf, uint32_t len,
+                       uint64_t *pos, int positioned)
+{
+    if (f->ops->write_at)
+        return f->ops->write_at(f->priv, buf, len, pos,
+                                !positioned && (f->flags & VFS_O_APPEND));
+    if (f->ops != g_rootfs->file_ops)
+        return positioned ? -ESPIPE : f->ops->write(f->priv, buf, len);
+    uint32_t ino = g_rootfs->ino_of(f->ops, f->priv);
+    if (!ino) return -EBADF;
+    irqflags_t fl = g_rootfs->lock();
+    if (!positioned && (f->flags & VFS_O_APPEND)) {
+        int64_t end = g_rootfs->file_size(ino);
+        if (end < 0) {
+            g_rootfs->unlock(fl);
+            return -EIO;
+        }
+        *pos = (uint64_t)end;
+    }
+    int rc = g_rootfs->write(ino, buf, *pos, len);
+    if (rc > 0) *pos += (uint32_t)rc;
+    g_rootfs->unlock(fl);
+    return rc;
+}
+
+/* One checked kernel copy per transaction, never a user pointer under the
+ * filesystem lock. Root uses 4 KiB blocks; leave extra descriptor space
+ * on secondary journals, which can have 1 KiB blocks and only 62 tags.
+ * Streams and other filesystems keep their original single-page path. */
+static int write_user_chunk(vfs_file_t *f, uint64_t src, uint64_t left,
+                            uint64_t *pos, int positioned, uint32_t *requested)
+{
+    uint8_t page[4096];
+    uint32_t n = left > sizeof(page) ? sizeof(page) : (uint32_t)left;
+    if (positioned && n > 4096 - (src & 4095))
+        n = 4096 - (src & 4095);
+#ifdef CONFIG_FS_EXT2
+    int root = f->ops == g_rootfs->file_ops;
+    if (left > sizeof(page) && (root ? ext2_root_journaled() : disk_file_journaled(f))) {
+        uint32_t limit = root ? 65536 : 32768;
+        uint32_t bytes = left > limit ? limit : (uint32_t)left;
+        unsigned pages = (bytes + 4095) / 4096;
+        void *batch = kva_alloc_pages(pages);
+        if (batch) {
+            if (!copy_from_user(batch, (const void *)(uintptr_t)src, bytes)) {
+                *requested = bytes;
+                int rc = write_chunk(f, batch, bytes, pos, positioned);
+                /* A rejected range, exhausted allocation or descriptor
+                 * overflow rolled the transaction back. Preserve the old
+                 * short-write boundary using the already checked prefix. */
+                if (rc == -EFBIG || rc == -ENOSPC || rc == -E2BIG) {
+                    *requested = n;
+                    rc = write_chunk(f, batch, n, pos, positioned);
+                }
+                kva_free_pages(batch, pages);
+                return rc;
+            }
+            kva_free_pages(batch, pages);
+        }
+        /* Allocation failure or a fault further into the range: preserve
+         * page-wise progress. Never retry a dispatched write on I/O error. */
+    }
+#endif
+    /* A fault may leave stale kernel bytes in the destination. Only a
+     * completely successful copy is ever handed to a backend. */
+    *requested = n;
+    if (copy_from_user(page, (const void *)(uintptr_t)src, n))
+        return -EFAULT;
+    return write_chunk(f, page, n, pos, positioned);
+}
+
+static void finish_write(aegis_process_t *proc, int fd, fd_table_pin_t *pin,
+                         uint64_t total, uint64_t pos)
+{
+    if (total && (pin->file.ops == g_rootfs->file_ops || pin->file.ops->write_at) &&
+        (pin->file.flags & VFS_O_APPEND))
+        fd_table_set_offset(proc->fd_table, fd, pin, pos);
+    else
+        fd_table_advance_offset(proc->fd_table, fd, pin, total);
+    fd_table_unpin(pin);
+}
+
 /*
  * sys_write — syscall 1
  *
@@ -112,7 +201,7 @@ sys_write(uint64_t arg1, uint64_t arg2, uint64_t arg3)
     if (!fd_table_pin(proc->fd_table, (int)arg1, &pin))
         return SYS_ERR(EBADF);
     vfs_file_t *f = &pin.file;
-    if (!f->ops->write) {
+    if (!f->ops->write && !f->ops->write_at) {
         fd_table_unpin(&pin);
         return SYS_ERR(EBADF);
     }
@@ -148,17 +237,6 @@ sys_write(uint64_t arg1, uint64_t arg2, uint64_t arg3)
         return SYS_ERR(EFAULT);
     }
 
-    /* Copy user buffer to kernel staging area to prevent TOCTOU — the user
-     * could modify or unmap the buffer between the user_ptr_valid check and
-     * the actual write.  Copy in page-size chunks (same pattern as sys_writev):
-     * a 4 KiB write used to be 16 × 256 B ops->write calls, each re-doing the
-     * fd's cache lookups; one page per chunk keeps the stack cost bounded
-     * (16 KiB kernel stacks) while cutting the per-chunk overhead 16x.
-     *
-     * For pipes, pipe_write_fn returns a positive partial count or a negative
-     * errno (-EPIPE).  The loop handles both correctly:
-     *   - partial positive: advance offset and retry the remainder.
-     *   - zero or negative: break and return that value. */
     /* Per-task O_NONBLOCK flag for the write path (mirrors read_nonblock): the
      * ops->write callback only gets (priv, buf, len), so this is how the fd's
      * O_NONBLOCK reaches blocking writers (pipe_write_fn). Without it an
@@ -166,30 +244,13 @@ sys_write(uint64_t arg1, uint64_t arg2, uint64_t arg3)
      * EAGAIN. Set before dispatch, cleared on every return path below. */
     sched_current()->write_nonblock = (f->flags & VFS_O_NONBLOCK) ? 1 : 0;
     uint64_t total = 0;
-    uint8_t staging[4096];
+    uint64_t pos = f->offset;
     while (total < arg3) {
-        uint64_t chunk = arg3 - total;
-        if (chunk > sizeof(staging)) chunk = sizeof(staging);
-        /* `staging` is uninitialized kernel stack, and copy_from_user is
-         * fault-tolerant (exception-table fixup): on a partial fault it
-         * returns bytes-not-copied and leaves the tail of `staging` holding
-         * whatever was on the stack before. Ignoring the return handed those
-         * stale kernel-stack bytes to ops->write, persisting them into a file
-         * or pipe the caller can read back — kernel pointers included.
-         * Reachable by munmapping the source page from a CLONE_VM sibling
-         * while this thread is blocked in a full pipe. */
-        if (copy_from_user(staging, (const void *)(uintptr_t)(arg2 + total),
-                           chunk) != 0) {
-            sched_current()->write_nonblock = 0;
-            fd_table_advance_offset(proc->fd_table, (int)arg1, &pin, total);
-            fd_table_unpin(&pin);
-            return total ? total : SYS_ERR(EFAULT);
-        }
-        int r = f->ops->write(f->priv, staging, chunk);
+        uint32_t chunk;
+        int r = write_user_chunk(f, arg2 + total, arg3 - total, &pos, 0, &chunk);
         if (r <= 0) {
             sched_current()->write_nonblock = 0;
-            fd_table_advance_offset(proc->fd_table, (int)arg1, &pin, total);
-            fd_table_unpin(&pin);
+            finish_write(proc, (int)arg1, &pin, total, pos);
             return total ? total : (uint64_t)(int64_t)r;
         }
         total += (uint64_t)r;
@@ -202,8 +263,7 @@ sys_write(uint64_t arg1, uint64_t arg2, uint64_t arg3)
      * hook) resets the fs write position to 0 — musl stdio does exactly this
      * between writes, which made every multi-write tool (echo, cp) clobber
      * offset 0 and persist only its last byte. */
-    fd_table_advance_offset(proc->fd_table, (int)arg1, &pin, total);
-    fd_table_unpin(&pin);
+    finish_write(proc, (int)arg1, &pin, total, pos);
     return total;
 }
 
@@ -235,7 +295,7 @@ sys_writev(uint64_t arg1, uint64_t arg2, uint64_t arg3)
     if (!fd_table_pin(proc->fd_table, (int)arg1, &pin))
         return SYS_ERR(EBADF);
     vfs_file_t *f = &pin.file;
-    if (!f->ops->write) {
+    if (!f->ops->write && !f->ops->write_at) {
         fd_table_unpin(&pin);
         return SYS_ERR(EBADF);
     }
@@ -264,6 +324,7 @@ sys_writev(uint64_t arg1, uint64_t arg2, uint64_t arg3)
     }
 
     uint64_t total = 0;
+    uint64_t pos = f->offset;
     uint64_t i;
     for (i = 0; i < arg3; i++) {
         aegis_iovec_t iov;
@@ -280,23 +341,11 @@ sys_writev(uint64_t arg1, uint64_t arg2, uint64_t arg3)
         if (!user_ptr_valid(iov.iov_base, iov.iov_len))
             goto fault;
 
-        /* S8: Copy user buffer to kernel staging area to prevent TOCTOU.
-         * The user could unmap the page between validation and use.
-         * Copy in page-size chunks and write from kernel memory. */
         uint64_t vec_written = 0;
         while (vec_written < iov.iov_len) {
-            uint8_t staging[4096];
-            uint64_t remaining = iov.iov_len - vec_written;
-            uint64_t chunk = remaining > sizeof(staging) ? sizeof(staging) : remaining;
-            /* Same stale-stack leak as sys_write — see the comment there. */
-            if (copy_from_user(staging,
-                               (const void *)(uintptr_t)(iov.iov_base + vec_written),
-                               chunk) != 0) {
-                if (total == 0)
-                    goto fault;
-                goto done;
-            }
-            int r = f->ops->write(f->priv, staging, chunk);
+            uint32_t chunk;
+            int r = write_user_chunk(f, iov.iov_base + vec_written,
+                                     iov.iov_len - vec_written, &pos, 0, &chunk);
             if (r <= 0) {
                 if (r < 0 && total == 0) {
                     fd_table_unpin(&pin);
@@ -305,19 +354,18 @@ sys_writev(uint64_t arg1, uint64_t arg2, uint64_t arg3)
                 goto done;
             }
             vec_written += (uint64_t)r;
+            total += (uint64_t)r;
+            if ((uint64_t)r < chunk) goto done;
         }
-        total += vec_written;
     }
 done:
     /* Advance the file offset by bytes written — same reason as sys_write, and
      * this is the path musl's buffered stdio actually uses (__stdio_write ->
      * writev), so it is what makes redirected `echo`/`cp` persist correctly. */
-    fd_table_advance_offset(proc->fd_table, (int)arg1, &pin, total);
-    fd_table_unpin(&pin);
+    finish_write(proc, (int)arg1, &pin, total, pos);
     return total;
 fault:
-    fd_table_advance_offset(proc->fd_table, (int)arg1, &pin, total);
-    fd_table_unpin(&pin);
+    finish_write(proc, (int)arg1, &pin, total, pos);
     return total ? total : SYS_ERR(EFAULT);
 }
 
@@ -520,14 +568,7 @@ sys_pread64(uint64_t fd, uint64_t buf, uint64_t count, uint64_t off)
     return (uint64_t)got;   /* pread does NOT advance f->offset */
 }
 
-/* sys_pwrite64 — syscall 18: write at an explicit offset without changing the
- * fd's file offset (SQLite writes DB pages via pwrite; the whole "disk I/O
- * error" class needs this). The write op is offset-less (it uses the driver's
- * internal cursor), so seek that cursor to `off`, write, then re-sync it to the
- * fd's logical offset. f->offset is untouched (POSIX: pwrite leaves it alone).
- * ponytail: a program mixing lseek-less sequential write() with pwrite() on one
- * fd could be surprised by the cursor re-sync — SQLite uses pread/pwrite
- * exclusively (re-seeks every op), so this is correct where it matters. */
+/* sys_pwrite64 — write at an explicit offset without changing either cursor. */
 uint64_t
 sys_pwrite64(uint64_t fd, uint64_t buf, uint64_t count, uint64_t off)
 {
@@ -539,7 +580,7 @@ sys_pwrite64(uint64_t fd, uint64_t buf, uint64_t count, uint64_t off)
     if (!fd_table_pin(proc->fd_table, (int)fd, &pin))
         return SYS_ERR(EBADF);
     vfs_file_t *f = &pin.file;
-    if (!f->ops->write) {
+    if (!f->ops->write && !f->ops->write_at) {
         fd_table_unpin(&pin);
         return SYS_ERR(EBADF);
     }
@@ -552,7 +593,7 @@ sys_pwrite64(uint64_t fd, uint64_t buf, uint64_t count, uint64_t off)
         fd_table_unpin(&pin);
         return SYS_ERR(EACCES);
     }
-    if (!f->ops->seek) {
+    if (f->ops != g_rootfs->file_ops && !f->ops->write_at) {
         fd_table_unpin(&pin);
         return SYS_ERR(ESPIPE);          /* not positionable → can't pwrite */
     }
@@ -560,25 +601,8 @@ sys_pwrite64(uint64_t fd, uint64_t buf, uint64_t count, uint64_t off)
         fd_table_unpin(&pin);
         return SYS_ERR(EFAULT);
     }
-    char kbuf[4096];
-    uint64_t page_off = buf & 0xFFFULL;
-    uint64_t to_end   = 0x1000ULL - page_off;
-    uint64_t n = count;
-    if (n > 4096) n = 4096;
-    if (n > to_end) n = to_end;
-    /* Same stale-stack leak as sys_write, but written at an attacker-chosen
-     * file offset — see the comment there. */
-    if (copy_from_user(kbuf, (const void *)(uintptr_t)buf, n) != 0) {
-        fd_table_unpin(&pin);
-        return SYS_ERR(EFAULT);
-    }
-    f->ops->seek(f->priv, off);
-    int64_t wrote = (int64_t)f->ops->write(f->priv, kbuf, n);
-    f->ops->seek(f->priv, f->offset);    /* restore driver cursor to fd offset */
-    if (wrote < 0) {
-        fd_table_unpin(&pin);
-        return (uint64_t)wrote;
-    }
+    uint32_t chunk;
+    int64_t wrote = write_user_chunk(f, buf, count, &off, 1, &chunk);
     fd_table_unpin(&pin);
     return (uint64_t)wrote;              /* pwrite does NOT advance f->offset */
 }

@@ -32,7 +32,7 @@ NM      = aarch64-linux-gnu-nm
 OBJCOPY = aarch64-linux-gnu-objcopy
 PYTHON ?= python3
 
-AEGIS_VERSION := $(shell cat VERSION 2>/dev/null || echo 0.0.0)
+include tools/version.mk
 
 BUILD = build/pi5native
 
@@ -138,7 +138,9 @@ SHARED_SRCS = \
     kernel/fs/console.c kernel/fs/kbd_vfs.c kernel/fs/pipe.c \
     kernel/fs/blkdev.c kernel/fs/gpt.c kernel/fs/cryptroot.c kernel/fs/cryptroot_crypto.c \
     kernel/fs/ext2.c kernel/fs/ext2_cache.c kernel/fs/ext2_dir.c \
-    kernel/fs/ext2_vfs.c kernel/fs/ext2_ops.c kernel/fs/ramfs.c kernel/fs/procfs.c \
+    kernel/fs/ext2_vfs.c kernel/fs/ext2_ops.c kernel/fs/disk_mount.c kernel/fs/fat_volume.c \
+    kernel/fs/ext4.c kernel/fs/journal.c kernel/fs/exfat.c \
+    kernel/fs/ramfs.c kernel/fs/procfs.c \
     kernel/fs/memfd.c kernel/fs/eventfd.c kernel/fs/poll_test.c \
     kernel/fs/mount.c \
     kernel/drivers/fb.c kernel/drivers/ramdisk.c kernel/drivers/nvme.c \
@@ -174,7 +176,7 @@ ALL_OBJS = $(ASM_OBJS) $(C_OBJS)
 
 # VERSION feeds -DAEGIS_VERSION in CFLAGS (also used by the .S rule below), so a
 # version bump must rebuild the objects.
-$(ALL_OBJS): VERSION
+$(ALL_OBJS): $(VERSION_INPUTS)
 
 $(BUILD)/%.o: kernel/%.c
 	@mkdir -p $(dir $@)

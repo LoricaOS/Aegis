@@ -91,6 +91,8 @@ void ramfs_init(ramfs_t *inst);
  * that case: it frees the whole ramfs_t, and an open fd's vfs priv points INTO
  * it. */
 int ramfs_busy(ramfs_t *inst);
+/* After an idle instance is detached from the mount table. */
+void ramfs_destroy(ramfs_t *inst);
 
 /* ramfs_open — open or create (if flags & VFS_O_CREAT) a named file.
  * name: flat relative path without the mount prefix (e.g. "vigil.pid", "lb/o.png").

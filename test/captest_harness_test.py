@@ -9,6 +9,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
 MARKERS = (
+    "anonymous shared/private fork and protection",
     "independent child empty and admin-drop cannot regrant",
     "admin SELF denied + invalid legacy selectors preserve caller/parent authority",
     "vfork shared VM control and empty authority",
@@ -16,6 +17,7 @@ MARKERS = (
     "exit_group-blocked-sibling (unwound)",
     "exit_group-from-thread (parent woken)",
     "thread-zombie reap (slots returned)",
+    "login scope adoption, escalation and isolation",
 )
 GUARDS = (
     "[CAP_POLICY] refusing service-tier DISK_ADMIN for /bin/exectest",

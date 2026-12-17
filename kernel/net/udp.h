@@ -20,7 +20,7 @@ void udp_init(void);
 
 /* udp_send: build an 8-byte UDP header and hand off to ip_send.
  * Ports in host byte order. Returns 0 on success, -1 on error. */
-int udp_send(netdev_t *dev, uint16_t src_port, ip4_addr_t dst_ip,
+int udp_send(netdev_t *dev, ip4_addr_t source, uint16_t src_port, ip4_addr_t dst_ip,
              uint16_t dst_port, const void *payload, uint16_t len);
 int udp6_send(netdev_t *dev, uint16_t src_port, const ip6_addr_t *dst_ip,
               uint16_t dst_port, const void *payload, uint16_t len);

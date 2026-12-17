@@ -57,20 +57,21 @@ sys_getdents64(uint64_t fd_num, uint64_t dirp, uint64_t count)
      * bounds the work per call, which is what stops the unpreemptible wedge —
      * interrupts are serviced between calls.
      *
-     * RESIDUAL, stated honestly: this does not fix the underlying O(N^2) cost
-     * of listing a large directory, only the unbounded single syscall. The
-     * principled fix is a resumable cursor in ext2_readdir (carry the
-     * block/offset position rather than re-deriving it from an entry index),
-     * which changes the fs_ops readdir contract and every backend with it.
-     * (audit 2026-08-01, A8.) */
+     * ext2 fds now cache the next byte position. Keep the cap: arbitrary
+     * seeks, retries and other backends can still require a full scan. */
     #define GETDENTS_MAX_ENTRIES 512u
     uint32_t produced = 0;
     uint64_t next_offset = f->offset;
     int copy_fault = 0;
+    int error = 0;
 
     while (1) {
         if (produced >= GETDENTS_MAX_ENTRIES) break;
-        if (f->ops->readdir(f->priv, next_offset, name, &type) != 0) break;
+        int rc = f->ops->readdir(f->priv, next_offset, name, &type);
+        if (rc) {
+            if (rc != -ENOENT && (rc != -1 || (f->kflags & VFS_KF_NOEXEC))) error = rc;
+            break;
+        }
 
         /* Record size: fixed header (19 bytes) + name + null, rounded up to 8 */
         uint64_t namelen = 0;
@@ -112,6 +113,7 @@ sys_getdents64(uint64_t fd_num, uint64_t dirp, uint64_t count)
     fd_table_unpin(&pin);
     if (copy_fault && written == 0)
         return SYS_ERR(EFAULT);
+    if (!written && error) return (uint64_t)(int64_t)error;
     return written;
 }
 

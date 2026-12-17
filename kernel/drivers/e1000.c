@@ -69,6 +69,7 @@ static const uint16_t e1000_ids[] = {
 #define CTRL_LRST     0x00000008u
 #define CTRL_PHY_RST  0x80000000u
 #define CTRL_RST      0x04000000u
+#define STATUS_LU     0x00000002u   /* actual link, not CTRL.SLU */
 /* RCTL */
 #define RCTL_EN       0x00000002u
 #define RCTL_UPE      0x00000008u   /* unicast promiscuous */
@@ -144,6 +145,14 @@ static inline uint32_t
 e1000_read(uint32_t reg)
 {
     return *(volatile uint32_t *)(s_mmio + reg);
+}
+
+static int e1000_link_state(netdev_t *dev)
+{
+    (void)dev;
+    uint32_t status = e1000_read(E1000_STATUS);
+    if (status == UINT32_MAX) return NET_LINK_UNKNOWN;
+    return status & STATUS_LU ? NET_LINK_UP : NET_LINK_DOWN;
 }
 
 static inline void
@@ -311,6 +320,7 @@ e1000_init(void)
     s_dev.mtu  = 1500;
     s_dev.send = e1000_send;
     s_dev.poll = e1000_poll;
+    s_dev.link_state = e1000_link_state;
     s_dev.priv = NULL;
     netdev_register(&s_dev);
 

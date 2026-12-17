@@ -45,13 +45,15 @@ fi
 # Require the actual ring-3 authority and lifecycle regressions to run, not just
 # an all-pass line from an older or accidentally truncated test-init.
 for marker in \
+    "anonymous shared/private fork and protection" \
     "independent child empty and admin-drop cannot regrant" \
     "admin SELF denied + invalid legacy selectors preserve caller/parent authority" \
     "vfork shared VM control and empty authority" \
     "fresh exec policy and persistent spawn ceilings + AT_SECURE" \
     "exit_group-blocked-sibling (unwound)" \
     "exit_group-from-thread (parent woken)" \
-    "thread-zombie reap (slots returned)"
+    "thread-zombie reap (slots returned)" \
+    "login scope adoption, escalation and isolation"
 do
     if ! grep -Fq "[KTEST] PASS $marker" "$LOG"; then
         echo "[captest] FAIL: missing ring-3 regression: $marker"

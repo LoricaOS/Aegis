@@ -1,12 +1,16 @@
 /* xhci.h — xHCI USB host controller driver
  *
- * xHCI 1.2 compliant. Supports device enumeration and interrupt IN
- * transfers for HID boot-protocol keyboards. Polling-based (no MSI).
+ * Supports HID boot devices and direct-attached bulk-only mass storage.
+ * Polling-based (no MSI).
  */
 #ifndef XHCI_H
 #define XHCI_H
 
 #include <stdint.h>
+
+/* usb0 .. usb7, shared across controllers. Includes disconnected media
+ * while their block devices are still pinned. */
+#define XHCI_MSC_MAX 8u
 
 /* Capability Registers (BAR0 base) */
 typedef struct __attribute__((packed)) {

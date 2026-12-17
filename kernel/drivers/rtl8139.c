@@ -39,6 +39,8 @@
 #define REG_TCR     0x40u
 #define REG_RCR     0x44u
 #define REG_CONFIG1 0x52u
+#define REG_MSR     0x58u
+#define MSR_LINK_BAD 0x04u   /* MediaStatus is active-low for carrier */
 
 /* Command register bits. */
 #define CR_RST      0x10u
@@ -103,6 +105,14 @@ map_ram(uint64_t pa, uint32_t n_pages)
 
 static int  rtl8139_send(netdev_t *dev, const void *pkt, uint16_t len);
 static void rtl8139_poll(netdev_t *dev);
+
+static int rtl8139_link_state(netdev_t *dev)
+{
+    (void)dev;
+    uint8_t status = r8(REG_MSR);
+    if (status == 0xff) return NET_LINK_UNKNOWN;
+    return status & MSR_LINK_BAD ? NET_LINK_DOWN : NET_LINK_UP;
+}
 
 void
 rtl8139_init(void)
@@ -185,6 +195,7 @@ rtl8139_init(void)
     s_dev.mtu  = 1500;
     s_dev.send = rtl8139_send;
     s_dev.poll = rtl8139_poll;
+    s_dev.link_state = rtl8139_link_state;
     s_dev.priv = NULL;
     netdev_register(&s_dev);
 

@@ -177,6 +177,11 @@ void virtio_reset(virtio_dev_t *d);
  * success, -1 if the device rejected FEATURES_OK (device left FAILED). */
 int  virtio_negotiate(virtio_dev_t *d, uint32_t want_features);
 
+/* As above, additionally selecting only the optional low-word bits the
+ * device advertises. Check d->features before using their config fields. */
+int  virtio_negotiate_optional(virtio_dev_t *d, uint32_t want_features,
+                               uint32_t optional_features);
+
 /* Set DRIVER_OK — device becomes live. */
 void virtio_driver_ok(virtio_dev_t *d);
 

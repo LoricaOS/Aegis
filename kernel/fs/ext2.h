@@ -1,7 +1,8 @@
 /* ext2.h — ext2 filesystem driver
  *
- * Read-write ext2 over blkdev. No journal (ext2, not ext3/4).
- * Block cache: 16-slot LRU. Single indirect blocks supported.
+ * Read-write ext2 over blkdev. The opt-in ext3 root uses the same mapping
+ * under a synchronous internal journal; generic ext4 is data-only.
+ * Classic 32-byte group descriptors and direct through triple-indirect files.
  */
 #ifndef EXT2_H
 #define EXT2_H
@@ -17,10 +18,13 @@
 #define EXT2_ROOT_INODE     2
 #define EXT2_DIRECT_BLOCKS  12
 #define EXT2_NAME_LEN       255
-/* One 4 KiB group-descriptor block holds 128 standard 32-byte descriptors.
- * At 32768 4 KiB blocks/group this gives an installed-filesystem ceiling of
- * 16 GiB without adding multi-block GDT support. */
-#define EXT2_MAX_GROUPS     128
+/* Bound resident metadata per filesystem. 512 KiB of descriptors covers
+ * 2 TiB with the standard 4 KiB / 32768-block group geometry. */
+#define EXT2_MAX_GROUPS     16384u
+#define EXT2_COMPAT_SUPPORTED 0x0038u /* ext_attr, resize_inode, dir_index */
+#define EXT2_INCOMPAT_FILETYPE 0x0002u
+#define EXT2_RO_SPARSE_SUPER 0x0001u
+#define EXT2_RO_LARGE_FILE   0x0002u
 
 /* Superblock — at byte offset 1024 from partition start */
 typedef struct __attribute__((packed)) {
@@ -126,6 +130,7 @@ typedef struct __attribute__((packed)) {
 /* Mount an ext2 filesystem from the named block device.
  * Returns 0 on success, -1 on failure. */
 int ext2_mount(const char *devname);
+int ext2_root_journaled(void);
 
 /* Resolve a relative path from an ext2 directory inode. Resolution may not
  * ascend above root_ino; symlinks are resolved inside that same root. */
@@ -157,7 +162,7 @@ int ext2_read(uint32_t inode_num, void *buf, uint64_t offset, uint32_t len);
 uint32_t ext2_inode_gen(uint32_t inode_num);
 int ext2_read_validated(uint32_t inode_num, void *buf, uint64_t offset,
                         uint32_t len, uint32_t expect_gen);
-int ext2_write(uint32_t inode_num, const void *buf, uint32_t offset, uint32_t len);
+int ext2_write(uint32_t inode_num, const void *buf, uint64_t offset, uint32_t len);
 /* ext2_truncate — drop a regular file to length 0, freeing ALL its data blocks
  * (direct + indirect trees + pointer blocks).  Used by the O_TRUNC open path,
  * which previously zeroed only i_size and leaked every block. Returns 0 / -1. */
@@ -229,7 +234,7 @@ int ext2_sync(void);
 /* Restore the superblock's clean state (set EXT2_VALID_FS) — call on an orderly
  * shutdown, after ext2_sync(), so the next mount does not report an unclean
  * unmount.  No-op if no volume is mounted. */
-void ext2_mark_clean(void);
+int ext2_mark_clean(void);
 
 /* Returns the inode of /etc/shadow on the mounted ext2 volume (0 if absent).
  * Used by vfs_open for post-symlink-resolution CAP_KIND_AUTH enforcement. */

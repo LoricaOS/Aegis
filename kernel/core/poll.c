@@ -66,7 +66,7 @@ poll_sources_run(void)
     /* Mark the whole tick as ISR/poll context, not just the netdev source.
      *
      * g_in_isr_poll is what arp_resolve consults to decide whether it may
-     * BLOCK (arch_wait_for_irq() = `sti; hlt; cli`, then dev->poll()). It used
+     * BLOCK (arch_wait_for_irq() = `sti; hlt; cli` on x86). It used
      * to be set only inside netdev_poll_all, whose name it then carried — but
      * every source in this loop runs in the same PIT-ISR context with
      * interrupts disabled, and one of them, tcp_tick, sends.

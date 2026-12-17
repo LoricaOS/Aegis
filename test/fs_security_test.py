@@ -104,7 +104,8 @@ void *kmemcpy(void *d,const void *s,size_t n) { return memcpy(d,s,n); }
 void *kmemset(void *d,int c,size_t n) { return memset(d,c,n); }
 int kmemcmp(const void *a,const void *b,size_t n) { return memcmp(a,b,n); }
 uint64_t host_ticks=1000;
-void arch_clock_gettime(uint64_t *s,uint64_t *n) { *s=1;*n=0; }
+static uint64_t host_seconds = 1;
+void arch_clock_gettime(uint64_t *s,uint64_t *n) { *s=host_seconds;*n=0; }
 ''' + function('kernel/cap/cap.c', 'cap_check') + '\n' + function('kernel/cap/cap.c', 'cap_grant')
 OPEN_GATE = ('#define ADMIN_CRED_MIN_TICKS 200u\nstatic volatile uint64_t s_admin_cred_last_read;\n'
              + function('kernel/fs/vfs.c', 'vfs_open_ext2_inode') + '\n'
@@ -120,6 +121,7 @@ int procfs_open(const char*p,int f,vfs_file_t*out){(void)p;(void)f;(void)out;abo
 int initrd_open(const char*p,vfs_file_t*out){(void)p;(void)out;fallback_opens++;return -ENOENT;}
 int ramfs_opendir(ramfs_t*r,vfs_file_t*out){(void)r;(void)out;abort();}
 int ramfs_open(ramfs_t*r,const char*p,int f,uint16_t m,vfs_file_t*out){(void)r;(void)p;(void)f;(void)m;(void)out;abort();}
+int mount_add(const char*p,int ft,void*ctx){(void)p;(void)ft;(void)ctx;abort();}
 int mount_acquire(const char*p,void**ctx,const char**rel){(void)p;(void)ctx;(void)rel;return MOUNT_FS_NONE;}
 void mount_release(void*ctx){(void)ctx;abort();}
 int g_first_boot;
@@ -145,6 +147,7 @@ static void marker_present(void){
 '''
 RAMFS = r'''
 #include "kernel/fs/ramfs.c"
+#include "kernel/fs/mount.c"
 static ramfs_t fs;
 static void *writer(void *unused) { (void)unused; vfs_file_t f; assert(!ramfs_open(&fs,"race",VFS_O_RDWR,0600,&f)); for(int i=0;i<2000;i++) { char data[200];memset(data,0x55,sizeof data); assert(f.ops->write(f.priv,data,sizeof data)>0); } f.ops->close(f.priv);return 0; }
 static void *truncater(void *unused) { (void)unused; for(int i=0;i<2000;i++){vfs_file_t f; assert(!ramfs_open(&fs,"race",VFS_O_RDWR|VFS_O_TRUNC,0600,&f));f.ops->close(f.priv);}return 0; }
@@ -169,6 +172,14 @@ int main(void) {
  assert(!ramfs_open(&fs,"race",VFS_O_CREAT|VFS_O_RDWR,0600,&f));
  pthread_t a,b;assert(!pthread_create(&a,0,writer,0));assert(!pthread_create(&b,0,truncater,0));pthread_join(a,0);pthread_join(b,0);
  assert(!ramfs_unlink(&fs,"race"));f.ops->close(f.priv);assert(host_pages==0);
+ assert(!mount_add("/mnt/a",MOUNT_FS_TMPFS,&fs));
+ assert(!ramfs_open(&fs,"named",VFS_O_CREAT|VFS_O_RDWR,0600,&f));
+ assert(f.ops->write(f.priv,"data",4)==4);void *ctx=0;
+ assert(mount_remove_idle("/mnt/a",&ctx)==-EBUSY);f.ops->close(f.priv);
+ assert(mount_acquire("/mnt/a/named",&ctx,0)==MOUNT_FS_TMPFS);
+ assert(mount_remove_idle("/mnt/a",&ctx)==-EBUSY);mount_release(ctx);
+ assert(mount_remove_idle("/mnt/a",&ctx)==MOUNT_FS_TMPFS);
+ assert(host_pages);ramfs_destroy(ctx);assert(!host_pages);
  puts("ramfs: private modes, namespace DAC, open-unlinked, concurrent truncate/write PASS");
 }
 '''
@@ -180,6 +191,8 @@ static int fail_write, fail_read_lba=-1;
 static int disk_read(blkdev_t*d,uint64_t l,uint32_t n,void*b){(void)d;if(l+n>128||(fail_read_lba>=0&&l<=(uint64_t)fail_read_lba&&l+n>(uint64_t)fail_read_lba))return -1;memcpy(b,disk[l],n*512);return 0;}
 static int disk_write(blkdev_t*d,uint64_t l,uint32_t n,const void*b){(void)d;if(fail_write||l+n>128)return -1;memcpy(disk[l],b,n*512);return 0;}
 blkdev_t *blkdev_get(const char *s){(void)s;return 0;}
+blkdev_t *blkdev_claim(const char *s){return blkdev_get(s);}
+void blkdev_release(blkdev_t *d){(void)d;}
 @OPEN@
 @FIRSTBOOT@
 int main(void) {
@@ -197,6 +210,7 @@ int main(void) {
  host_task.is_user=0;assert(!fat_create("/sparse",0600,1));assert(!fat_open("/sparse",&ino));
  for(int i=10;i<128;i++)memset(disk[i],0xA5,512);
  assert(fat_write(ino,"A",0,1)==1);assert(fat_write(ino,"Z",1700,1)==1);
+ assert(fat_write(ino,"x",1ULL<<32,1)<0);
  uint8_t data[1701];assert(fat_read(ino,data,0,sizeof data)==sizeof data);assert(data[0]=='A'&&data[1700]=='Z');for(int i=1;i<1700;i++)assert(!data[i]);
  fail_write=1;assert(fat_write(ino,"x",3000,1)<0);fail_write=0;
  assert(!fat_mkdir("/etc/aegis",0755,1));marker_absent();
@@ -231,11 +245,16 @@ EXT2 = r'''
 #include "kernel/fs/ext2_dir.c"
 #include "kernel/fs/ext2_vfs.c"
 #include "kernel/fs/ext2_ops.c"
+#include "kernel/fs/fat_volume.c"
+#include "kernel/fs/exfat.c"
+#include "kernel/fs/ext4.c"
+#include "kernel/fs/journal.c"
+#include "kernel/fs/disk_mount.c"
+#include "kernel/fs/blkdev.c"
 static uint8_t disk[256][512];
 static int fail_read_lba=-1;
 static int disk_read(blkdev_t*d,uint64_t l,uint32_t n,void*b){(void)d;if(l+n>256||(fail_read_lba>=0&&l<=(uint64_t)fail_read_lba&&l+n>(uint64_t)fail_read_lba))return -1;memcpy(b,disk[l],n*512);return 0;}
 static int disk_write(blkdev_t*d,uint64_t l,uint32_t n,const void*b){(void)d;if(l+n>256)return -1;memcpy(disk[l],b,n*512);return 0;}
-blkdev_t *blkdev_get(const char *s){(void)s;return 0;}
 @OPEN@
 @FIRSTBOOT@
 @OPENAT@
@@ -405,20 +424,31 @@ static void crafted_dir_scan(uint32_t ino){
 int main(void){
  blkdev_t dev={.block_count=256,.block_size=512,.read=disk_read,.write=disk_write};s_dev=&dev;s_mounted=1;s_block_size=1024;s_num_groups=1;
  s_sb.s_inodes_count=32;s_sb.s_blocks_count=128;s_sb.s_blocks_per_group=128;s_sb.s_inodes_per_group=32;s_sb.s_inode_size=128;s_sb.s_first_data_block=1;
+ s_bgd=&ext2_root.first;
  s_bgd[0].bg_block_bitmap=2;s_bgd[0].bg_inode_bitmap=3;s_bgd[0].bg_inode_table=4;s_bgd[0].bg_free_blocks_count=110;s_bgd[0].bg_free_inodes_count=22;
  memset(disk[4],0xff,2);disk[6][0]=0xff;disk[6][1]=3;
  ext2_inode_t root={.i_mode=EXT2_S_IFDIR|0777,.i_links_count=2};assert(!ext2_write_inode(2,&root));
  assert(!ext2_dir_add_entry(2,2,".",EXT2_FT_DIR));assert(!ext2_dir_add_entry(2,2,"..",EXT2_FT_DIR));
  assert(!ext2_create("/held",0600,1));uint32_t ino;assert(!ext2_open("/held",&ino));assert(ext2_write(ino,"safe",0,4)==4);
  ext2_fd_priv_t *held=ext2_pool_alloc(ino);assert(held);assert(!ext2_unlink("/held",1));char data[8];assert(s_ext2_ops.read(held,data,0,4)==4&&!memcmp(data,"safe",4));
- assert(!ext2_create("/other",0600,1));uint32_t other;assert(!ext2_open("/other",&other)&&other!=ino);ext2_pool_free(held);ext2_inode_t old;assert(!ext2_read_inode(ino,&old)&&old.i_dtime);
+ assert(!ext2_create("/other",0600,1));uint32_t other;assert(!ext2_open("/other",&other)&&other!=ino);ext2_pool_free(held);ext2_inode_t old;
+ /* Even before the first clock sync, a freed inode isn't an orphan link. */
+ assert(!ext2_read_inode(ino,&old)&&old.i_dtime>s_sb.s_inodes_count);
  assert(ext2_write(2,"BAD",0,3)==-EISDIR);vfs_file_t f;assert(vfs_open_ext2_inode(2,0,VFS_O_WRONLY,&f,1,0)==-EISDIR);assert(vfs_open_ext2_inode(other,0,VFS_O_TRUNC,&f,1,0)==-EINVAL);
  host_proc.uid=11;host_proc.gid=11;assert(!ext2_mkdir("/private",0700,1));assert(!ext2_create("/private/readable",0644,1));
  host_proc.uid=12;host_proc.gid=12;uint32_t x;assert(ext2_open("/private/readable",&x)==-EACCES);assert(ext2_symlink("/private/link","/other",1)<0);assert(ext2_link("/other","/private/link",1)<0);
  host_proc.uid=0;host_proc.gid=0;assert(!ext2_mkdir("/grant",0777,1));assert(!ext2_mkdir("/grant/child",0777,1));assert(!ext2_mkdir("/outside",0777,1));
  uint32_t grant,child;assert(!ext2_open("/grant",&grant));assert(!ext2_open("/grant/child",&child));int prot=0;assert(!ext2_openat_protected(child,grant,".",&x,&prot));assert(!ext2_rename("/grant/child","/outside/child",1));assert(ext2_openat_protected(child,grant,"..",&x,&prot)==-EACCES);
  assert(!ext2_create("/destination",0600,1));uint32_t dst;assert(!ext2_open("/destination",&dst));assert(ext2_write(dst,"old",0,3)==3);held=ext2_pool_alloc(dst);assert(!ext2_rename("/other","/destination",1));assert(s_ext2_ops.read(held,data,0,3)==3&&!memcmp(data,"old",3));ext2_pool_free(held);
- assert(!ext2_mkdir("/empty",0700,1));assert(!ext2_open("/empty",&dst));held=ext2_pool_alloc(dst);assert(!ext2_rmdir("/empty",1));assert(!ext2_read_inode(dst,&old)&&!old.i_dtime);ext2_pool_free(held);assert(!ext2_read_inode(dst,&old)&&old.i_dtime);
+ assert(!ext2_read_inode(dst,&old)&&old.i_dtime>s_sb.s_inodes_count);
+ assert(!old.i_links_count&&!old.i_blocks&&!old.i_size);
+ assert(!ext2_open("/destination",&x)&&x==other);
+ s_sb.s_wtime=1700000000;
+ assert(!ext2_create("/early",0600,1));assert(!ext2_open("/early",&dst));
+ assert(!ext2_unlink("/early",1));assert(!ext2_read_inode(dst,&old)&&old.i_dtime==s_sb.s_wtime);
+ assert(!ext2_mkdir("/empty",0700,1));assert(!ext2_open("/empty",&dst));held=ext2_pool_alloc(dst);assert(!ext2_rmdir("/empty",1));assert(!ext2_read_inode(dst,&old)&&!old.i_dtime);
+ host_seconds=1700001000;
+ ext2_pool_free(held);assert(!ext2_read_inode(dst,&old)&&old.i_dtime==host_seconds);
  host_task.is_user=0;assert(!ext2_mkdir("/etc",0755,1));assert(!ext2_mkdir("/etc/aegis",0755,1));marker_absent();
  drop_cache();fail_read_lba=s_bgd[0].bg_inode_table*2;marker_unavailable(-EIO);fail_read_lba=-1;marker_absent();
  uint32_t parent;assert(!ext2_open("/etc/aegis",&parent));ext2_inode_t pd;assert(!ext2_read_inode(parent,&pd));uint32_t plba=pd.i_block[0]*2;
@@ -439,15 +469,127 @@ int main(void){
 
 GPT = r'''
 #include "kernel/fs/gpt.c"
+#include "kernel/fs/blkdev.c"
+#include "kernel/fs/cryptroot.h"
+#include "kernel/fs/cryptroot_crypto.c"
+#define HEADER_SECTORS 8u
+''' + function('kernel/fs/cryptroot.c', 'crypt_read') + '\n' + function('kernel/fs/cryptroot.c', 'crypt_write') + r'''
 static uint8_t disk[4096];
 static int disk_read(blkdev_t*d,uint64_t l,uint32_t n,void*b){(void)d;assert(!l&&n==1);memcpy(b,disk,4096);return 0;}
 static int disk_write(blkdev_t*d,uint64_t l,uint32_t n,const void*b){(void)d;assert(!l&&n==1);memcpy(disk,b,4096);return 0;}
-blkdev_t *blkdev_get(const char*s){(void)s;return 0;}
-int blkdev_register(blkdev_t*d){(void)d;return 0;}
-void blkdev_unregister_children(const char*s){(void)s;}
+static uint8_t table[34][512];
+static int layout_ok(blkdev_t *d){(void)d;return 0;}
+static uint8_t backing[20*4096];
+static unsigned reads,writes;
+static int batch_read(blkdev_t*d,uint64_t l,uint32_t n,void*b){
+ assert(n && n<=16 && l+n<=d->block_count);
+ reads++;memcpy(b,backing+4096*l,4096*n);return 0;
+}
+static int batch_write(blkdev_t*d,uint64_t l,uint32_t n,const void*b){
+ assert(n && n<=16 && l+n<=d->block_count);
+ writes++;memcpy(backing+4096*l,b,4096*n);return 0;
+}
+static void check_runs(void){
+ blkdev_t d={.block_count=20,.block_size=4096,.read=batch_read,.write=batch_write};
+ gpt_part_priv_t p={.parent=&d,.lba_offset=1};
+ blkdev_t v={.block_count=18*8,.block_size=512,.priv=&p};
+ uint8_t buf[18*4096];
+ memset(backing,0x53,sizeof(backing));
+ memset(buf,0x94,sizeof(buf));
+ assert(!gpt_part_write(&v,0,144,buf) && writes==2 && !reads);
+ assert(!gpt_part_read(&v,0,144,buf) && reads==2);
+ memset(buf,0xa3,sizeof(buf));
+ reads=writes=0;
+ assert(!gpt_part_write(&v,1,142,buf) && writes==3 && reads==2);
+ assert(!gpt_part_read(&v,1,142,buf) && reads==5);
+ for(unsigned i=0;i<sizeof(backing);i++){
+   int edge=i<4096 || i>=19*4096;
+   assert(backing[i]==(edge?0x53:i<4608 || i>=19*4096-512?0x94:0xa3));
+ }
+ assert(!memcmp(buf,backing+4608,142*512));
+ puts("gpt: 4Kn full runs bypass bounce, unaligned edges preserved PASS");
+ /* A 64 KiB encrypted write through a 512e GPT view should be one native
+  * write, not 128 read-modify-writes. Check the XTS unit boundaries too. */
+ v.read=gpt_part_read;
+ v.write=gpt_part_write;
+ crypt_priv_t c={.parent=&v};
+ uint8_t key[64];
+ for(unsigned i=0;i<64;i++) key[i]=(uint8_t)i;
+ cryptroot_xts_init(&c.xts,key);
+ blkdev_t view={.block_count=v.block_count-HEADER_SECTORS,.block_size=512,.priv=&c};
+ reads=writes=0;
+ assert(!crypt_write(&view,0,128,buf) && !reads && writes==1);
+ for(unsigned i=0;i<65536;i++) assert(buf[i]==0xa3);
+ assert(memcmp(backing+8192,buf,512) && memcmp(backing+8192,backing+8704,512));
+ assert(!crypt_read(&view,0,128,buf) && reads==1);
+ for(unsigned i=0;i<65536;i++) assert(buf[i]==0xa3);
+ memset(buf,0x71,512);
+ assert(!crypt_write(&view,2,1,buf) && reads==2 && writes==2);
+ assert(!crypt_read(&view,0,8,buf));
+ for(unsigned i=0;i<4096;i++) assert(buf[i]==(i/512==2 ? 0x71 : 0xa3));
+ assert(crypt_write(&view,view.block_count,1,buf)<0 && writes==2 && !host_pages);
+ puts("gpt: encrypted 64 KiB = one 4Kn request; partial write preserves neighbors PASS");
+}
+static int read_table(blkdev_t *d,uint64_t l,uint32_t n,void *b){
+ (void)d;assert(l<34 && n==1);memcpy(b,table[l],512);return 0;
+}
+static void check_partitions(void){
+ check_runs();
+ blkdev_t drive={.name="test",.block_count=8192,.block_size=512,.read=read_table};
+ assert(!blkdev_register(&drive));
+ gpt_header_t *hdr=(void *)table[1];
+ memcpy(hdr->signature,"EFI PART",8);hdr->header_size=92;hdr->my_lba=1;
+ hdr->first_usable_lba=34;hdr->last_usable_lba=8158;
+ hdr->partition_entry_lba=2;hdr->partition_entry_size=128;hdr->num_partition_entries=128;
+ gpt_entry_t *e=(void *)table[2];
+ memcpy(e[0].type_guid,linux_data,16);e[0].start_lba=100;e[0].end_lba=299;
+ memcpy(e[9].type_guid,basic_data,16);e[9].start_lba=300;e[9].end_lba=500;
+ memcpy(e[12].type_guid,k_aegis_guid_prefix,8);e[12].start_lba=501;e[12].end_lba=900;
+ e[127].type_guid[0]=1;e[127].start_lba=500;e[127].end_lba=505;
+ for(int valid=0;valid<=1;valid++){
+   hdr->partition_array_crc32=crc32_compute((void*)e,16384);hdr->header_crc32=0;
+   hdr->header_crc32=crc32_compute(table[1],92);
+   assert(gpt_scan("test")==valid*3);
+   assert(blkdev_count()==1+valid*3);
+   e[127].start_lba=901;e[127].end_lba=950;
+ }
+ blkdev_t *root=blkdev_get("testp1");
+ assert(root && root->start==501 && root->system);
+ blkdev_t crypt={.name="crypt",.parent=root};
+ assert(!blkdev_register(&crypt) && blkdev_claim("crypt")==&crypt);
+ assert(!blkdev_claim_change("test",0) && !blkdev_claim_change("testp1",0));
+ blkdev_t *a=blkdev_claim("testd1"), *b=blkdev_claim("testd10");
+ assert(a && b && a->start==100 && b->start==300);
+ blkdev_release(a);blkdev_release(b);blkdev_release(&crypt);
+ assert(blkdev_pin_read("testd1")==a && !blkdev_claim_change("test",0));
+ blkdev_unpin_read(a);
+ assert(blkdev_claim_change("test",0)==&drive && !blkdev_pin_read("testd1"));
+ blkdev_release(&drive);
+ drive.eject=drive.flush=layout_ok;
+ drive.write=a->write=disk_write;
+ assert(!blkdev_claim_layout("testd1",a->generation)); /* system sibling */
+ blkdev_unregister_children("test");
+ assert(!blkdev_claim_layout("test",0));
+ assert(blkdev_claim_layout("test",drive.generation)==&drive);
+ blkdev_release(&drive);
+ assert(!blkdev_register(a));
+ assert(!blkdev_claim_layout("test",drive.generation)); /* not blank */
+ assert(!blkdev_claim_layout("testd1",a->generation-1));
+ assert(blkdev_pin_read("test")==&drive);
+ assert(!blkdev_claim_layout("testd1",a->generation));
+ blkdev_unpin_read(&drive);
+ assert(blkdev_claim_layout("testd1",a->generation)==&drive);
+ assert(!blkdev_pin_read("testd1") && !blkdev_claim("testd1"));
+ assert(!blkdev_claim_change("test",0));
+ blkdev_release(&drive);
+ drive.eject=NULL;
+ assert(!blkdev_claim_layout("testd1",a->generation));
+ puts("gpt: exclusive removable layout generation, sibling and busy guards PASS");
+ puts("gpt: reject overlapping maps, stable boot names, encrypted aliases and raw pins PASS");
+}
 static blkdev_t part;
 static void *writer(void *arg){unsigned sector=(unsigned)(uintptr_t)arg;host_cpu.cpu_id=sector+1;uint8_t b[512],r[512];memset(b,sector+17,sizeof b);for(int i=0;i<2000;i++){assert(!gpt_part_write(&part,sector,1,b));assert(!gpt_part_read(&part,sector,1,r));assert(!memcmp(b,r,512));}return 0;}
-int main(void){blkdev_t diskdev={.block_count=1,.block_size=4096,.read=disk_read,.write=disk_write};gpt_part_priv_t priv={.parent=&diskdev,.lba_offset=0};part=(blkdev_t){.block_count=8,.block_size=512,.priv=&priv};pthread_t a,b;assert(!pthread_create(&a,0,writer,(void*)0));assert(!pthread_create(&b,0,writer,(void*)1));pthread_join(a,0);pthread_join(b,0);assert(gpt_part_read(&part,UINT64_MAX,2,disk)==-1);puts("gpt: shared 4Kn bounce read/modify/write serialization and overflow bounds PASS");}
+int main(void){check_partitions();blkdev_t diskdev={.block_count=1,.block_size=4096,.read=disk_read,.write=disk_write};gpt_part_priv_t priv={.parent=&diskdev,.lba_offset=0};part=(blkdev_t){.block_count=8,.block_size=512,.priv=&priv};pthread_t a,b;assert(!pthread_create(&a,0,writer,(void*)0));assert(!pthread_create(&b,0,writer,(void*)1));pthread_join(a,0);pthread_join(b,0);assert(gpt_part_read(&part,UINT64_MAX,2,disk)==-1);puts("gpt: shared 4Kn bounce read/modify/write serialization and overflow bounds PASS");}
 '''
 
 parser = argparse.ArgumentParser(description=__doc__)

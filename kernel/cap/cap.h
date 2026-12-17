@@ -45,6 +45,7 @@ typedef struct {
 #define CAP_KIND_IPC_BIND     21u  /* may claim a named AF_UNIX service endpoint */
 #define CAP_KIND_AUDIO_CONTROL 22u /* may mutate global audio volume/playback */
 #define CAP_KIND_TIME         23u  /* may set the global realtime clock */
+#define CAP_KIND_VOLUME       24u  /* published data mounts only, never raw media */
 
 /* sys_admin_session (517) legacy selectors. Unknown values fail with EINVAL.
  * Do not extend 517 with a SELF selector: older kernels treat EVERY nonzero
@@ -67,7 +68,7 @@ typedef struct {
  * undelegatable (exactly the bug that left NET_LISTEN undelegatable when the
  * check still read `> CAP_KIND_INSTALL`). Also add a name to cap_policy.c's
  * table (the _Static_assert there lists every kind 1..MAX). */
-#define CAP_KIND_MAX          CAP_KIND_TIME
+#define CAP_KIND_MAX          CAP_KIND_VOLUME
 
 /* Compile-time invariants for the cap-kind space (T4 cap-enum guards). These
  * turn the prose contract above into build errors:

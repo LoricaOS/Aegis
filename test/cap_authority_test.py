@@ -134,7 +134,7 @@ static void proc_trace_log(const char *op,uint32_t pid,uint32_t ppid,const char 
     (void)op; (void)pid; (void)ppid; (void)path;
 }
 static void sched_exit(void) { abort(); }
-static void kva_free_pages(void *ptr,unsigned pages) {
+static void kva_free_stack(void *ptr,unsigned pages) {
     (void)ptr; (void)pages; abort(); /* unexpected failure in auxv publication */
 }
 '''

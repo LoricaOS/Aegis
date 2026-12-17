@@ -12,10 +12,7 @@ HOSTCC ?= cc
 MKE2FS ?= mke2fs
 DEBUGFS ?= debugfs
 
-# Version: single source of truth is the VERSION file (NOT git) so builds are
-# deterministic and reproducible anywhere. Stamped into the kernel (uname,
-# /proc/version) via -DAEGIS_VERSION.
-AEGIS_VERSION := $(shell cat VERSION 2>/dev/null || echo 0.0.0)
+include tools/version.mk
 
 BUILD = build
 
@@ -166,7 +163,8 @@ FS_SRCS = \
     kernel/fs/console.c kernel/fs/kbd_vfs.c kernel/fs/pipe.c \
     kernel/fs/blkdev.c kernel/fs/gpt.c kernel/fs/cryptroot.c kernel/fs/cryptroot_crypto.c \
     kernel/fs/ext2.c kernel/fs/ext2_cache.c kernel/fs/ext2_dir.c kernel/fs/ext2_vfs.c \
-    kernel/fs/ext2_ops.c \
+    kernel/fs/ext2_ops.c kernel/fs/disk_mount.c kernel/fs/fat_volume.c \
+    kernel/fs/ext4.c kernel/fs/journal.c kernel/fs/exfat.c \
     kernel/fs/ramfs.c kernel/fs/procfs.c kernel/fs/memfd.c kernel/fs/eventfd.c \
     kernel/fs/mount.c \
     kernel/fs/poll_test.c
@@ -318,7 +316,8 @@ endif
 #   else           -> nullfs.c (every disk op fails; initrd + tmpfs only)
 ifneq ($(CONFIG_FS_EXT2),y)
 FS_SRCS := $(filter-out kernel/fs/ext2.c kernel/fs/ext2_cache.c kernel/fs/ext2_dir.c \
-    kernel/fs/ext2_vfs.c kernel/fs/ext2_ops.c, $(FS_SRCS))
+    kernel/fs/ext2_vfs.c kernel/fs/ext2_ops.c kernel/fs/disk_mount.c kernel/fs/fat_volume.c \
+    kernel/fs/ext4.c kernel/fs/journal.c kernel/fs/exfat.c, $(FS_SRCS))
 ifeq ($(CONFIG_FS_FAT),y)
 FS_SRCS += kernel/fs/fat.c
 else
@@ -383,7 +382,7 @@ all: $(BUILD)/aegis.elf
 # VERSION is expanded into CFLAGS (-DAEGIS_VERSION), so every object must
 # depend on it directly: without this, bumping VERSION left every .o untouched
 # and `make dist` shipped a kernel still stamped with the OLD version.
-$(ALL_OBJS): VERSION | $(AUTOCONF_H)
+$(ALL_OBJS): $(VERSION_INPUTS) | $(AUTOCONF_H)
 
 .config:
 	@echo "  [config] no .config — seeding configs/full_defconfig"
@@ -562,7 +561,7 @@ USER_CFLAGS = -ffreestanding -nostdlib -static -fno-pie -no-pie \
               -fno-stack-protector -mno-red-zone -mno-mmx -mno-sse -mno-sse2 \
               -march=x86-64 -mtune=generic -O2
 
-$(BUILD)/test-init: test/init.c
+$(BUILD)/test-init: test/init.c kernel/include/login_scope.h
 	@mkdir -p $(BUILD)
 	$(CC) $(USER_CFLAGS) -e _start -o $@ $<
 

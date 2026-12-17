@@ -15,6 +15,12 @@ void kva_init(void);
  * must be absent so the MMU denies ring-3 access to kernel objects. */
 void *kva_alloc_pages(uint64_t n);
 
+/* A downward-growing task stack owns n usable pages and the unmapped VA
+ * immediately below them. Pass only the usable base/count to both APIs.
+ * Release only after the task is off the stack on every CPU. */
+void *kva_alloc_stack(uint64_t n);
+void kva_free_stack(void *base, uint64_t n);
+
 /* kva_alloc_pages_low — like kva_alloc_pages, but the backing physical pages
  * are guaranteed below 4GB (DMA-safe for devices whose 64-bit addressing we
  * don't want to trust). Returns NULL on low-pool exhaustion (does NOT panic);

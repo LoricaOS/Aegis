@@ -5,8 +5,7 @@
 
 #include "ext2_vfs.h"
 #include "ext2.h"
-#include "ext2_internal.h"   /* ext2_lock_acquire/release — bounce-buffer guard */
-#include "uaccess.h"
+#include "ext2_internal.h"
 #include "../include/aegis_errno.h"
 #include <stdint.h>
 
@@ -38,6 +37,8 @@ ext2_pool_alloc(uint32_t ino)
              * nothing else can observe it until we hand the pointer back. */
             s_ext2_pool[i].ino          = ino;
             s_ext2_pool[i].write_offset = 0;
+            s_ext2_pool[i].next_entry = 0;
+            s_ext2_pool[i].dir_pos = 0;
             refcount_init(&s_ext2_pool[i].ref_count, 1);
             ext2_lock_release(fl);
             return &s_ext2_pool[i];
@@ -91,74 +92,21 @@ ext2_vfs_read_fn(void *priv, void *buf, uint64_t off, uint64_t len)
 {
     ext2_fd_priv_t *p = (ext2_fd_priv_t *)priv;
     /* sys_read passes f->offset as off; forward directly. */
-    return ext2_read(p->ino, buf, off, (uint32_t)len);
+    return ext2_read(p->ino, buf, off, len > INT32_MAX ? INT32_MAX : (uint32_t)len);
 }
 
-/* EXT2_WRITE_CHUNK — maximum bytes copied per write pass.
- * Matches NVMe single-transfer limit (one 4 KB block).  buf is a user-space
- * pointer passed from sys_write; copy_from_user transfers it to a kernel
- * bounce buffer before calling ext2_write, avoiding a SMAP violation. */
-#define EXT2_WRITE_CHUNK 4096
-
+/* Offset-less kernel clients (e.g. adminconf) pass kernel buffers here.
+ * User syscalls stage their own copy and use fs_ops.write with a position. */
 static int
 ext2_vfs_write_fn(void *priv, const void *buf, uint64_t len)
 {
     ext2_fd_priv_t *p = (ext2_fd_priv_t *)priv;
-    /* sys_write does not pass a file offset, so we maintain write_offset
-     * in the priv struct for sequential writes.  This is correct for:
-     *   - shell redirection (O_WRONLY|O_CREAT|O_TRUNC): write from 0.
-     *   - append writes: each call advances write_offset by bytes written.
-     * Concurrent writes to the same fd are not supported (single-process).
-     *
-     * buf is a user-space pointer (validated by sys_write before dispatch).
-     * ext2_write accesses it in kernel mode, which SMAP forbids.  Copy into
-     * a kernel bounce buffer first.  Loop in EXT2_WRITE_CHUNK slices to keep
-     * the stack frame bounded. */
-    /* Shared bounce buffer — it is a static (not a 4 KB stack frame, which
-     * was 25% of the 16 KB per-task kernel stack), so the copy INTO it and
-     * the ext2_write OUT of it must be one critical section.
-     *
-     * The old comment here said a single static was safe because "scheduling
-     * is single-core (APs halt)… revisit if SMP scheduling lands". It landed,
-     * and is default-on. IF=0 stops preemption on ONE CPU; it does nothing
-     * about a second CPU, so two cores writing different files interleaved in
-     * this buffer and file A received file B's bytes.
-     *
-     * ext2_lock is the natural fix rather than a new lock: ext2_write already
-     * runs under it, so the added critical section is one memcpy long, and the
-     * lock is recursive, so ext2_write's own acquire is just a depth bump.
-     * Faulting inside copy_from_user while holding it is safe — the lazy-page
-     * fault path (mm_populate_fault) calls into ext2 holding no vmm lock, and
-     * if it reads a file page it re-enters this same lock on this same CPU. */
-    static uint8_t s_kbuf[EXT2_WRITE_CHUNK];
-    uint64_t done = 0;
-    while (done < len) {
-        uint64_t chunk = len - done;
-        if (chunk > EXT2_WRITE_CHUNK)
-            chunk = EXT2_WRITE_CHUNK;
-        /* Cap chunk to the current page boundary so we never cross an
-         * unmapped page (same guard as console_write_fn). */
-        {
-            uint64_t page_off = (uint64_t)(uintptr_t)((const uint8_t *)buf + done) & 0xFFFULL;
-            uint64_t to_end   = 0x1000ULL - page_off;
-            if (chunk > to_end)
-                chunk = to_end;
-        }
-        irqflags_t fl = ext2_lock_acquire();
-        /* A faulting copy must not be written out: s_kbuf still holds the
-         * previous chunk (or another file's bytes). */
-        int n;
-        if (copy_from_user(s_kbuf, (const uint8_t *)buf + done, (uint32_t)chunk) != 0)
-            n = -EFAULT;
-        else
-            n = ext2_write(p->ino, s_kbuf, p->write_offset, (uint32_t)chunk);
-        ext2_lock_release(fl);
-        if (n <= 0)
-            return (done > 0) ? (int)done : n;
-        p->write_offset += (uint32_t)n;
-        done += (uint64_t)n;
-    }
-    return (int)done;
+    if (len > INT32_MAX) return -EINVAL;
+    irqflags_t fl = ext2_lock_acquire();
+    int rc = ext2_write(p->ino, buf, p->write_offset, (uint32_t)len);
+    if (rc > 0) p->write_offset += (uint32_t)rc;
+    ext2_lock_release(fl);
+    return rc;
 }
 
 /* ext2_vfs_seek_fn — sync the write cursor with lseek. Reads already take
@@ -169,7 +117,9 @@ ext2_vfs_write_fn(void *priv, const void *buf, uint64_t len)
 static void
 ext2_vfs_seek_fn(void *priv, uint64_t offset)
 {
-    ((ext2_fd_priv_t *)priv)->write_offset = (uint32_t)offset;
+    irqflags_t fl = ext2_lock_acquire();
+    ((ext2_fd_priv_t *)priv)->write_offset = offset;
+    ext2_lock_release(fl);
 }
 
 static void
@@ -191,7 +141,8 @@ ext2_vfs_readdir_fn(void *priv, uint64_t index,
                     char *name_out, uint8_t *type_out)
 {
     ext2_fd_priv_t *p = (ext2_fd_priv_t *)priv;
-    return ext2_readdir(p->ino, index, name_out, type_out);
+    return ext2_readdir_cursor(p->ino, index, &p->next_entry, &p->dir_pos,
+                               name_out, type_out);
 }
 
 static int

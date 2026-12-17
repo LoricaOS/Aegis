@@ -385,6 +385,12 @@ int main(void) {
     assert(decode(tables[8][0]) & VMM_FLAG_PRESENT);
     assert(vmm_try_map_user_page(5 * 4096, 0, pa + 4096, rw | VMM_FLAG_USER) == 1);
     assert(ARCH_PTE_ADDR(tables[8][0]) == pa);
+    reset();
+    assert(vmm_try_install_user_pte(5 * 4096, 0, pa, VMM_FLAG_SHARED_OWNED) == 0);
+    assert(!(decode(tables[8][0]) & VMM_FLAG_PRESENT));
+    assert(decode(tables[8][0]) & VMM_FLAG_SHARED_OWNED);
+    assert(vmm_try_map_user_page(5 * 4096, 0, pa + 4096, rw | VMM_FLAG_USER) == 1);
+    assert(ARCH_PTE_ADDR(tables[8][0]) == pa);
     reset(); assert(fork_map(5 * 4096, 0, pa, 0) == 0);
     assert(tables[8][0] == pa); /* saved frame; no hardware or COW permission */
     reset(); assert(fork_map(5 * 4096, 0, pa, VMM_FLAG_SHARED_OWNED) == 0);
@@ -403,7 +409,8 @@ for arch, path in (("x86_64", "kernel/mm/vmm.c"), ("arm64", "kernel/arch/arm64/v
     mapper = 'vmm_map_user_page_nolock' if arch == 'x86_64' else 'map_page_in'
     header = f'#include "kernel/arch/{arch}/arch_vmm.h"\n'
     header += '#define decode(x) (x)\n#define fork_map(p,v,f,flags) vmm_map_user_page_nolock(p,v,f,flags)\n' if arch == 'x86_64' else '#define decode(x) arch_pte_to_flags(x)\n#define fork_map(p,v,f,flags) map_page_in(p,v,f,flags,0)\n'
-    names = (mapper, 'vmm_try_map_page', 'vmm_map_page', 'vmm_map_user_page', 'vmm_try_map_user_page')
+    names = (mapper, 'vmm_try_map_page', 'vmm_map_page', 'vmm_map_user_page',
+             'vmm_try_install_user_pte', 'vmm_try_map_user_page')
     bodies = '\n'.join(function(path, name) for name in names)
     if arch == 'arm64':
         bodies = re.sub(r'__asm__ volatile\([\s\S]*?\);', '(void)0;', bodies)

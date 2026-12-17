@@ -63,11 +63,16 @@ EXT2 = r"""
 #include "kernel/fs/ext2.c"
 #include "kernel/fs/ext2_cache.c"
 #include "kernel/fs/ext2_dir.c"
+#include "kernel/fs/ext4.c"
+#include "kernel/fs/journal.c"
 
 void arch_clock_gettime(uint64_t *s, uint64_t *ns) { *s = 1; *ns = 0; }
 void *kva_alloc_pages(uint64_t n) { return calloc(n, 4096); }
 void kva_free_pages(void *p, uint64_t n) { (void)n; free(p); }
 blkdev_t *blkdev_get(const char *name) { (void)name; return NULL; }
+blkdev_t *blkdev_claim(const char *name) { return blkdev_get(name); }
+void blkdev_release(blkdev_t *dev) { (void)dev; }
+int blkdev_flush(blkdev_t *dev) { (void)dev; return -1; }
 int ext2_pool_has_inode(uint32_t ino) { (void)ino; return 0; }
 int vfs_open(const char *path, int flags, uint16_t mode, vfs_file_t *out)
 {
@@ -110,6 +115,7 @@ static void init_image(void)
         .s_inodes_count = 32, .s_blocks_count = 128, .s_blocks_per_group = 128,
         .s_inodes_per_group = 32, .s_inode_size = 128, .s_first_data_block = 1,
     };
+    s_bgd = &ext2_root.first;
     s_bgd[0] = (ext2_bgd_t){
         .bg_block_bitmap = 2, .bg_inode_bitmap = 3, .bg_inode_table = 4,
         .bg_free_blocks_count = 110, .bg_free_inodes_count = 22,

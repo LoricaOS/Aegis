@@ -45,7 +45,10 @@ syscall_dispatch(syscall_frame_t *frame, uint64_t num,
     case  62: num = 8;   break;  /* lseek */
     case  63: num = 0;   break;  /* read */
     case  64: num = 1;   break;  /* write */
+    case  65: num = 19;  break;  /* readv */
     case  66: num = 20;  break;  /* writev */
+    case  67: num = 17;  break;  /* pread64 */
+    case  68: num = 18;  break;  /* pwrite64 */
     case  73: num = 271; break;  /* ppoll (aarch64 has no poll; musl poll()→ppoll) */
     case  72: num = 270; break;  /* pselect6 (aarch64 has no select; musl select()→pselect6) */
     case  36: num = 88; arg2 = arg3; break;  /* symlinkat(target,dirfd,link) → symlink(target,link): dirfd is arg2, keep target=arg1 */
@@ -73,7 +76,9 @@ syscall_dispatch(syscall_frame_t *frame, uint64_t num,
                                   * translate — untranslated it would fall
                                   * through to internal 39 = getpid) */
     case  80: num = 5;   break;  /* fstat */
-    case  82: num = 162; break;  /* fsync → sync */
+    case  81: num = 162; break;  /* sync */
+    case  82: num = 74; break;  /* fsync */
+    case  83: num = 75; break;  /* fdatasync */
     /* Process */
     case  93: num = 60;  break;  /* exit */
     case  94: num = 231; break;  /* exit_group */
@@ -177,6 +182,12 @@ syscall_dispatch(syscall_frame_t *frame, uint64_t num,
     {
         aegis_task_t *sc_cur = sched_current();
         if (sc_cur) sc_cur->last_syscall = (uint32_t)num;
+        /* A closing login cannot start new work. A creation already in
+         * flight inherits the stop at sched_add under sched_lock. */
+        if ((num == 56 || num == 57 || num == 58 || num == 514) &&
+            sc_cur && sc_cur->is_user &&
+            __atomic_load_n(&current_proc()->login_stop, __ATOMIC_ACQUIRE))
+            return SYS_ERR(EPERM);
     }
     switch (num) {
     case  0: return sys_read(arg1, arg2, arg3);
@@ -281,11 +292,7 @@ syscall_dispatch(syscall_frame_t *frame, uint64_t num,
     case 162: return sys_sync();
     case 165: return sys_mount(arg1, arg2, arg3, arg4, arg5);   /* mount   */
     case 166: return sys_umount(arg1, arg2);                    /* umount2 */
-    /* fsync(74)/fdatasync(75): flush via the global sync. Per-file flush would
-     * be tighter, but sync() is correct (it commits this file too) and matches
-     * the aarch64 fsync→sync mapping above. Needed by tinysshd-makekey. */
-    case  74: return sys_sync();
-    case  75: return sys_sync();
+    case  74: case 75: return sys_fsync(arg1);
     case 227: return sys_clock_settime(arg1, arg2);
     case 228: return sys_clock_gettime(arg1, arg2);
     case  41: return sys_socket(arg1, arg2, arg3);
@@ -329,6 +336,8 @@ syscall_dispatch(syscall_frame_t *frame, uint64_t num,
     case 318: return sys_getrandom(arg1, arg2, arg3);
     case 202: return sys_futex(arg1, arg2, arg3, arg4, arg5, arg6);
     case 510: return sys_blkdev_list(arg1, arg2);
+    case 522: return sys_media(arg1, arg2, arg3);
+    case AEGIS_SYS_LOGIN_SCOPE: return sys_login_scope(frame, arg1, arg2);
     case 511: return sys_blkdev_io(arg1, arg2, arg3, arg4, arg5);
     case 518: return sys_vfs_confine(arg1);   /* retired: lexical scope was escapable */
     case 512: return sys_gpt_rescan(arg1);

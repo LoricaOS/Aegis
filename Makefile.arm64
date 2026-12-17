@@ -18,7 +18,7 @@ HOSTCC ?= cc
 MKE2FS ?= mke2fs
 DEBUGFS ?= debugfs
 
-AEGIS_VERSION := $(shell cat VERSION 2>/dev/null || echo 0.0.0)
+include tools/version.mk
 
 BUILD = build/arm64
 
@@ -103,7 +103,9 @@ SHARED_SRCS = \
     kernel/fs/console.c kernel/fs/kbd_vfs.c kernel/fs/pipe.c \
     kernel/fs/blkdev.c kernel/fs/gpt.c kernel/fs/cryptroot.c kernel/fs/cryptroot_crypto.c \
     kernel/fs/ext2.c kernel/fs/ext2_cache.c kernel/fs/ext2_dir.c \
-    kernel/fs/ext2_vfs.c kernel/fs/ext2_ops.c kernel/fs/ramfs.c kernel/fs/procfs.c \
+    kernel/fs/ext2_vfs.c kernel/fs/ext2_ops.c kernel/fs/disk_mount.c kernel/fs/fat_volume.c \
+    kernel/fs/ext4.c kernel/fs/journal.c kernel/fs/exfat.c \
+    kernel/fs/ramfs.c kernel/fs/procfs.c \
     kernel/fs/memfd.c kernel/fs/eventfd.c kernel/fs/poll_test.c \
     kernel/fs/mount.c \
     kernel/drivers/fb.c kernel/drivers/ramdisk.c \
@@ -167,7 +169,8 @@ SHARED_SRCS := $(filter-out \
 # Exactly one backend provides g_rootfs — ext2, else FAT, else nullfs.
 ifneq ($(CONFIG_FS_EXT2),y)
 SHARED_SRCS := $(filter-out kernel/fs/ext2.c kernel/fs/ext2_cache.c \
-    kernel/fs/ext2_dir.c kernel/fs/ext2_vfs.c kernel/fs/ext2_ops.c, $(SHARED_SRCS))
+    kernel/fs/ext2_dir.c kernel/fs/ext2_vfs.c kernel/fs/ext2_ops.c kernel/fs/disk_mount.c \
+    kernel/fs/fat_volume.c kernel/fs/ext4.c kernel/fs/journal.c kernel/fs/exfat.c, $(SHARED_SRCS))
 ifeq ($(CONFIG_FS_FAT),y)
 SHARED_SRCS += kernel/fs/fat.c
 else
@@ -211,7 +214,7 @@ $(AUTOCONF_H) $(AUTOCONF_MK):
 
 # VERSION feeds -DAEGIS_VERSION in CFLAGS; it must be a direct prerequisite or
 # a version bump leaves every .o stale and ships the previous version.
-$(C_OBJS): VERSION $(AUTOCONF_H)
+$(C_OBJS): $(VERSION_INPUTS) $(AUTOCONF_H)
 
 $(BUILD)/%.o: kernel/%.c
 	@mkdir -p $(dir $@)
@@ -258,7 +261,7 @@ $(BUILD)/aegis-arm64.iso: $(KERNEL_STRIPPED)
 	    $(BUILD)/isodir -o $@
 
 # ── Capability test ISO: aarch64 test-init as /bin/vigil on a tiny ext2 ─────
-$(BUILD)/test-init: test/init.c
+$(BUILD)/test-init: test/init.c kernel/include/login_scope.h
 	@mkdir -p $(BUILD)
 	$(CC) -ffreestanding -nostdlib -static -fno-pie -no-pie \
 	    -fno-stack-protector -O2 -e _start -o $@ $<

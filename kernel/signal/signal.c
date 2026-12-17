@@ -4,6 +4,26 @@
 #include "printk.h"
 #include <stdint.h>
 
+/* Both return paths and interruptible waits must agree. In particular a
+ * terminal resize must not kill a foreground job or end its blocking read.
+ * A program that installs a SIGWINCH handler still receives the signal. */
+static int
+signal_default_ignored(int signum)
+{
+    return signum == SIGCHLD || signum == SIGCONT || signum == SIGWINCH;
+}
+
+/* A fatal teardown must win over a pending stop or a stream of lower
+ * numbered signals, including while running a handler with a full mask. */
+static uint64_t
+signal_deliverable(const aegis_process_t *proc)
+{
+    uint64_t bits = __atomic_load_n(&proc->pending_signals, __ATOMIC_RELAXED);
+    if (bits & (1ULL << SIGKILL))
+        return 1ULL << SIGKILL;
+    return bits & ~proc->signal_mask;
+}
+
 #ifdef __aarch64__
 /* ARM64 signal delivery — builds a signal frame on the user stack
  * and redirects ELR to the signal handler. On sigreturn, the saved
@@ -21,7 +41,7 @@ signal_deliver(cpu_state_t *s)
     if (!task || !task->is_user) return;
 
     aegis_process_t *proc = (aegis_process_t *)task;
-    uint64_t deliverable = proc->pending_signals & ~proc->signal_mask;
+    uint64_t deliverable = signal_deliverable(proc);
     if (!deliverable) return;
 
     /* Find lowest pending signal */
@@ -42,7 +62,7 @@ signal_deliver(cpu_state_t *s)
     /* SIG_DFL — terminate for most signals */
     if (sa->sa_handler == SIG_DFL) {
         (void)__atomic_and_fetch(&proc->pending_signals, ~(1ULL << signum), __ATOMIC_RELAXED);
-        if (signum == SIGCHLD || signum == SIGCONT) return; /* ignore */
+        if (signal_default_ignored(signum)) return;
         proc->term_signal = (uint32_t)signum;
         proc->exit_status = 128 + signum;
         sched_exit();
@@ -123,7 +143,7 @@ signal_deliver_sysret(syscall_frame_t *frame, uint64_t *saved_rdi_ptr)
     if (!task || !task->is_user) return 0;
 
     aegis_process_t *proc = (aegis_process_t *)task;
-    uint64_t deliverable = proc->pending_signals & ~proc->signal_mask;
+    uint64_t deliverable = signal_deliverable(proc);
     if (!deliverable) return 0;
 
     /* Find lowest pending signal */
@@ -141,7 +161,7 @@ signal_deliver_sysret(syscall_frame_t *frame, uint64_t *saved_rdi_ptr)
     }
     if (sa->sa_handler == SIG_DFL) {
         (void)__atomic_and_fetch(&proc->pending_signals, ~(1ULL << signum), __ATOMIC_RELAXED);
-        if (signum == SIGCHLD || signum == SIGCONT) return 0;
+        if (signal_default_ignored(signum)) return 0;
         proc->term_signal = (uint32_t)signum;
         proc->exit_status = 128 + signum;
         sched_exit();
@@ -243,7 +263,7 @@ signal_deliver(cpu_state_t *s)
     if (!task || !task->is_user) return;
     aegis_process_t *proc = (aegis_process_t *)task;
 
-    uint64_t deliverable = proc->pending_signals & ~proc->signal_mask;
+    uint64_t deliverable = signal_deliverable(proc);
     if (!deliverable) return;
 
     int signum = (int)__builtin_ctzll(deliverable);
@@ -252,13 +272,14 @@ signal_deliver(cpu_state_t *s)
     k_sigaction_t *sa = &proc->sigactions[signum];
 
     if (sa->sa_handler == SIG_DFL) {
-        if (signum == SIGCHLD || signum == SIGCONT) return; /* ignore */
+        if (signal_default_ignored(signum)) return;
         if (signum == SIGTSTP || signum == SIGSTOP ||
             signum == SIGTTIN || signum == SIGTTOU) {
             proc->stop_signum = (uint32_t)signum;
             /* sched_stop publishes the state and notifies parent waiters
              * together under sched_lock (no wake-before-stop window). */
             sched_stop((aegis_task_t *)task);  /* yields; returns on SIGCONT */
+            if (signal_fatal_pending()) signal_terminate(proc, SIGKILL);
             return;
         }
         signal_terminate(proc, signum);  /* all other SIG_DFL signals */
@@ -366,7 +387,7 @@ signal_deliver_sysret(syscall_frame_t *frame, uint64_t *saved_rdi_ptr)
     if (!task || !task->is_user) return 0;
     aegis_process_t *proc = (aegis_process_t *)task;
 
-    uint64_t deliverable = proc->pending_signals & ~proc->signal_mask;
+    uint64_t deliverable = signal_deliverable(proc);
     if (!deliverable) return 0;
 
     int signum = (int)__builtin_ctzll(deliverable);
@@ -375,13 +396,14 @@ signal_deliver_sysret(syscall_frame_t *frame, uint64_t *saved_rdi_ptr)
     k_sigaction_t *sa = &proc->sigactions[signum];
 
     if (sa->sa_handler == SIG_DFL) {
-        if (signum == SIGCHLD || signum == SIGCONT) return 0; /* ignore */
+        if (signal_default_ignored(signum)) return 0;
         if (signum == SIGTSTP || signum == SIGSTOP ||
             signum == SIGTTIN || signum == SIGTTOU) {
             proc->stop_signum = (uint32_t)signum;
             /* As on the iret path, publish the stop before notifying the
              * parent's live signal recipient and waiters in sched_stop. */
             sched_stop((aegis_task_t *)task);  /* yields; returns on SIGCONT */
+            if (signal_fatal_pending()) signal_terminate(proc, SIGKILL);
             return 0;
         }
         signal_terminate(proc, signum);  /* never returns */
@@ -468,57 +490,24 @@ extern spinlock_t sched_lock;
 void
 signal_send_pid(uint32_t pid, int signum)
 {
-    if (pid == 0 || signum <= 0 || signum >= 64) return;
-
-    aegis_task_t *cur = sched_current();
-    if (!cur) return;
-
-    /* Walk under sched_lock.  The wake must use the _locked variant —
-     * calling sched_wake here would re-acquire the non-recursive
-     * sched_lock and self-deadlock.  Callers must NOT hold sched_lock
-     * (sched_exit uses signal_send_pid_locked instead). */
     irqflags_t fl = spin_lock_irqsave(&sched_lock);
-    aegis_task_t *t = cur;
-    do {
-        if (t->is_user) {
-            aegis_process_t *p = (aegis_process_t *)t;
-            if (p->pid == pid) {
-                /* SMP: RMW-atomic OR so a set on another CPU isn't lost. */
-                (void)__atomic_or_fetch(&p->pending_signals, (1ULL << (uint32_t)signum), __ATOMIC_RELAXED);
-                /* Mark a wake even if the target is RUNNING and not (yet) in a
-                 * blocking primitive. sys_rt_sigsuspend (and pause()) does
-                 * `mask = new; if (!pending_unmasked) sched_block();` — a signal
-                 * delivered from an ISR (e.g. Ctrl-C) in the window between that
-                 * check and sched_block() finds the task RUNNING, so the wake
-                 * below is skipped and wake_pending stays 0 → the task blocks
-                 * with the signal pending and no waker → missed/dropped signal.
-                 * Setting wake_pending makes the upcoming sched_block() return
-                 * immediately so the caller re-checks. Safe per the M4 contract:
-                 * every sched_block caller loops, so a spurious wake_pending on a
-                 * task that does not imminently block just costs one extra loop
-                 * iteration at its next block. */
-                t->wake_pending = 1;
-                /* A BLOCKED task wakes on any signal (its interruptible wait
-                 * loop re-checks via signal_check_pending). A STOPPED task —
-                 * stopped by kill(pid,SIGSTOP)/SIGTSTP, out of the run queue —
-                 * must be resumed ONLY by SIGCONT, or forced to die by SIGKILL.
-                 * Both were previously broken: signal_send_pid only woke
-                 * BLOCKED, so kill(pid,SIGCONT) and kill(pid,SIGKILL) to a
-                 * stopped process were no-ops (it stayed stopped forever). Other
-                 * signals must NOT continue a stopped process (POSIX) — they
-                 * stay pending until it is continued, so they do not wake it
-                 * here (a blanket STOPPED-wake would let an incoming SIGCHLD/etc.
-                 * prematurely resume a stopped job). */
-                if (t->state == TASK_BLOCKED ||
-                    (t->state == TASK_STOPPED &&
-                     (signum == SIGCONT || signum == SIGKILL)))
-                    sched_wake_locked(t);
-                break;
-            }
-        }
-        t = t->next;
-    } while (t != cur);
+    signal_send_pid_locked(pid, signum);
     spin_unlock_irqrestore(&sched_lock, fl);
+}
+
+void
+signal_enqueue_locked(struct aegis_task_t *task, int signum)
+{
+    aegis_process_t *p = (aegis_process_t *)task;
+    if (!task->is_user || task->state == TASK_ZOMBIE || signum <= 0 || signum >= 64)
+        return;
+    (void)__atomic_or_fetch(&p->pending_signals, 1ULL << signum, __ATOMIC_RELAXED);
+    /* Even a running task may be between testing a wait condition and
+     * sched_block(). Record that wake. Only CONT/KILL resume stopped jobs. */
+    task->wake_pending = 1;
+    if (task->state == TASK_BLOCKED ||
+        (task->state == TASK_STOPPED && (signum == SIGCONT || signum == SIGKILL)))
+        sched_wake_locked(task);
 }
 
 void
@@ -537,17 +526,7 @@ signal_send_pid_locked(uint32_t pid, int signum)
         if (t->is_user) {
             aegis_process_t *p = (aegis_process_t *)t;
             if (p->pid == pid) {
-                /* SMP: RMW-atomic OR so a set on another CPU isn't lost. */
-                (void)__atomic_or_fetch(&p->pending_signals, (1ULL << (uint32_t)signum), __ATOMIC_RELAXED);
-                /* wake_pending closes the sigsuspend check→block window — see
-                 * signal_send_pid for the full rationale. */
-                t->wake_pending = 1;
-                /* Wake BLOCKED on any signal; wake STOPPED only for SIGCONT/
-                 * SIGKILL — see signal_send_pid for the full rationale. */
-                if (t->state == TASK_BLOCKED ||
-                    (t->state == TASK_STOPPED &&
-                     (signum == SIGCONT || signum == SIGKILL)))
-                    sched_wake_locked(t);
+                signal_enqueue_locked(t, signum);
                 return;
             }
         }
@@ -575,21 +554,8 @@ signal_send_pgrp(uint32_t pgid, int signum)
     do {
         if (t->is_user) {
             aegis_process_t *p = (aegis_process_t *)t;
-            if (p->pgid == pgid && p->pid != 1) {
-                /* SMP: RMW-atomic OR so a set on another CPU isn't lost. */
-                (void)__atomic_or_fetch(&p->pending_signals, (1ULL << (uint32_t)signum), __ATOMIC_RELAXED);
-                /* wake_pending closes the sigsuspend check→block window — see
-                 * signal_send_pid for the full rationale. */
-                t->wake_pending = 1;
-                /* BLOCKED wakes on any signal; STOPPED only for SIGCONT/SIGKILL
-                 * (a stopped job must not be continued by an unrelated signal —
-                 * POSIX).  Ctrl-Z/Ctrl-C target a RUNNING foreground group, and
-                 * `fg` sends SIGCONT, so normal job control is unaffected. */
-                if (t->state == TASK_BLOCKED ||
-                    (t->state == TASK_STOPPED &&
-                     (signum == SIGCONT || signum == SIGKILL)))
-                    sched_wake_locked(t);
-            }
+            if (p->pgid == pgid && p->pid != 1)
+                signal_enqueue_locked(t, signum);
         }
         t = t->next;
     } while (t != cur);
@@ -607,20 +573,20 @@ signal_check_pending(void)
     /* A blocking syscall must only be interrupted by a signal that will
      * actually be ACTED ON — i.e. one that runs a handler or terminates
      * the process.  A signal whose disposition is SIG_IGN, or a
-     * default-ignored signal (SIGCHLD/SIGCONT under SIG_DFL), must be
+     * default-ignored signal under SIG_DFL, must be
      * invisible to the blocked task: it stays pending and the read
      * resumes.  Counting ignored signals here returned EINTR/EOF
      * spuriously — e.g. a background child exiting sent SIGCHLD (SIG_IGN
      * in the shell), which kicked the shell's readline out with EOF and
      * killed the session. */
-    uint64_t pending = proc->pending_signals & ~proc->signal_mask;
+    uint64_t pending = signal_deliverable(proc);
     while (pending) {
         int signum = (int)__builtin_ctzll(pending);
         pending &= ~(1ULL << (uint32_t)signum);
         void (*h)(int) = proc->sigactions[signum].sa_handler;
         if (h == SIG_IGN)
             continue;
-        if (h == SIG_DFL && (signum == SIGCHLD || signum == SIGCONT))
+        if (h == SIG_DFL && signal_default_ignored(signum))
             continue;   /* default action is "ignore" — no interrupt */
         return 1;       /* this one will be delivered */
     }

@@ -188,6 +188,19 @@ virtio_net_setup_msix(virtio_net_priv_t *p)
 static int virtio_net_setup_msix(virtio_net_priv_t *p) { (void)p; return -1; }
 #endif
 
+/* The timer samples carrier independently of RX. A single 16-bit register
+ * read suffices on both modern transports; no config interrupt is needed. */
+static int
+virtio_net_link_state(netdev_t *dev)
+{
+    virtio_net_priv_t *p = dev->priv;
+    if (!(p->dev.features & VIRTIO_NET_F_STATUS))
+        return NET_LINK_UNKNOWN;
+    uint16_t status = *(volatile uint16_t *)(p->dev.devcfg + VIRTIO_NET_STATUS_OFF);
+    if (status == UINT16_MAX) return NET_LINK_UNKNOWN;
+    return (status & VIRTIO_NET_S_LINK_UP) ? NET_LINK_UP : NET_LINK_DOWN;
+}
+
 /* ── virtio_net_init ─────────────────────────────────────────────────────── */
 void
 virtio_net_init(void)
@@ -199,7 +212,7 @@ virtio_net_init(void)
         return;  /* silent: make test uses -machine pc, no virtio-net present */
 
     virtio_reset(&p->dev);
-    if (virtio_negotiate(&p->dev, VIRTIO_NET_F_MAC) < 0)
+    if (virtio_negotiate_optional(&p->dev, VIRTIO_NET_F_MAC, VIRTIO_NET_F_STATUS) < 0)
         return;  /* device left FAILED; no netdev registered */
 
     /* MAC from device-config bytes 0–5. */
@@ -263,6 +276,7 @@ virtio_net_init(void)
     s_dev.send = virtio_net_send;
     s_dev.poll = virtio_net_poll;
     s_dev.priv = p;
+    s_dev.link_state = virtio_net_link_state;
     netdev_register(&s_dev);
 
     printk("[NET] OK: virtio-net eth0 mac=%x:%x:%x:%x:%x:%x rx=%s\n",

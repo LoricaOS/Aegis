@@ -111,7 +111,8 @@ void usb_mouse_process_report(const uint8_t *data, uint32_t len);
  * Static state
  * ---------------------------------------------------------------------- */
 
-static volatile int              s_msc_busy       = 0;  /* MSC owns the event ring */
+/* Both synchronous MSC and interrupt polling use s_cur and consume events. */
+static volatile uint32_t s_poll_inflight;
 static int                       s_post_boot      = 0;
 
 /* Per-controller state. The RP1 has TWO independent dwc3/xHCI controllers
@@ -148,7 +149,7 @@ struct xhci_ctrl {
     uint32_t                   max_slots;
     uint8_t                    port_is_usb2[XHCI_MAX_PORTS + 1];
     uint8_t                    port_is_usb3[XHCI_MAX_PORTS + 1];
-    uint8_t                    pending_enum[XHCI_MAX_PORTS + 1];
+    uint8_t                    port_changed[XHCI_MAX_PORTS + 1];
     uint64_t                   dcbaa_phys;
     uint64_t                  *dcbaa;
     /* Per-slot HID state (index 0 unused; xHCI slots are 1-based) */
@@ -193,7 +194,7 @@ static uint32_t          s_hc_count = 0;   /* # of controllers brought up */
 #define s_max_slots       (s_cur->max_slots)
 #define s_port_is_usb2    (s_cur->port_is_usb2)
 #define s_port_is_usb3    (s_cur->port_is_usb3)
-#define s_pending_enum    (s_cur->pending_enum)
+#define s_port_changed    (s_cur->port_changed)
 #define s_dcbaa_phys      (s_cur->dcbaa_phys)
 #define s_dcbaa           (s_cur->dcbaa)
 #define s_hid_slots       (s_cur->hid_slots)
@@ -612,9 +613,37 @@ update_erdp(void)
     *erdp = pa | (1ULL << 3);  /* PA | EHB clear */
 }
 
-/* poll_cmd_completion — wait for a CMD_COMPLETION event on the event ring.
- * Skips any other event types (Port Status Change, Transfer events) that
- * may have been posted before the command completion arrives.
+static void dispatch_transfer(uint32_t ctrl, uint32_t status);
+
+/* The timer and synchronous waits consume ONE ring. Neither may lose a
+ * different port's change or swallow the only outstanding HID report.
+ * Leave PORTSC latched until poll can tear down slots outside this drain. */
+static int next_event(xhci_trb_t *event)
+{
+    volatile xhci_trb_t *trb = &s_evt_ring[s_evt_dequeue];
+    uint32_t ctrl = trb->control;
+    if ((ctrl & 1u) != (uint32_t)s_evt_cycle) return 0;
+    event->control = ctrl;
+    event->param = trb->param;
+    event->status = trb->status;
+    if (++s_evt_dequeue == XHCI_EVT_RING_SIZE) {
+        s_evt_dequeue = 0;
+        s_evt_cycle ^= 1;
+    }
+    update_erdp();
+
+    uint32_t type = (ctrl >> 10) & 0x3fu;
+    if (type == XHCI_TRB_PORT_STATUS_CHG) {
+        uint8_t port = (uint8_t)(event->param >> 24);
+        if (port && port <= s_max_ports && port <= XHCI_MAX_PORTS)
+            s_port_changed[port] = 1;
+    } else if (type == XHCI_TRB_TRANSFER_EVENT) {
+        dispatch_transfer(ctrl, event->status);
+    }
+    return 1;
+}
+
+/* poll_cmd_completion — wait for the command we just submitted.
  * Returns the slot_id from bits [31:24] of the event control field on
  * success (TRB_COMPLETION_SUCCESS, cc=1), or 0 on timeout/error. */
 static uint8_t s_last_cmd_cc;  /* completion code of the last command (0xFF=timeout) — /proc/usbnet */
@@ -629,28 +658,18 @@ poll_cmd_completion(void)
      * transfer path's timeout discipline. */
     if (s_cycles_per_ms == 0) s_cycles_per_ms = xhci_ticks_per_ms();
     uint64_t deadline = xhci_rdtsc() + 1000ULL * s_cycles_per_ms;
+    uint32_t index = s_cmd_enqueue ? s_cmd_enqueue - 1u : XHCI_CMD_RING_SIZE - 2u;
+    uint64_t command = s_cmd_ring_phys + index * sizeof(xhci_trb_t);
     while (xhci_rdtsc() < deadline) {
-        volatile xhci_trb_t *trb = &s_evt_ring[s_evt_dequeue];
-        /* SAFETY: trb is a volatile pointer into a kva-mapped page; the
-         * volatile qualifier ensures each cycle-bit read goes to memory. */
-        uint32_t ctrl = trb->control;
-        if ((ctrl & 1u) != (uint32_t)s_evt_cycle) {
+        xhci_trb_t event;
+        if (!next_event(&event)) {
             xhci_relax();
             continue;   /* no new event yet */
         }
-
-        uint32_t trb_type = (ctrl >> 10) & 0x3Fu;
-        uint8_t  slot_id  = (uint8_t)((ctrl >> 24) & 0xFFu);
-        uint8_t  cc       = (uint8_t)((trb->status >> 24) & 0xFFu);
-
-        s_evt_dequeue++;
-        if (s_evt_dequeue >= XHCI_EVT_RING_SIZE) {
-            s_evt_dequeue = 0;
-            s_evt_cycle  ^= 1;
-        }
-        update_erdp();
-
-        if (trb_type == XHCI_TRB_CMD_COMPLETION) {
+        if (((event.control >> 10) & 0x3fu) == XHCI_TRB_CMD_COMPLETION &&
+            event.param == command) {
+            uint8_t slot_id = (uint8_t)(event.control >> 24);
+            uint8_t cc = (uint8_t)(event.status >> 24);
             s_last_cmd_cc = cc;
             if (cc == 1u)
                 return slot_id;
@@ -658,8 +677,6 @@ poll_cmd_completion(void)
                    (unsigned)cc, (unsigned)slot_id);
             return 0;
         }
-        /* Other event types (port status change, etc.) — skip and keep
-         * looking for the CMD_COMPLETION we issued. */
     }
     s_last_cmd_cc = 0xFFu;   /* timeout sentinel */
     printk("[XHCI] cmd_completion TIMEOUT\n");
@@ -683,14 +700,14 @@ issue_enable_slot(void)
 /* issue_disable_slot — send Disable Slot command for a slot.
  * Tells the controller to release internal slot resources. Should be
  * called when a device is disconnected, before software state cleanup. */
-static void
+static int
 issue_disable_slot(uint8_t slot_id)
 {
     enqueue_cmd(0, 0,
                 (uint32_t)(XHCI_TRB_DISABLE_SLOT << 10) |
                 ((uint32_t)slot_id << 24));
     ring_cmd_doorbell();
-    (void)poll_cmd_completion();
+    return poll_cmd_completion()==slot_id;
 }
 
 static void
@@ -934,7 +951,6 @@ issue_control_transfer(uint8_t slot_id, uint64_t setup_pkt, int data_dir)
     uint32_t    ei    = s_xfer_enqueue[slot_id];
     uint16_t    wlen  = (uint16_t)(setup_pkt >> 48);
     volatile uint32_t *db;
-    volatile xhci_trb_t *evt;
     uint64_t deadline;
 
     if (!ring || !s_hid_buf[slot_id])
@@ -1031,48 +1047,27 @@ issue_control_transfer(uint8_t slot_id, uint64_t setup_pkt, int data_dir)
            (unsigned)s_evt_dequeue, (unsigned)s_evt_cycle, (unsigned)wlen);
     (void)usbsts_postdb;
 
-    /* Poll for Transfer Event completion. Skip non-transfer events
-     * (port status changes, leftover CMD_COMPLETIONs from earlier
-     * commands, etc.) instead of bailing — same fix as
-     * poll_cmd_completion's PSC skip. */
+    /* Only this slot's control endpoint may complete the request. */
     /* Wait up to 1s (TSC-based, CPU-speed-independent). A passed-through
      * real device answers via async usb-host (several ms); an emulated
      * device answers near-instantly. A tight iteration count is NOT enough
      * for real silicon — it expires before the libusb round-trip lands. */
     deadline = xhci_rdtsc() + 1000ULL * s_cycles_per_ms;
     while (xhci_rdtsc() < deadline) {
-        evt = &s_evt_ring[s_evt_dequeue];
-        if ((evt->control & 1u) != (uint32_t)s_evt_cycle) {
+        xhci_trb_t event;
+        if (!next_event(&event)) {
             xhci_relax();
             continue;
         }
-
-        {
-            uint32_t ctrl     = evt->control;
-            uint32_t etype    = (ctrl >> 10) & 0x3Fu;
-            uint8_t  cc       = (uint8_t)((evt->status >> 24) & 0xFFu);
-            uint32_t residual = evt->status & 0xFFFFFFu;
-
-            s_evt_dequeue++;
-            if (s_evt_dequeue >= XHCI_EVT_RING_SIZE) {
-                s_evt_dequeue = 0;
-                s_evt_cycle  ^= 1;
-            }
-            update_erdp();
-
-            if (etype == XHCI_TRB_TRANSFER_EVENT) {
-                s_last_ctrl_cc = cc;
-                if (cc == 1u || cc == 13u) {
-                    /* cc=1: Success, cc=13: Short Packet (normal) */
-                    return (int)((uint32_t)wlen - residual);
-                }
-                pr_dbg("[XHCI] ctrl_xfer transfer event cc=%u\n",
-                       (unsigned)cc);
-                return -1;
-            }
-            /* Other event types (PSC, leftover CMD_COMPLETION) — skip */
-            pr_dbg("[XHCI] ctrl_xfer skip etype=%u\n", (unsigned)etype);
-        }
+        if (((event.control >> 10) & 0x3fu) != XHCI_TRB_TRANSFER_EVENT ||
+            (event.control >> 24) != slot_id || ((event.control >> 16) & 31u) != 1u)
+            continue;
+        uint32_t residual = event.status & 0xFFFFFFu;
+        s_last_ctrl_cc = (uint8_t)(event.status >> 24);
+        if ((s_last_ctrl_cc == 1u || s_last_ctrl_cc == 13u) && residual <= wlen)
+            return (int)(wlen - residual);
+        pr_dbg("[XHCI] ctrl_xfer transfer event cc=%u\n", (unsigned)s_last_ctrl_cc);
+        return -1;
     }
     printk("[XHCI] ctrl_xfer TIMEOUT usbsts=0x%x evt_deq=%u evt_cyc=%u\n",
            (unsigned)op_read32(XHCI_OP_USBSTS_OFF),
@@ -1204,6 +1199,7 @@ typedef struct {
     uint8_t  *int_buf;     uint64_t int_buf_phys;
     uint8_t   int_armed;      /* interrupt IN endpoint configured + armed */
     uint8_t   link_up_intr;   /* last link state from the interrupt endpoint */
+    uint8_t   carrier;        /* unknown until a complete link notification */
     uint8_t   link_change_pending; /* INT EP saw link-up; run link_reset in poll */
     uint16_t  det_speed;      /* MDIO-free detected link speed (0/100/1000 Mb/s) */
     uint16_t  med_gig_rb;     /* MEDIUM readback after a gigabit probe write */
@@ -1831,12 +1827,24 @@ usb_eth_send(netdev_t *dev, const void *pkt, uint16_t len)
     return 0;
 }
 
-/* usb_eth_poll — netdev poll hook. No-op: RX is driven by the bulk-IN completion
- * in xhci_poll (the USB controller poll), not by the net-stack poll. */
+static int usb_eth_link_state(netdev_t *dev)
+{
+    (void)dev;
+    /* Probe-time speed guesses are not evidence of link. Do not run a
+     * synchronous USB control transfer under the network registry lock. */
+    return __atomic_load_n(&s_eth.carrier, __ATOMIC_ACQUIRE);
+}
+
+/* usb_eth_poll — netdev poll hook. RX is driven by bulk-IN completions. */
 static void
 usb_eth_poll(netdev_t *dev)
 {
     (void)dev;
+    /* Link reset uses synchronous EP0 transfers. Never consume another
+     * CPU's storage completion or select the wrong controller for them.
+     * netdev_poll_all holds its lock with IRQs off; defer rather than wait. */
+    if (__atomic_exchange_n(&s_poll_inflight, 1u, __ATOMIC_ACQUIRE))
+        return;
     /* On first link-up (interrupt EP), re-run link_reset for the negotiated
      * speed. The static probe-time MEDIUM write loses the gigabit bits
      * (GIGAMODE|EN_125MHZ) because it lands before the PHY negotiates, leaving the
@@ -1845,8 +1853,13 @@ usb_eth_poll(netdev_t *dev)
      * usb_eth_poll is the non-ISR poll path (control transfers OK here).
      * ponytail: forced gigabit; parse intdata1 speed bits if a non-gig link matters. */
     if (s_eth.present && s_eth.configured &&
-        s_eth.link_up_intr && !s_eth.link_reset_done)
+        s_eth.link_up_intr && !s_eth.link_reset_done) {
+        struct xhci_ctrl *saved = s_cur;
+        s_cur = s_eth.hc;
         ax88179_link_reset(s_eth.slot_id, 0xA000u);  /* 1000 Mb/s | full-duplex */
+        s_cur = saved;
+    }
+    __atomic_store_n(&s_poll_inflight, 0u, __ATOMIC_RELEASE);
 
     /* ponytail: temporary bring-up heartbeat — dump the AX88179 data-path
      * counters to serial every ~256 polls so RX/TX/link progress is visible
@@ -1913,9 +1926,10 @@ xhci_usbnet_diag(xhci_usbnet_diag_t *out)
 /* ---- USB Mass Storage (Bulk-Only Transport / SCSI) --------------------- */
 
 typedef struct {
-    int       present, configured, registered;
+    int       registered;
+    struct xhci_ctrl *hc;
     uint8_t   slot_id, port_num, speed;
-    uint8_t   bulk_in_addr, bulk_out_addr, bulk_in_dci, bulk_out_dci;
+    uint8_t   bulk_in_dci, bulk_out_dci;
     uint16_t  bulk_in_mps, bulk_out_mps;
     uint8_t   bulk_in_burst, bulk_out_burst;
     xhci_trb_t *in_ring;  uint64_t in_ring_phys;  uint32_t in_enq, in_cycle;
@@ -1923,21 +1937,58 @@ typedef struct {
     uint8_t  *data; uint64_t data_phys;        /* one-page data bounce */
     uint8_t  *cbw;  uint64_t cbw_phys;          /* CBW @ +0, CSW @ +64 */
     uint32_t  tag;
-    uint64_t  block_count; uint32_t block_size;
-    spinlock_t lock;
     blkdev_t  blk;
 } usb_msc_dev_t;
-static usb_msc_dev_t s_msc;
+static usb_msc_dev_t s_msc[XHCI_MSC_MAX];
+_Static_assert(XHCI_MSC_MAX <= 10, "usbN names have one decimal digit");
+
+/* A controller can reuse its slot as soon as Disable Slot completes.
+ * A drive number (and the address of its blkdev), however, stays reserved
+ * until every mount and raw reader of the old media has gone away. */
+static usb_msc_dev_t *msc_for_slot(uint8_t slot_id)
+{
+    for (unsigned i = 0; i < XHCI_MSC_MAX; ++i)
+        if (s_msc[i].hc == s_cur && s_msc[i].slot_id == slot_id)
+            return &s_msc[i];
+    return NULL;
+}
+
+static void msc_retire_disconnected(void)
+{
+    for (unsigned i = 0; i < XHCI_MSC_MAX; ++i) {
+        usb_msc_dev_t *m = &s_msc[i];
+        if (!m->slot_id && m->registered && !blkdev_retire(&m->blk))
+            m->registered = 0;
+    }
+}
+
+/* Only after Disable Slot completion: no more controller DMA. Block and
+ * GPT objects stay allocated until the last mount/transfer drops its pin. */
+static void msc_free_transport(usb_msc_dev_t *m)
+{
+    if (m->in_ring) kva_free_pages(m->in_ring,1);
+    if (m->out_ring) kva_free_pages(m->out_ring,1);
+    if (m->data) kva_free_pages(m->data,1);
+    if (m->cbw) kva_free_pages(m->cbw,1);
+    m->in_ring = m->out_ring = NULL;
+    m->data = m->cbw = NULL;
+    m->slot_id = 0;
+}
 
 /* One synchronous bulk transfer: a single Normal TRB on the given ring, ring
  * the EP doorbell, poll the event ring for the transfer event. Returns bytes
  * transferred (>=0) or -1. The post-boot blkdev path holds IRQs off so the
  * PIT-ISR xhci_poll cannot consume the same event ring concurrently. */
 static int
-msc_bulk_one(uint8_t dci, xhci_trb_t *ring,
-             uint32_t *p_enq, uint32_t *p_cycle, uint64_t buf_phys, uint32_t len)
+msc_bulk_one(usb_msc_dev_t *m, int dir_in, uint64_t buf_phys, uint32_t len)
 {
+    uint8_t dci = dir_in ? m->bulk_in_dci : m->bulk_out_dci;
+    xhci_trb_t *ring = dir_in ? m->in_ring : m->out_ring;
+    uint64_t ring_phys = dir_in ? m->in_ring_phys : m->out_ring_phys;
+    uint32_t *p_enq = dir_in ? &m->in_enq : &m->out_enq;
+    uint32_t *p_cycle = dir_in ? &m->in_cycle : &m->out_cycle;
     uint32_t ei = *p_enq, cycle = *p_cycle;
+    uint64_t expected = ring_phys + ei * sizeof(xhci_trb_t);
     xhci_trb_t *trb = &ring[ei];
     trb->param   = buf_phys;
     trb->status  = len;
@@ -1958,22 +2009,18 @@ msc_bulk_one(uint8_t dci, xhci_trb_t *ring,
 
     volatile uint32_t *db = (volatile uint32_t *)(s_bar0_va + s_dboff);
     arch_wmb();
-    db[s_msc.slot_id] = dci;
+    db[m->slot_id] = dci;
 
     uint64_t deadline = xhci_rdtsc() + 1000ULL * s_cycles_per_ms;
     while (xhci_rdtsc() < deadline) {
-        volatile xhci_trb_t *evt = &s_evt_ring[s_evt_dequeue];
-        if ((evt->control & 1u) != (uint32_t)s_evt_cycle) { xhci_relax(); continue; }
-        uint32_t etype = (evt->control >> 10) & 0x3Fu;
-        uint8_t  eslot = (uint8_t)((evt->control >> 24) & 0xFFu);
-        uint8_t  cc    = (uint8_t)((evt->status >> 24) & 0xFFu);
-        uint32_t resid = evt->status & 0xFFFFFFu;
-        s_evt_dequeue++;
-        if (s_evt_dequeue >= XHCI_EVT_RING_SIZE) { s_evt_dequeue = 0; s_evt_cycle ^= 1; }
-        update_erdp();
-        if (etype == XHCI_TRB_TRANSFER_EVENT && eslot == s_msc.slot_id)
-            return (cc == 1u || cc == 13u) ? (int)(len - resid) : -1;
-        /* skip events for other slots / non-transfer (PSC, CMD_COMPLETION) */
+        xhci_trb_t event;
+        if (!next_event(&event)) { xhci_relax(); continue; }
+        if (((event.control >> 10) & 0x3fu) != XHCI_TRB_TRANSFER_EVENT ||
+            (event.control >> 24) != m->slot_id || ((event.control >> 16) & 31u) != dci ||
+            event.param != expected) continue;
+        uint8_t cc = (uint8_t)(event.status >> 24);
+        uint32_t resid = event.status & 0xffffffu;
+        return (cc == 1u || cc == 13u) && resid <= len ? (int)(len - resid) : -1;
     }
     printk("[XHCI] msc bulk timeout dci=%u len=%u usbsts=0x%x\n",
            (unsigned)dci, (unsigned)len,
@@ -1982,12 +2029,12 @@ msc_bulk_one(uint8_t dci, xhci_trb_t *ring,
 }
 
 /* Bulk-Only Transport transaction: CBW (out) → optional data → CSW (in). Data
- * lives in s_msc.data. Returns 0 on CSW "passed", -1 otherwise. */
+ * lives in the drive's bounce page. Returns 0 on CSW "passed", -1 otherwise. */
 static int
-msc_bbb(const uint8_t *cdb, uint8_t cdb_len, uint32_t data_len, int dir_in)
+msc_bbb(usb_msc_dev_t *m, const uint8_t *cdb, uint8_t cdb_len, uint32_t data_len, int dir_in)
 {
-    uint8_t *cbw = s_msc.cbw;
-    uint32_t tag = ++s_msc.tag;
+    uint8_t *cbw = m->cbw;
+    uint32_t tag = ++m->tag;
     for (int i = 0; i < 31; i++) cbw[i] = 0;
     cbw[0]=0x55; cbw[1]=0x53; cbw[2]=0x42; cbw[3]=0x43;           /* "USBC" */
     cbw[4]=(uint8_t)tag; cbw[5]=(uint8_t)(tag>>8); cbw[6]=(uint8_t)(tag>>16); cbw[7]=(uint8_t)(tag>>24);
@@ -1997,94 +2044,125 @@ msc_bbb(const uint8_t *cdb, uint8_t cdb_len, uint32_t data_len, int dir_in)
     cbw[14]=cdb_len;
     for (uint8_t i = 0; i < cdb_len && i < 16u; i++) cbw[15+i] = cdb[i];
 
-    if (msc_bulk_one(s_msc.bulk_out_dci, s_msc.out_ring, &s_msc.out_enq, &s_msc.out_cycle, s_msc.cbw_phys, 31) < 0)
+    if (msc_bulk_one(m, 0, m->cbw_phys, 31) != 31)
         return -1;
-    if (data_len > 0) {
-        int rc = dir_in
-            ? msc_bulk_one(s_msc.bulk_in_dci,  s_msc.in_ring,  &s_msc.in_enq,  &s_msc.in_cycle,  s_msc.data_phys, data_len)
-            : msc_bulk_one(s_msc.bulk_out_dci, s_msc.out_ring, &s_msc.out_enq, &s_msc.out_cycle, s_msc.data_phys, data_len);
-        if (rc < 0) return -1;
-    }
-    uint8_t *csw = s_msc.cbw + 64;
-    if (msc_bulk_one(s_msc.bulk_in_dci, s_msc.in_ring, &s_msc.in_enq, &s_msc.in_cycle, s_msc.cbw_phys + 64, 13) < 0)
+    if (data_len && msc_bulk_one(m, dir_in, m->data_phys, data_len) != (int)data_len)
         return -1;
+    uint8_t *csw = m->cbw + 64;
+    if (msc_bulk_one(m, 1, m->cbw_phys + 64, 13) != 13)
+        return -1;
+    for (int i=4;i<8;i++) if (csw[i]!=cbw[i] || csw[i+4]) return -1;
     if (csw[0]!=0x55 || csw[1]!=0x53 || csw[2]!=0x42 || csw[3]!=0x53) return -1;  /* "USBS" */
     return csw[12] == 0 ? 0 : -1;                                /* bCSWStatus */
 }
 
 static int
-msc_configure_bulk(void)
+msc_configure_bulk(usb_msc_dev_t *m)
 {
-    uint64_t ictx_phys; uint8_t *ictx; uint8_t slot = s_msc.slot_id;
-    s_msc.in_ring  = (xhci_trb_t *)alloc_page(&s_msc.in_ring_phys);
-    s_msc.out_ring = (xhci_trb_t *)alloc_page(&s_msc.out_ring_phys);
-    if (!s_msc.in_ring || !s_msc.out_ring) return -1;
-    s_msc.in_enq=0; s_msc.in_cycle=1; s_msc.out_enq=0; s_msc.out_cycle=1;
-    s_msc.in_ring[XHCI_TRANSFER_RING_SIZE-1].param   = s_msc.in_ring_phys;
-    s_msc.in_ring[XHCI_TRANSFER_RING_SIZE-1].control = (uint32_t)(XHCI_TRB_LINK<<10)|(1u<<1)|1u;
-    s_msc.out_ring[XHCI_TRANSFER_RING_SIZE-1].param   = s_msc.out_ring_phys;
-    s_msc.out_ring[XHCI_TRANSFER_RING_SIZE-1].control = (uint32_t)(XHCI_TRB_LINK<<10)|(1u<<1)|1u;
-    s_msc.data = (uint8_t *)kva_alloc_pages_low(1);
-    s_msc.cbw  = (uint8_t *)kva_alloc_pages_low(1);
-    if (!s_msc.data || !s_msc.cbw) return -1;
-    s_msc.data_phys = kva_page_phys(s_msc.data);
-    s_msc.cbw_phys  = kva_page_phys(s_msc.cbw);
+    uint64_t ictx_phys;
+    uint8_t *ictx;
+    m->in_ring = alloc_page(&m->in_ring_phys);
+    m->out_ring = alloc_page(&m->out_ring_phys);
+    if (!m->in_ring || !m->out_ring) return -1;
+    m->in_cycle = m->out_cycle = 1;
+    m->in_ring[XHCI_TRANSFER_RING_SIZE-1].param   = m->in_ring_phys;
+    m->in_ring[XHCI_TRANSFER_RING_SIZE-1].control = (uint32_t)(XHCI_TRB_LINK<<10)|(1u<<1)|1u;
+    m->out_ring[XHCI_TRANSFER_RING_SIZE-1].param   = m->out_ring_phys;
+    m->out_ring[XHCI_TRANSFER_RING_SIZE-1].control = (uint32_t)(XHCI_TRB_LINK<<10)|(1u<<1)|1u;
+    m->data = s_xhci_dma_nc ? kva_alloc_pages_low_nc(1) : kva_alloc_pages_low(1);
+    m->cbw  = s_xhci_dma_nc ? kva_alloc_pages_low_nc(1) : kva_alloc_pages_low(1);
+    if (!m->data || !m->cbw) return -1;
+    m->data_phys = kva_page_phys(m->data);
+    m->cbw_phys  = kva_page_phys(m->cbw);
 
-    uint32_t add = 1u | (1u<<s_msc.bulk_in_dci) | (1u<<s_msc.bulk_out_dci);
-    uint8_t  hi  = s_msc.bulk_out_dci; if (s_msc.bulk_in_dci > hi) hi = s_msc.bulk_in_dci;
+    uint32_t add = 1u | (1u<<m->bulk_in_dci) | (1u<<m->bulk_out_dci);
+    uint8_t  hi  = m->bulk_out_dci; if (m->bulk_in_dci > hi) hi = m->bulk_in_dci;
     ictx = (uint8_t *)alloc_page(&ictx_phys);
+    if (!ictx) return -1;
     ((volatile uint32_t *)ictx)[0]=0; ((volatile uint32_t *)ictx)[1]=add;
     { uint8_t *sc = ictx + XHCI_CTX_ENTRY_SIZE;
-      ((volatile uint32_t *)sc)[0] = ((uint32_t)s_msc.speed<<20)|((uint32_t)hi<<27);
-      ((volatile uint32_t *)sc)[1] = (uint32_t)s_msc.port_num<<16; }
-    uint16_t in_mps  = (s_msc.speed==4u)?1024u:s_msc.bulk_in_mps;
-    uint16_t out_mps = (s_msc.speed==4u)?1024u:s_msc.bulk_out_mps;
-    { uint8_t *ep = ictx + (uint32_t)(s_msc.bulk_in_dci+1u)*XHCI_CTX_ENTRY_SIZE;
-      ((volatile uint32_t *)ep)[1]=(3u<<1)|(XHCI_EP_TYPE_BULK_IN<<3)|((uint32_t)s_msc.bulk_in_burst<<8)|((uint32_t)in_mps<<16);
-      ((volatile uint32_t *)ep)[2]=(uint32_t)(s_msc.in_ring_phys & 0xFFFFFFF0u)|1u;
-      ((volatile uint32_t *)ep)[3]=(uint32_t)(s_msc.in_ring_phys>>32);
+      ((volatile uint32_t *)sc)[0] = ((uint32_t)m->speed<<20)|((uint32_t)hi<<27);
+      ((volatile uint32_t *)sc)[1] = (uint32_t)m->port_num<<16; }
+    uint16_t in_mps  = (m->speed==4u)?1024u:m->bulk_in_mps;
+    uint16_t out_mps = (m->speed==4u)?1024u:m->bulk_out_mps;
+    { uint8_t *ep = ictx + (uint32_t)(m->bulk_in_dci+1u)*XHCI_CTX_ENTRY_SIZE;
+      ((volatile uint32_t *)ep)[1]=(3u<<1)|(XHCI_EP_TYPE_BULK_IN<<3)|((uint32_t)m->bulk_in_burst<<8)|((uint32_t)in_mps<<16);
+      ((volatile uint32_t *)ep)[2]=(uint32_t)(m->in_ring_phys & 0xFFFFFFF0u)|1u;
+      ((volatile uint32_t *)ep)[3]=(uint32_t)(m->in_ring_phys>>32);
       ((volatile uint32_t *)ep)[4]=1024u; }
-    { uint8_t *ep = ictx + (uint32_t)(s_msc.bulk_out_dci+1u)*XHCI_CTX_ENTRY_SIZE;
-      ((volatile uint32_t *)ep)[1]=(3u<<1)|(XHCI_EP_TYPE_BULK_OUT<<3)|((uint32_t)s_msc.bulk_out_burst<<8)|((uint32_t)out_mps<<16);
-      ((volatile uint32_t *)ep)[2]=(uint32_t)(s_msc.out_ring_phys & 0xFFFFFFF0u)|1u;
-      ((volatile uint32_t *)ep)[3]=(uint32_t)(s_msc.out_ring_phys>>32);
+    { uint8_t *ep = ictx + (uint32_t)(m->bulk_out_dci+1u)*XHCI_CTX_ENTRY_SIZE;
+      ((volatile uint32_t *)ep)[1]=(3u<<1)|(XHCI_EP_TYPE_BULK_OUT<<3)|((uint32_t)m->bulk_out_burst<<8)|((uint32_t)out_mps<<16);
+      ((volatile uint32_t *)ep)[2]=(uint32_t)(m->out_ring_phys & 0xFFFFFFF0u)|1u;
+      ((volatile uint32_t *)ep)[3]=(uint32_t)(m->out_ring_phys>>32);
       ((volatile uint32_t *)ep)[4]=1024u; }
-    enqueue_cmd(ictx_phys, 0, (uint32_t)(XHCI_TRB_CONFIGURE_EP<<10)|((uint32_t)slot<<24));
+    enqueue_cmd(ictx_phys, 0, (uint32_t)(XHCI_TRB_CONFIGURE_EP<<10)|((uint32_t)m->slot_id<<24));
     ring_cmd_doorbell();
-    return poll_cmd_completion()==0 ? -1 : 0;
+    uint8_t slot = poll_cmd_completion();
+    if (s_last_cmd_cc != 0xffu) kva_free_pages(ictx,1);
+    return slot == m->slot_id ? 0 : -1;
+}
+
+/* Poll never waits for a transfer. Process context owns the controller
+ * selector until the last CSW. A connection change invalidates even an
+ * apparently still-connected port: never send old writes to new media. */
+static int msc_connected(usb_msc_dev_t *m)
+{
+    if (!m->slot_id || !blkdev_online(&m->blk)) return 0;
+    uint32_t status = op_read32(0x400u + (m->port_num-1u)*16u);
+    if ((status & (XHCI_PORTSC_CCS | XHCI_PORTSC_CSC)) == XHCI_PORTSC_CCS) return 1;
+    blkdev_disconnect(&m->blk);
+    return 0;
 }
 
 static int
-msc_rw(uint64_t lba, uint32_t count, int is_write, uint8_t *ubuf)
+msc_request(blkdev_t *dev, uint64_t lba, uint32_t count, int is_write, uint8_t *ubuf, uint8_t opcode)
 {
-    if (!s_msc.configured) return -1;
-    uint32_t max_chunk = 4096u / s_msc.block_size;
-    if (max_chunk == 0) max_chunk = 1;
-    int rc = 0;
-    irqflags_t fl = spin_lock_irqsave(&s_msc.lock);   /* exclude xhci_poll */
-    s_msc_busy = 1;
+    usb_msc_dev_t *m = dev->priv;
+    irqflags_t fl = arch_irq_save();
+    while (__atomic_exchange_n(&s_poll_inflight,1u,__ATOMIC_ACQUIRE)) xhci_relax();
+    struct xhci_ctrl *saved = s_cur;
+    s_cur = m->hc;
+    int rc = -1;
+    if (!msc_connected(m) || lba > dev->block_count || count > dev->block_count-lba)
+        goto out;
+    if (opcode) {
+        uint8_t cdb[10] = {opcode};
+        if (opcode == 0x1b) cdb[4] = 2;  /* START STOP UNIT, LoEj=1 Start=0 */
+        rc = msc_bbb(m,cdb,opcode == 0x1b ? 6 : 10,0,0);
+        if (!rc && opcode == 0x1b) blkdev_disconnect(dev);
+        goto out;
+    }
+    uint32_t max_chunk = 4096u / dev->block_size;
+    rc = 0;
     while (count > 0 && rc == 0) {
+        if (!msc_connected(m)) { rc=-1; break; }
         uint32_t chunk = count < max_chunk ? count : max_chunk;
-        uint32_t bytes = chunk * s_msc.block_size;
+        uint32_t bytes = chunk * dev->block_size;
         uint8_t cdb[10]; for (int i=0;i<10;i++) cdb[i]=0;
         cdb[0] = is_write ? 0x2Au : 0x28u;            /* WRITE(10) / READ(10) */
         cdb[2]=(uint8_t)(lba>>24); cdb[3]=(uint8_t)(lba>>16);
         cdb[4]=(uint8_t)(lba>>8);  cdb[5]=(uint8_t)lba;
         cdb[7]=(uint8_t)(chunk>>8); cdb[8]=(uint8_t)chunk;
-        if (is_write) { for (uint32_t i=0;i<bytes;i++) s_msc.data[i]=ubuf[i]; }
-        if (msc_bbb(cdb, 10, bytes, is_write?0:1) < 0) { rc = -1; break; }
-        if (!is_write) { for (uint32_t i=0;i<bytes;i++) ubuf[i]=s_msc.data[i]; }
+        if (is_write) __builtin_memcpy(m->data, ubuf, bytes);
+        if (msc_bbb(m, cdb, 10, bytes, !is_write) < 0) { rc = -1; break; }
+        if (!is_write) __builtin_memcpy(ubuf, m->data, bytes);
         ubuf += bytes; lba += chunk; count -= chunk;
     }
-    s_msc_busy = 0;
-    spin_unlock_irqrestore(&s_msc.lock, fl);
+out:
+    s_cur = saved;
+    __atomic_store_n(&s_poll_inflight,0u,__ATOMIC_RELEASE);
+    arch_irq_restore(fl);
     return rc;
 }
 
 static int msc_blk_read(blkdev_t *dev, uint64_t lba, uint32_t count, void *buf)
-{ (void)dev; return count==0 ? 0 : msc_rw(lba, count, 0, (uint8_t *)buf); }
+{ return msc_request(dev,lba,count,0,buf,0); }
 static int msc_blk_write(blkdev_t *dev, uint64_t lba, uint32_t count, const void *buf)
-{ (void)dev; return count==0 ? 0 : msc_rw(lba, count, 1, (uint8_t *)(uintptr_t)buf); }
+{ return msc_request(dev,lba,count,1,(uint8_t *)(uintptr_t)buf,0); }
+static int msc_flush(blkdev_t *dev)
+{ return msc_request(dev,0,0,0,NULL,0x35); } /* SYNCHRONIZE CACHE(10) */
+static int msc_eject(blkdev_t *dev)
+{ return msc_request(dev,0,0,0,NULL,0x1b); }
 
 /* detect_interface_class — first Interface Descriptor's bInterfaceClass. */
 static uint8_t
@@ -2105,10 +2183,17 @@ detect_interface_class(uint8_t slot_id)
 }
 
 /* probe_usb_msc — claim a USB Bulk-Only mass-storage device, run SCSI bring-up
- * (TEST UNIT READY / INQUIRY / READ CAPACITY), register it as blkdev "usb0". */
+ * (TEST UNIT READY / INQUIRY / READ CAPACITY), register it as blkdev usbN. */
 static int
 probe_usb_msc(uint8_t slot_id, uint8_t port_num, uint8_t speed)
 {
+    unsigned index;
+    for (index = 0; index < XHCI_MSC_MAX; ++index)
+        if (!s_msc[index].slot_id && !s_msc[index].registered) break;
+    if (index == XHCI_MSC_MAX) {
+        printk("[XHCI] no free USB storage device numbers\n");
+        return 0;
+    }
     uint8_t *buf = s_hid_buf[slot_id];
     uint64_t setup;
     uint8_t cfg_val, bin=0, bout=0, bin_burst=0, bout_burst=0;
@@ -2116,9 +2201,10 @@ probe_usb_msc(uint8_t slot_id, uint8_t port_num, uint8_t speed)
     int total, off;
 
     setup = (uint64_t)0x80u|((uint64_t)0x06u<<8)|((uint64_t)0x0200u<<16)|((uint64_t)255u<<48);
-    if (issue_control_transfer(slot_id, setup, 1) < 0) return 0;
+    int got = issue_control_transfer(slot_id, setup, 1);
+    if (got < 9) return 0;
     cfg_val = buf[5];
-    total = (int)buf[2] | ((int)buf[3] << 8); if (total > 255) total = 255;
+    total = (int)buf[2] | ((int)buf[3] << 8); if (total > got) total = got;
     off = 0;
     while (off + 2 <= total) {
         uint8_t blen = buf[off], btype = buf[off+1];
@@ -2135,56 +2221,44 @@ probe_usb_msc(uint8_t slot_id, uint8_t port_num, uint8_t speed)
         }
         off += blen;
     }
-    if (!bin || !bout) { printk("[XHCI] slot %u MSC — no bulk endpoints\n", (unsigned)slot_id); return 0; }
+    if (!(bin & 15u) || !(bout & 15u)) {
+        printk("[XHCI] slot %u MSC — no bulk endpoints\n", (unsigned)slot_id);
+        return 0;
+    }
 
     setup = (uint64_t)0x00u|((uint64_t)0x09u<<8)|((uint64_t)cfg_val<<16);
-    issue_control_transfer(slot_id, setup, 0);   /* SET_CONFIGURATION */
+    if (issue_control_transfer(slot_id, setup, 0) < 0) return 0;  /* SET_CONFIGURATION */
 
-    s_msc.present=1; s_msc.slot_id=slot_id; s_msc.port_num=port_num; s_msc.speed=speed;
-    s_msc.bulk_in_addr=bin; s_msc.bulk_out_addr=bout;
-    s_msc.bulk_in_dci=(uint8_t)(2u*(bin&0x0Fu)+1u); s_msc.bulk_out_dci=(uint8_t)(2u*(bout&0x0Fu));
-    s_msc.bulk_in_mps=bin_mps; s_msc.bulk_out_mps=bout_mps;
-    s_msc.bulk_in_burst=bin_burst; s_msc.bulk_out_burst=bout_burst;
-    s_msc.lock=(spinlock_t)SPINLOCK_INIT; s_msc.tag=0;
+    usb_msc_dev_t *m = &s_msc[index];
+    *m = (usb_msc_dev_t){
+        .hc=s_cur, .slot_id=slot_id, .port_num=port_num, .speed=speed,
+        .bulk_in_dci=2u*(bin&15u)+1u, .bulk_out_dci=2u*(bout&15u),
+        .bulk_in_mps=bin_mps, .bulk_out_mps=bout_mps,
+        .bulk_in_burst=bin_burst, .bulk_out_burst=bout_burst
+    };
+    if (msc_configure_bulk(m) != 0) { printk("[XHCI] MSC configure bulk failed\n"); return 0; }
 
-    if (msc_configure_bulk() != 0) { printk("[XHCI] MSC configure bulk failed\n"); return 0; }
-    s_msc.configured = 1;
-
-    uint8_t cdb[16];
-    for (int t=0;t<4;t++){ for(int i=0;i<6;i++){ cdb[i]=0; } cdb[0]=0x00; if (msc_bbb(cdb,6,0,0)==0) break; }  /* TEST UNIT READY */
-    for (int i=0;i<6;i++){ cdb[i]=0; }
-    cdb[0]=0x12; cdb[4]=36; (void)msc_bbb(cdb,6,36,1);                       /* INQUIRY */
-    for (int i=0;i<10;i++){ cdb[i]=0; }
-    cdb[0]=0x25;                                                            /* READ CAPACITY(10) */
-    if (msc_bbb(cdb, 10, 8, 1) < 0) { printk("[XHCI] MSC READ CAPACITY failed\n"); return 0; }
-    uint8_t *cap = s_msc.data;
+    const uint8_t ready[6] = {0}, inquiry[6] = {0x12,0,0,0,36}, capacity[10] = {0x25};
+    for (int t=0; t<4; t++)
+        if (!msc_bbb(m, ready, 6, 0, 0)) break;
+    (void)msc_bbb(m, inquiry, 6, 36, 1);
+    if (msc_bbb(m, capacity, 10, 8, 1) < 0) { printk("[XHCI] MSC READ CAPACITY failed\n"); return 0; }
+    uint8_t *cap = m->data;
     uint32_t last_lba = ((uint32_t)cap[0]<<24)|((uint32_t)cap[1]<<16)|((uint32_t)cap[2]<<8)|cap[3];
     uint32_t bsz = ((uint32_t)cap[4]<<24)|((uint32_t)cap[5]<<16)|((uint32_t)cap[6]<<8)|cap[7];
-    if (bsz == 0 || bsz > 4096) bsz = 512;
-    s_msc.block_count = (uint64_t)last_lba + 1u;
-    s_msc.block_size  = bsz;
+    if ((bsz != 512 && bsz != 4096) || last_lba == UINT32_MAX) return 0;
+    m->blk = (blkdev_t){
+        .name = {'u', 's', 'b', (char)('0'+index)},
+        .block_count = (uint64_t)last_lba + 1u, .block_size = bsz, .priv = m,
+        .read = msc_blk_read, .write = msc_blk_write, .flush = msc_flush, .eject = msc_eject
+    };
+    if (!msc_connected(m) || blkdev_register(&m->blk)) return 0;
+    m->registered = 1;
 
-    s_msc.blk.name[0]='u'; s_msc.blk.name[1]='s'; s_msc.blk.name[2]='b';
-    s_msc.blk.name[3]='0'; s_msc.blk.name[4]='\0';
-    s_msc.blk.block_count = s_msc.block_count;
-    s_msc.blk.block_size  = bsz;
-    s_msc.blk.lba_offset  = 0;
-    s_msc.blk.read  = msc_blk_read;
-    s_msc.blk.write = msc_blk_write;
-    s_msc.blk.priv  = NULL;
-    blkdev_register(&s_msc.blk);
-    s_msc.registered = 1;
-
-    /* Sustained read + write both work (verified: 300-sector read sweep and a
-     * 120-sector write/readback round-trip, each crossing many transfer-ring
-     * wraps). The earlier post-wrap stall was a transfer-ring Link TRB stamped
-     * with the post-flip cycle bit (fixed in msc_bulk_one / issue_control_transfer):
-     * the endpoint hit a cycle mismatch at the link and halted as if the ring
-     * were empty. usb0 is registered and gpt_scan("usb0") runs, but usb0 is
-     * intentionally NOT in the root-mount fallback — removable media must never
-     * silently hijack boot; an Aegis-partitioned stick surfaces as usb0pN. */
-    printk("[XHCI] usb-storage usb0 %u sectors (%u-byte blocks)\n",
-           (unsigned)s_msc.block_count, (unsigned)bsz);
+    /* Boot scans the GPT after controller initialization. A hot insertion
+     * can be scanned from process context by the administrator. */
+    printk("[XHCI] usb-storage %s %u sectors (%u-byte blocks) generation=%lu\n",
+           m->blk.name, (unsigned)m->blk.block_count, (unsigned)bsz, m->blk.generation);
     return 1;
 }
 
@@ -2285,6 +2359,7 @@ probe_usb_ethernet(uint8_t slot_id, uint8_t port_num, uint8_t speed)
                (unsigned)buf[3], (unsigned)buf[4], (unsigned)buf[5]);
     }
 
+    __atomic_store_n(&s_eth.carrier, NET_LINK_UNKNOWN, __ATOMIC_RELEASE);
     s_eth.present       = 1;
     s_eth.hc            = s_cur;
     s_eth.slot_id       = slot_id;
@@ -2415,6 +2490,7 @@ probe_usb_ethernet(uint8_t slot_id, uint8_t port_num, uint8_t speed)
             s_eth.nd.mtu  = 1500;
             s_eth.nd.send = usb_eth_send;
             s_eth.nd.poll = usb_eth_poll;
+            s_eth.nd.link_state = usb_eth_link_state;
             s_eth.nd.priv = &s_eth;
             if (netdev_register(&s_eth.nd) == 0) {
                 s_eth.registered = 1;
@@ -2458,6 +2534,21 @@ static inline uint32_t
 portsc_rmw_mask(uint32_t portsc)
 {
     return portsc & ~(XHCI_PORTSC_RW1C_MASK | XHCI_PORTSC_PED);
+}
+
+/* Includes failed probes: they may already have installed DMA rings. */
+static void remove_slot(uint8_t slot)
+{
+    usb_msc_dev_t *m = msc_for_slot(slot);
+    if (m && m->registered) blkdev_disconnect(&m->blk);
+    if (s_eth.hc == s_cur && s_eth.slot_id == slot) {
+        s_eth.present = s_eth.configured = s_eth.tx_inflight = 0;
+        __atomic_store_n(&s_eth.carrier, NET_LINK_DOWN, __ATOMIC_RELEASE);
+    }
+    s_hid_slots[slot] = 0;
+    if (!issue_disable_slot(slot)) return; /* retain all potentially live DMA pages */
+    if (m) msc_free_transport(m);
+    free_slot_pages(slot);
 }
 
 /* enumerate_port — detect device on one port (1-based), reset it, run
@@ -2510,6 +2601,12 @@ enumerate_port(uint32_t port_num)
     portsc = *portsc_reg;
     if (!(portsc & XHCI_PORTSC_CCS))
         return;
+
+    /* This enumeration consumes the initial connect (including the boot
+     * scan, which runs before the PSC handler). Later changes belong to
+     * a different lifetime and must remain latched for msc_connected. */
+    if (portsc & XHCI_PORTSC_CSC)
+        *portsc_reg = portsc_rmw_mask(portsc) | XHCI_PORTSC_CSC;
 
     /* Reset the port. A USB2 port needs a hot reset (PORTSC.PR). A USB3
      * (SuperSpeed) port is different: the controller link-trains it to
@@ -2656,9 +2753,9 @@ enumerate_port(uint32_t port_num)
             /* Not HID — hand off to the USB-ethernet probe, which configures
              * its OWN bulk endpoints. The HID interrupt EP is never installed. */
             if (port_num <= XHCI_MAX_PORTS) s_enum_stage[port_num] = XHCI_ENUM_PROBED;
-            if (detect_interface_class(slot_id) == 0x08u)   /* USB mass storage */
-                probe_usb_msc(slot_id, (uint8_t)port_num, speed);
-            else
+            if (detect_interface_class(slot_id) == 0x08u) { /* USB mass storage */
+                if (!probe_usb_msc(slot_id, (uint8_t)port_num, speed)) goto enum_fail;
+            } else
                 probe_usb_ethernet(slot_id, (uint8_t)port_num, speed);
             return;
         }
@@ -2712,8 +2809,7 @@ enumerate_port(uint32_t port_num)
     return;
 
 enum_fail:
-    issue_disable_slot(slot_id);
-    free_slot_pages(slot_id);
+    remove_slot(slot_id);
 }
 
 /* -------------------------------------------------------------------------
@@ -2773,8 +2869,8 @@ xhci_init(void)
             if (rc > 0) s_hdiag_adopted = (int8_t)s_hdiag_count;
             s_hdiag_count++;
         }
-        if (rc > 0) {
-            pr_dbg("[XHCI] controller #%u has connected device(s) — adopting\n",
+        if (rc > 0 || (rc == 0 && n_xhci == s_hdiag_total)) {
+            pr_dbg("[XHCI] controller #%u ready — adopting\n",
                    (unsigned)n_xhci);
             /* This PCI-scan path (x86) adopts a single controller into s_hc[0]
              * (s_cur's default); mark one controller live so xhci_poll iterates
@@ -2801,7 +2897,7 @@ xhci_init(void)
             s_cmd_cycle   = 1;
             __builtin_memset(s_port_is_usb2, 0, sizeof(s_port_is_usb2));
             __builtin_memset(s_port_is_usb3, 0, sizeof(s_port_is_usb3));
-            __builtin_memset(s_pending_enum, 0, sizeof(s_pending_enum));
+            __builtin_memset(s_port_changed, 0, sizeof(s_port_changed));
             continue;
         }
         printk("[XHCI] controller #%u init failed, trying next\n",
@@ -2836,7 +2932,7 @@ xhci_init_at(uint64_t bar0_phys)
     pr_dbg("[XHCI] init_at 0x%lx (hc%u) -> rc=%d\n",
            bar0_phys, (unsigned)s_hc_count, rc);
     /* Keep any controller that initialised (rc 0=empty or 1=has device) so
-     * xhci_poll iterates it; the per-controller `active` guard skips empties.
+     * xhci_poll can detect subsequent connections on either controller.
      * rc<0 means the controller is broken — leave the slot for reuse. */
     if (rc >= 0)
         s_hc_count++;
@@ -3158,10 +3254,8 @@ xhci_init_one(const pcie_device_t *dev)
             connected_ports++;
     }
     pr_dbg("[XHCI] %u port(s) have CCS=1\n", (unsigned)connected_ports);
-    if (connected_ports == 0) {
-        /* No devices on this controller — caller will try the next. */
-        return 0;
-    }
+    /* Keep an empty controller ready for hotplug, but return 0 so the
+     * PCI path can still prefer a later controller with a boot keyboard. */
 
     /* Enumerate every port that has a connected device. We try ALL
      * ports — even ones marked USB 3.x — because:
@@ -3176,220 +3270,105 @@ xhci_init_one(const pcie_device_t *dev)
 
     printk("[XHCI] OK: %u ports, %u slots\n",
            (unsigned)s_max_ports, (unsigned)s_max_slots);
-    return 1;
+    return connected_ports != 0;
 }
 
 /* -------------------------------------------------------------------------
  * xhci_poll — called from PIT ISR at 100 Hz
  * ---------------------------------------------------------------------- */
 
-/* Single-flight guard for xhci_poll.
- *
- * poll.c's comment already ASSERTS this exists ("xhci_poll takes its own
- * single-flight trylock") — it did not; that comment documented a change that
- * was reverted. Meanwhile gicv2_cpu_init enables the banked timer PPI on EVERY
- * core, and timer_irq calls poll_sources_run() unconditionally, so on native
- * Pi 5 this function runs on all four cores at 100 Hz. (x86 is deliberately the
- * opposite: pit.c says "Must NOT run concurrently".)
- *
- * Concurrency here is not merely dropped input. s_cur is a plain global written
- * inside the loop below, and EVERY s_* name is a macro for s_cur->…, so a core
- * reassigning it while another is mid-enumerate_port — which busy-waits 140 ms
- * and can spin a second more — makes the first write s_dcbaa[slot] /
- * s_dev_ctx[slot] / s_xfer_ring_phys[slot] into the OTHER controller's tables,
- * publishing a device-context physical address into a DCBAA that the second
- * controller is actively DMA-reading. The non-atomic s_evt_dequeue++ /
- * s_evt_cycle ^= 1 also let two cores dispatch the same TRB and desync the
- * cycle bit, after which stale ring entries read as live events.
- *
- * A trylock (not a spinlock) because this runs from the timer ISR: a core that
- * loses simply skips this tick, which is exactly right — the work is polling
- * and the next tick is 10 ms away. Blocking would serialise four cores behind
- * an enumerate_port that can hold the ring for over a second.
- *
- * Process-context USB Ethernet TX uses its recorded controller directly; this
- * guard serializes the remaining selector-based ISR work. */
-static volatile uint32_t s_poll_inflight;
+/* No synchronous requests here: this can run from inside a command,
+ * control or storage transfer wait as well as from the timer. */
+static void dispatch_transfer(uint32_t ctrl, uint32_t status)
+{
+    uint8_t slot = (uint8_t)(ctrl >> 24);
+    uint8_t ep_id = (uint8_t)((ctrl >> 16) & 0x1fu);
+    uint32_t residual = status & 0xffffffu;
+    if (slot && slot < XHCI_MAX_SLOTS && s_hid_slots[slot] &&
+        ep_id == XHCI_EP1_IN_DCI && s_hid_buf[slot]) {
+        /* The buffer is reused; never parse the tail of a short report. */
+        uint32_t got = residual >= 8u ? 0u : 8u - residual;
+        if (got && s_hid_slot_type[slot] == USB_DEV_KBD)
+            usb_hid_process_report(s_hid_buf[slot], got);
+        else if (got && s_hid_slot_type[slot] == USB_DEV_MOUSE)
+            usb_mouse_process_report(s_hid_buf[slot], got);
+        xhci_schedule_interrupt_in(slot, XHCI_EP1_IN_DCI, s_hid_buf_phys[slot], 8u);
+    }
+
+    if (!s_eth.present || s_eth.hc != s_cur || !s_eth.configured || slot != s_eth.slot_id)
+        return;
+    if (ep_id == s_eth.bulk_in_dci) {
+        uint32_t rxlen = s_eth.rx_buf_len > residual ? s_eth.rx_buf_len - residual : 0u;
+        xhci_eth_rx_complete(rxlen);
+        xhci_eth_submit_rx();
+    } else if (ep_id == s_eth.bulk_out_dci) {
+        s_eth.tx_inflight = 0;
+        s_eth.tx_done++;
+    } else if (s_eth.int_dci && ep_id == s_eth.int_dci) {
+        /* Record the link status only. A control transfer to reset the
+         * link would re-enter the event ring drain. */
+        uint32_t cc = status >> 24;
+        if ((cc == 1 || cc == 13) && residual + 8u <= s_eth.int_mps) {
+            s_eth.int_count++;
+            s_eth.intdata1 = le32(s_eth.int_buf);
+            s_eth.intdata2 = le32(s_eth.int_buf + 4);
+            s_eth.link_up_intr = s_eth.link_up = !!(s_eth.intdata1 & (1u << 16));
+            __atomic_store_n(&s_eth.carrier, s_eth.link_up_intr ? NET_LINK_UP : NET_LINK_DOWN,
+                             __ATOMIC_RELEASE);
+        }
+        xhci_eth_submit_int();
+    }
+}
+
+static void poll_ports(void)
+{
+    /* Also sample current storage ports, even if the controller coalesced
+     * the notification. CSC with CCS still set is a new device lifetime. */
+    for (unsigned i = 0; i < XHCI_MSC_MAX; ++i) {
+        usb_msc_dev_t *m = &s_msc[i];
+        if (m->hc == s_cur && m->slot_id) s_port_changed[m->port_num] = 1;
+    }
+    uint8_t disconnect[XHCI_MAX_PORTS+1] = {0};
+    uint8_t connect[XHCI_MAX_PORTS+1] = {0};
+    for (unsigned p = 1; p <= s_max_ports && p <= XHCI_MAX_PORTS; ++p) {
+        if (!s_port_changed[p]) continue;
+        s_port_changed[p] = 0;
+        uint32_t off = 0x400u + (p-1u)*16u;
+        uint32_t status = op_read32(off);
+        uint32_t changes = status & XHCI_PORTSC_RW1C_MASK;
+        /* Acknowledge only observed bits. Never clear a racing CSC. */
+        if (changes) op_write32(off, portsc_rmw_mask(status) | changes);
+        if ((changes & XHCI_PORTSC_CSC) || !(status & XHCI_PORTSC_CCS)) {
+            disconnect[p] = 1;
+            connect[p] = !!(status & XHCI_PORTSC_CCS);
+        }
+    }
+
+    /* Disable Slot and enumeration consume their own completions. Defer
+     * both until after the drain; new PSCs stay pending for the next tick. */
+    for (uint8_t s = 1; s < XHCI_MAX_SLOTS; ++s)
+        if (disconnect[s_slot_port[s]]) remove_slot(s);
+    msc_retire_disconnected();
+    for (unsigned p = 1; p <= s_max_ports && p <= XHCI_MAX_PORTS; ++p)
+        if (connect[p]) enumerate_port(p);
+}
 
 void
 xhci_poll(void)
 {
-    volatile xhci_trb_t *trb;
-
+    /* Single-flight across all CPUs and synchronous storage requests:
+     * s_cur selects the controller for every queue, slot and MMIO access.
+     * Timer interrupts (on every Pi core) skip a tick rather than spin. */
     if (__atomic_exchange_n(&s_poll_inflight, 1u, __ATOMIC_ACQUIRE))
-        return;                 /* another core is already servicing */
+        return;
 
-    /* Service EVERY brought-up controller. RP1 has two independent xHCIs, so
-     * the keyboard and mouse can live on different ones; s_cur redirects all
-     * the s_* state at the controller being serviced this iteration. */
     for (uint32_t hc = 0; hc < s_hc_count; hc++) {
-    s_cur = &s_hc[hc];
-
-    if (!s_xhci_active)
-        continue;
-    /* USB mass storage drives the event ring synchronously (CBW/data/CSW). While
-     * it does, the ISR must NOT consume the shared event ring or it desyncs the
-     * cycle bit out from under the MSC poll. */
-    if (s_msc_busy)
-        continue;
-
-    trb = &s_evt_ring[s_evt_dequeue];
-
-    /* SAFETY: trb is a volatile pointer into a kva-mapped page; the hardware
-     * writes the cycle bit when a TRB is posted.  Volatile prevents the
-     * compiler from hoisting the load out of the while loop. */
-    while ((trb->control & 1u) == (uint32_t)s_evt_cycle) {
-        uint32_t ctrl     = trb->control;
-        uint32_t trb_type = (ctrl >> 10) & 0x3Fu;
-        uint8_t  slot     = (uint8_t)((ctrl >> 24) & 0xFFu);
-
-        if (trb_type == XHCI_TRB_TRANSFER_EVENT &&
-            slot > 0 && slot < XHCI_MAX_SLOTS && s_hid_slots[slot]) {
-            /* NOTE: no per-report printk here. This fires on EVERY HID transfer
-             * event — every keystroke and every mouse-motion report. A moving
-             * USB mouse emits ~125 reports/sec; each printk is a synchronous
-             * ~200-byte serial write (~17 ms @ 115200), so the dump used to flood
-             * COM1 and bog the whole system down on real hardware whenever a
-             * mouse moved. Per-report diagnostics belong behind a debug flag, not
-             * unconditionally on the hot input path. */
-            if (!s_hid_buf[slot]) goto next_trb;  /* alloc failure guard */
-            /* Actual bytes transferred = requested - residual. The Transfer
-             * Event's status low 24 bits carry the residual, and this used to
-             * pass a hardcoded 8: a short report (fewer than 8 bytes moved)
-             * then had the TAIL OF THE PREVIOUS REPORT parsed as live key or
-             * button state, because the buffer is reused and never cleared.
-             * Stuck/duplicated keys are exactly that shape. Clamp defensively —
-             * a device may report a residual larger than the request. */
-            uint32_t resid  = (uint32_t)(trb->status & 0x00FFFFFFu);
-            uint32_t got    = (resid >= 8u) ? 0u : (8u - resid);
-            if (got == 0) goto rearm_hid;    /* nothing transferred */
-            if (s_hid_slot_type[slot] == USB_DEV_KBD)
-                usb_hid_process_report(s_hid_buf[slot], got);
-            else if (s_hid_slot_type[slot] == USB_DEV_MOUSE)
-                usb_mouse_process_report(s_hid_buf[slot], got);
-rearm_hid:;
-            /* Re-arm: schedule the next interrupt IN */
-            xhci_schedule_interrupt_in(slot, XHCI_EP1_IN_DCI,
-                                       s_hid_buf_phys[slot], 8u);
-        }
-
-        /* USB ethernet bulk completion: route by Endpoint ID (control[20:16]). */
-        if (trb_type == XHCI_TRB_TRANSFER_EVENT && s_eth.present &&
-            s_eth.hc == s_cur &&
-            s_eth.configured && slot == s_eth.slot_id) {
-            uint8_t  ep_id    = (uint8_t)((ctrl >> 16) & 0x1Fu);
-            uint32_t residual = trb->status & 0xFFFFFFu;
-            if (ep_id == s_eth.bulk_in_dci) {
-                uint32_t rxlen = (s_eth.rx_buf_len > residual)
-                               ? s_eth.rx_buf_len - residual : 0u;
-                xhci_eth_rx_complete(rxlen);
-                xhci_eth_submit_rx();           /* re-arm RX */
-            } else if (ep_id == s_eth.bulk_out_dci) {
-                s_eth.tx_inflight = 0;          /* TX slot free */
-                s_eth.tx_done++;
-            } else if (s_eth.int_dci && ep_id == s_eth.int_dci) {
-                /* Link-status report (mainline ax88179_status): intdata1 bit 16
-                 * = AX_INT_PPLS_LINK. On a 0→1 transition, force the MAC to a
-                 * gigabit-full-duplex medium so RX flows even though MDIO is
-                 * dead on this UA2 silicon. */
-                uint32_t d1 = le32(s_eth.int_buf);
-                uint8_t  up = (d1 & (1u << 16)) ? 1u : 0u;
-                s_eth.int_count++;
-                s_eth.intdata1 = d1;
-                s_eth.intdata2 = le32(s_eth.int_buf + 4);
-                /* Just record link state — a plain flag write, ISR-safe. RX is
-                 * fully configured at probe time (gigabit MEDIUM=0x013B + RX_CTL
-                 * START + gig-SS bulkin), so we do NOT issue any control transfer
-                 * (link_reset) here: those would re-enter the event-ring drain
-                 * (poll advances s_evt_dequeue) AND fail from ISR context. */
-                s_eth.link_up_intr = up;
-                s_eth.link_up = up;
-                xhci_eth_submit_int();          /* re-arm */
-            }
-        }
-
-        if (trb_type == XHCI_TRB_PORT_STATUS_CHG) {
-            /* Port ID is in bits [31:24] of param (low dword).
-             * xHCI spec §6.4.2.3: Port Status Change Event TRB
-             * param[31:24] = Port ID (1-based). */
-            uint8_t port_id = (uint8_t)((trb->param >> 24) & 0xFFu);
-            if (port_id >= 1 && port_id <= s_max_ports &&
-                port_id <= XHCI_MAX_PORTS) {
-                volatile uint32_t *portsc_reg =
-                    (volatile uint32_t *)((volatile uint8_t *)s_op + 0x400u +
-                                          (port_id - 1u) * 16u);
-                uint32_t portsc = *portsc_reg;
-
-                /* Clear ALL latched RW1C change bits at once. We're not
-                 * acting on most of them (PEC/WRC/OCC/PLC/CEC) but
-                 * leaving them latched would re-fire PSC events forever.
-                 * Use a clean RW1C value: keep non-RW1C state, set ALL
-                 * change bits to 1 to clear them. */
-                *portsc_reg = portsc_rmw_mask(portsc) | XHCI_PORTSC_RW1C_MASK;
-
-                if (portsc & XHCI_PORTSC_CSC) {
-                    if (portsc & XHCI_PORTSC_CCS) {
-                        /* Device connected — DEFER enumeration to after
-                         * the event ring drain to avoid the re-entrancy
-                         * bug where poll_cmd_completion (called inside
-                         * enumerate_port) corrupts s_evt_dequeue. */
-                        s_pending_enum[port_id] = 1;
-                    } else {
-                        /* Device disconnected — issue Disable Slot to
-                         * release controller resources, then free the
-                         * driver-side slot. */
-                        uint32_t s;
-                        for (s = 1; s < XHCI_MAX_SLOTS; s++) {
-                            if (s_slot_port[s] == port_id) {
-                                pr_dbg("[XHCI] port %u disconnect, freeing slot %u\n",
-                                       (unsigned)port_id, (unsigned)s);
-                                issue_disable_slot((uint8_t)s);
-                                if (s_eth.hc == s_cur && s_eth.slot_id == s) {
-                                    s_eth.present = 0;
-                                    s_eth.configured = 0;
-                                    s_eth.tx_inflight = 0;
-                                }
-                                if (s_msc.slot_id == s) {
-                                    s_msc.present = 0;
-                                    s_msc.configured = 0;
-                                }
-                                free_slot_pages((uint8_t)s);
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        next_trb:
-        s_evt_dequeue++;
-        if (s_evt_dequeue >= XHCI_EVT_RING_SIZE) {
-            s_evt_dequeue = 0;
-            s_evt_cycle  ^= 1;
-        }
-        update_erdp();
-
-        trb = &s_evt_ring[s_evt_dequeue];
+        s_cur = &s_hc[hc];
+        if (!s_xhci_active) continue;
+        xhci_trb_t event;
+        while (next_event(&event)) { }
+        poll_ports();
     }
-
-    /* Now that the outer event ring drain is complete, process any
-     * pending hot-enumerate requests. enumerate_port internally calls
-     * poll_cmd_completion which advances s_evt_dequeue / s_evt_cycle —
-     * doing this OUTSIDE the outer while loop avoids the re-entrancy
-     * corruption that breaks both initial enumeration and hotplug. */
-    {
-        uint32_t p;
-        for (p = 1; p <= s_max_ports && p <= XHCI_MAX_PORTS; p++) {
-            if (s_pending_enum[p]) {
-                s_pending_enum[p] = 0;
-                enumerate_port(p);
-            }
-        }
-    }
-
-    }   /* end for (hc) — service the next controller */
-
     __atomic_store_n(&s_poll_inflight, 0u, __ATOMIC_RELEASE);
 }
 

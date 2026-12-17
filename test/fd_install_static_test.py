@@ -24,6 +24,7 @@ def body(source: str, name: str) -> str:
 
 
 for path, function in (
+    ("kernel/syscall/sys_disk.c", "layout_open"),
     ("kernel/fs/eventfd.c", "sys_eventfd2"),
     ("kernel/fs/memfd.c", "memfd_open_fd"),
     ("kernel/net/epoll.c", "epoll_open_fd"),

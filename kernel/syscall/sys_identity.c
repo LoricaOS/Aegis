@@ -1,5 +1,6 @@
 /* sys_identity.c — Identity, info, session, and resource syscalls */
 #include "sys_impl.h"
+#include "mount.h"
 #include "fs_ops.h"
 #include "sched.h"
 #include "proc.h"
@@ -7,7 +8,7 @@
 #include "ext2.h"
 #include "printk.h"
 #include "acpi.h"
-#include "nvme.h"
+#include "blkdev.h"
 #ifdef __x86_64__
 #include "thermal.h"
 #endif
@@ -400,13 +401,17 @@ sys_reboot(uint64_t cmd)
            (unsigned)g_bc_kernel, (unsigned)g_bc_user, (unsigned)g_bc_full);
 #endif
 
+    if (cmd == 0 || cmd == 1) {
+        /* A clean marker must never overtake dirty data. Give callers a
+         * chance to retry instead of resetting after a failed barrier. */
+        irqflags_t fl = g_rootfs->lock();
+        int failed = sys_sync() != 0 || mount_sync_disks(1) ||
+                     g_rootfs->mark_clean() || blkdev_flush_all();
+        g_rootfs->unlock(fl);
+        if (failed) return SYS_ERR(EIO);
+    }
     if (cmd == 0) {
-        /* Power off.  Flush fs + the drive's volatile write cache first —
-         * raw callers (no vigil teardown) must not lose dirty data. */
-        g_rootfs->sync();
-        g_rootfs->mark_clean();     /* orderly shutdown → next mount won't warn dirty */
 #ifdef __x86_64__
-        nvme_flush();
         acpi_do_poweroff();
 #else
         arch_debug_exit(0);    /* QEMU virt: write to power device */
@@ -415,11 +420,6 @@ sys_reboot(uint64_t cmd)
         for (;;) arch_halt();
     } else if (cmd == 1) {
         /* Reboot */
-        g_rootfs->sync();
-        g_rootfs->mark_clean();     /* orderly shutdown → next mount won't warn dirty */
-#ifdef __x86_64__
-        nvme_flush();          /* commit volatile write cache before reset */
-#endif
         printk("[AEGIS] Rebooting...\n");
 #ifdef __x86_64__
         /* 8042 keyboard-controller pulse reset (QEMU / legacy firmware). */

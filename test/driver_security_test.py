@@ -58,6 +58,7 @@ static volatile uint8_t *s_rb_stts=(volatile uint8_t *)&rx_closed;
 static uint8_t s_rx_copy[4096],input[4096];
 static const uint8_t *rx_at(uint16_t i) { (void)i; return input; }
 static void rx_restock(uint16_t i) { (void)i; }
+static void wifi_rx_loss(const uint8_t *r) { (void)r; } /* no management frames */
 '''
 a = TEXT.index("#define AX_DMA_SLOT_SIZE")
 b = TEXT.index("static uint8_t s_tx_resp_ver, s_ba_notif_ver;") + len("static uint8_t s_tx_resp_ver, s_ba_notif_ver;")
@@ -73,7 +74,7 @@ static void *dma_alloc(uint64_t bytes,uint64_t *phys) {
     void *p=kva_alloc_pages_low((bytes+4095)/4096);*phys=(uintptr_t)p;return p;
 }
 '''
-for name in ("rd_le16", "rd_le32", "wr_le32b", "mcopy", "dma_slots_init", "set_tfd_tb",
+for name in ("rd_le16", "rd_le32", "wr_le32b", "mcopy", "dma_slots_init", "set_tfd_tb", "secure_wipe",
              "tx_reclaim_locked", "tx_complete", "rx_take", "send_cmd", "send_frame", "alloc_tx_queue"):
     C += function(name)
 # Exercise the production association builder without emulating a radio/auth flow.

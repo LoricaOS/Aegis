@@ -68,8 +68,10 @@
 #define EINVAL          22   /* Invalid argument                   (~54) */
 #define EMFILE          24   /* Too many open files                (~10) */
 #define ENOTTY          25   /* Inappropriate ioctl for device      (~8) */
+#define EFBIG           27   /* File too large */
 #define ENOSPC          28   /* No space left on device             (~1) */
 #define ESPIPE          29   /* Illegal seek                        (~1) */
+#define EROFS           30   /* Read-only file system */
 #define EPIPE           32   /* Broken pipe                         (~1) */
 #define ERANGE          34   /* Result too large                         */
 #define ENAMETOOLONG    36   /* File name too long                  (~6) */
@@ -93,6 +95,7 @@
 #define EHOSTUNREACH   113   /* No route to host                         */
 #define EALREADY       114   /* Operation already in progress       (~1) */
 #define EINPROGRESS    115   /* Operation now in progress           (~1) */
+#define EUCLEAN        117   /* Filesystem needs recovery or checking */
 
 /* Aegis-internal name for "no matching capability". Returned from cap_check /
  * cap_grant as -ENOCAP internally and bubbled up to userspace via the ~27

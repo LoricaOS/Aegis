@@ -192,6 +192,9 @@ void signal_send_pid(uint32_t pid, int signum);
  * lock-acquiring variants.  Used by sched_exit to signal SIGCHLD
  * to the parent while still holding sched_lock. */
 void signal_send_pid_locked(uint32_t pid, int signum);
+/* Caller already selected a live task under sched_lock. */
+struct aegis_task_t;
+void signal_enqueue_locked(struct aegis_task_t *task, int signum);
 
 /* Send signal to all processes in a process group. */
 void signal_send_pgrp(uint32_t pgid, int signum);

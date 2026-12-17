@@ -27,15 +27,16 @@ alone (a prerequisite for LoricaOS self-hosting).
 make                     # build/aegis.elf  (x86-64)
 make iso                 # build/aegis.iso  (kernel-only, bootable via Limine)
 make test                # boot the kernel alone; expect the "no init found" panic
-make version             # print the version (from the VERSION file)
+make version             # print the kernel version, including any prerelease suffix
 make clean
 
 make -f Makefile.arm64        # the aarch64 aegis.elf (QEMU virt / UEFI)
 make -f Makefile.pi5native    # the firmware-direct image for a real Raspberry Pi 5
 ```
 
-The version is the single value in `VERSION` — stamped into the kernel, not
-derived from git, so builds are reproducible anywhere.
+The build stamps `VERSION` and, when present, `-` followed by `PRERELEASE`
+into the kernel. No Git metadata is needed. Use a clean build when switching
+between prerelease and stable source trees.
 
 ## Scheduler
 
@@ -45,9 +46,21 @@ last CPU for cache locality. The previous round-robin scheduler remains
 available for comparison and recovery with the `sched=rr` kernel command-line
 option; the active policy is reported by `/proc/scheduler`.
 
+## Supervised logins
+
+An OS can put a console or desktop login in a [kernel-owned lifetime](docs/design/login-scopes.md).
+This restriction follows work across exec and adoption by init. It is not a
+POSIX session or an authentication grant. Ordinary boot services are unaffected.
+
 ## Releases
 
-Each tagged version publishes a stripped `aegis.elf`. An OS targeting Aegis
+**`v2.0.0-alpha.1` is a source snapshot, not a released kernel.** It
+captures the development line based on `92393b6`, not the later audit
+commits `871e996` and `f15ab03` on `main`. Integrate and retest those
+changes before distribution. Do not use the alpha for production systems.
+The source tag joins the numeric `VERSION` and the `PRERELEASE` suffix.
+
+Stable version tags publish a stripped `aegis.elf`. An OS targeting Aegis
 fetches the kernel image for the version it wants; kernel and OS versions are
 independent by design.
 
@@ -59,5 +72,5 @@ independent by design.
 - `kernel/core`, `kernel/mm`, `kernel/sched`, `kernel/proc`, `kernel/signal`
 - `kernel/cap` — capability subsystem (plain C; migrated from an earlier `no_std` Rust core)
 - `kernel/syscall` — POSIX-ish syscall dispatch
-- `kernel/fs` — VFS, ext2, ramfs, procfs, initrd, pipes, memfd
+- `kernel/fs` — VFS, [ext2 and disk mounts](docs/storage.md), ramfs, procfs, initrd, pipes, memfd
 - `kernel/tty`, `kernel/drivers`, `kernel/net`

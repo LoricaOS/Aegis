@@ -242,10 +242,10 @@ UDP = COMMON + r'''
 #define UDP_BINDINGS_MAX 8
 #define SOCK_TYPE_DGRAM 2
 #define SOCK_NONE UINT32_MAX
-typedef struct { unsigned type; uint16_t local_port; } sock_t;
+typedef struct { unsigned type; uint16_t local_port; uint8_t bound_if; } sock_t;
 static sock_t socks[4];
 static sock_t *sock_get(unsigned i) { return i<4 ? &socks[i] : NULL; }
-typedef struct { uint16_t port; uint32_t sock_id; } udp_binding_t;
+typedef struct { uint16_t port; uint8_t bound_if; uint32_t sock_id; } udp_binding_t;
 static udp_binding_t s_udp[UDP_BINDINGS_MAX];
 static spinlock_t udp_lock;
 '''+function("kernel/net/udp.c","udp_bind")+function("kernel/net/udp.c","udp_unbind")+r'''
@@ -258,6 +258,13 @@ int main(void) {
     assert(udp_bind(6000,2)==0); udp_unbind(6000,0);
     assert(udp_bind(6000,3)<0);
     udp_unbind(5000,0); assert(udp_bind(5000,1)==0);
+    socks[0].bound_if=1; socks[3].bound_if=2;
+    assert(!udp_bind(68,0) && !udp_bind(68,3));
+    udp_unbind(5000,1);
+    assert(udp_bind(68,1)<0);
+    socks[1].bound_if=1;
+    assert(udp_bind(68,1)<0);
+    udp_unbind(68,0); assert(!udp_bind(68,1));
     assert(!held); puts("UDP failed bind, rebind and identity-checked unbind: ok");
 }
 '''

@@ -68,7 +68,7 @@ typedef struct {
     /* read — copy up to len bytes starting at off into buf (kernel buffer).
      * Returns bytes copied (0 = EOF, negative = error). */
     int (*read)(void *priv, void *buf, uint64_t off, uint64_t len);
-    /* write — copy len bytes from user-space buf to device.
+    /* write — copy len bytes from a staged kernel buffer to device.
      * Returns bytes written, or negative errno. NULL = not writable. */
     int (*write)(void *priv, const void *buf, uint64_t len);
     /* close — release any driver-side resources for this file. */
@@ -112,6 +112,11 @@ typedef struct {
      * seekable (e.g. `as` seeks around a freshly-created .o to lay out the ELF),
      * whereas a size-0 stream is not. */
     int seekable;
+    /* Position-aware files serialize append and update *pos under their
+     * own volume lock. Unlike a stream, they also support pwrite. */
+    int (*write_at)(void *priv, const void *buf, uint32_t len, uint64_t *pos, int append);
+    int (*chmod)(void *priv, uint16_t mode);
+    int (*sync)(void *priv);
 } vfs_ops_t;
 
 /* Open file descriptor. Stored in fd_table_t.fds[].
@@ -150,6 +155,8 @@ _Static_assert(sizeof(vfs_file_t) == 56, "vfs_file_t must be 56 bytes");
 
 /* Account database mutation requires a current admin session after transfer. */
 #define VFS_KF_ACCOUNT_DB 0x8U
+/* This descriptor must never be treated as a root executable or interpreter. */
+#define VFS_KF_NOEXEC 0x10U
 
 /* O_NONBLOCK flag value (Linux x86-64).  Stored in vfs_file_t.flags by
  * fcntl(F_SETFL).  sys_read sets vfs_read_nonblock before calling a VFS
@@ -217,9 +224,8 @@ int vfs_openat_ext2(uint32_t start_ino, uint32_t root_ino, const char *path,
                     int flags, vfs_file_t *out, int has_install,
                     int starts_protected);
 
-/* vfs_ramfs_unlink / vfs_ramfs_rename — route /tmp and /run (ramfs) paths to
- * the ramfs delete/rename. Return 1 and set *out_rc if the path(s) are on a
- * ramfs mount; return 0 if the caller should fall through to ext2. */
+/* Route mutations on built-in ramfs and dynamic volumes. Return 1 with
+ * *out_rc when handled, 0 only for paths belonging to the root backend. */
 int vfs_ramfs_unlink(const char *path, int *out_rc);
 int vfs_ramfs_rename(const char *oldp, const char *newp, int *out_rc);
 int vfs_ramfs_mkdir(const char *path, uint16_t mode, int *out_rc);

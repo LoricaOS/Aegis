@@ -71,11 +71,11 @@ typedef struct aegis_task_t {
      * bytes are touched by FXSAVE/FXRSTOR; the rest is harmless slack. */
     __attribute__((aligned(64))) uint8_t fpu_state[1024];
 #endif
-    uint8_t             *stack_base;       /* bottom of kva-allocated stack (freed on exit via kva_free_pages) */
+    uint8_t             *stack_base;       /* usable base above guard; release with kva_free_stack */
     uint64_t             kernel_stack_top; /* RSP0 value: kernel stack top for this task */
     uint32_t             tid;              /* task ID */
     uint8_t              is_user;          /* 1 = user process (aegis_process_t), 0 = kernel task */
-    uint64_t             stack_pages;      /* kva pages allocated for this task's kernel stack */
+    uint64_t             stack_pages;      /* usable pages, excluding the guard */
     uint32_t             state;        /* TASK_RUNNING=0 TASK_BLOCKED=1 TASK_ZOMBIE=2 */
     uint32_t             wake_pending; /* lost-wakeup guard. Set by sched_wake when a wake
                                         * lands in the window after a consumer has registered

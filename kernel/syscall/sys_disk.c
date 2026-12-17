@@ -8,6 +8,13 @@
 #include "cap.h"
 #include "blkdev.h"
 #include "gpt.h"
+#include "fd_table.h"
+#include "../lib/refcount.h"
+#ifdef CONFIG_FS_EXT2
+#include "mount.h"
+#include "journal.h"
+#include "cryptroot.h"
+#endif
 #include "fb.h"
 #include "virtio_gpu.h"
 #include "kva.h"
@@ -41,20 +48,184 @@ sys_blkdev_list(uint64_t arg1, uint64_t arg2)
     uint64_t max_entries = arg2 / sizeof(blkdev_info_t);
     int i;
     for (i = 0; i < count && (uint64_t)i < max_entries; i++) {
-        blkdev_t *d = blkdev_get_index(i);
-        if (!d) break;
+        blkdev_snapshot_t d;
+        if (!blkdev_snapshot(i, &d)) break;
         blkdev_info_t info;
         __builtin_memset(&info, 0, sizeof(info));
         /* Copy name */
         int j;
-        for (j = 0; j < 15 && d->name[j]; j++)
-            info.name[j] = d->name[j];
+        for (j = 0; j < 15 && d.name[j]; j++)
+            info.name[j] = d.name[j];
         info.name[j] = '\0';
-        info.block_count = d->block_count;
-        info.block_size  = d->block_size;
+        info.block_count = d.block_count;
+        info.block_size  = d.block_size;
         COPY_TO_USER(arg1 + (uint64_t)i * sizeof(blkdev_info_t), &info);
     }
     return (uint64_t)i;
+}
+
+#ifdef CONFIG_FS_EXT2
+static int recover_system(uint64_t ptr, uint64_t generation)
+{
+    /* Recovery runs on its own ramdisk. Reuse the boot replay engine;
+     * neither a plaintext nor a decrypted view enters the mount table. */
+    struct { char name[16]; uint32_t encrypted; uint8_t key[64]; } req={0};
+    crypt_priv_t state={0};
+    blkdev_t view;
+    int rc=-EFAULT;
+    if (!user_ptr_valid(ptr,sizeof(req)) ||
+        copy_from_user(&req,(void *)(uintptr_t)ptr,sizeof(req))) goto done;
+    rc=-EINVAL;
+    if (req.name[15] || req.encrypted>1 || !generation) goto done;
+    blkdev_t *d=blkdev_claim_version(req.name,generation);
+    if (!d) { rc=-EBUSY; goto done; }
+    if (d->system && d->parent && (!req.encrypted ||
+        !cryptroot_view(d,req.key,&view,&state))) {
+        unsigned pages=(sizeof(ext2_volume_t)+4095)/4096;
+        ext2_volume_t *v=kva_alloc_pages(pages);
+        rc=v ? ext3_system_load(v,req.encrypted ? &view : d) : -ENOMEM;
+        if (!rc) {
+            rc=journal_sync(v->journal);
+            journal_close(v->journal);
+            ext2_volume_drop(v);
+        }
+        if (v) kva_free_pages(v,pages);
+    }
+    blkdev_release(d);
+done:
+    for (unsigned i=0;i<sizeof(req.key);i++) ((volatile uint8_t *)req.key)[i]=0;
+    for (unsigned i=0;i<sizeof(state);i++) ((volatile uint8_t *)&state)[i]=0;
+    return rc;
+}
+#endif
+
+static uint64_t raw_transfer(blkdev_t *dev, uint64_t arg2, uint64_t arg3,
+                             uint64_t arg4, uint64_t arg5);
+
+/* A layout spans multiple reads, writes, verifications and barriers. Keep
+ * the whole drive exclusive until the last reference (also on process exit).
+ * The fd has no VFS read/write methods; every request rechecks DISK_ADMIN. */
+typedef struct {
+    blkdev_t *drive;
+    refcount_t refs;
+    uint32_t touched;
+} layout_claim_t;
+
+static void layout_dup(void *priv)
+{
+    layout_claim_t *c=priv;
+    refcount_inc(&c->refs);
+}
+
+static void layout_close(void *priv)
+{
+    layout_claim_t *c=priv;
+    if (!refcount_dec_and_test(&c->refs)) return;
+    if (__atomic_load_n(&c->touched,__ATOMIC_ACQUIRE) && blkdev_online(c->drive))
+        gpt_rescan(c->drive->name);
+    blkdev_release(c->drive);
+    kva_free_pages(c,1);
+}
+
+static const vfs_ops_t layout_ops={ .dup=layout_dup, .close=layout_close };
+
+static uint64_t layout_open(aegis_process_t *proc, const char *name, uint64_t generation)
+{
+    layout_claim_t *c=kva_alloc_pages(1);
+    if (!c) return SYS_ERR(ENOMEM);
+    c->drive=blkdev_claim_layout(name,generation);
+    if (!c->drive) {
+        kva_free_pages(c,1);
+        return SYS_ERR(EBUSY);
+    }
+    refcount_init(&c->refs,1);
+    c->touched=0;
+    vfs_file_t file = { .ops=&layout_ops, .priv=c, .flags=VFS_FD_CLOEXEC,
+                        .kflags=VFS_KF_NOEXEC };
+    irqflags_t fl = spin_lock_irqsave(&proc->fd_table->lock);
+    for (int fd=0; fd<PROC_MAX_FDS; fd++) {
+        if (!proc->fd_table->fds[fd].ops) {
+            proc->fd_table->fds[fd] = file;
+            spin_unlock_irqrestore(&proc->fd_table->lock,fl);
+            return (uint64_t)fd;
+        }
+    }
+    spin_unlock_irqrestore(&proc->fd_table->lock,fl);
+    layout_close(c);
+    return SYS_ERR(EMFILE);
+}
+
+static uint64_t layout_io(aegis_process_t *proc, uint64_t ptr, uint64_t fd)
+{
+    struct { uint64_t drive_generation, lba, buf; uint32_t count, write; } req;
+    if (!user_ptr_valid(ptr,sizeof(req)) ||
+        copy_from_user(&req,(void *)(uintptr_t)ptr,sizeof(req))) return SYS_ERR(EFAULT);
+    if (!req.drive_generation || req.write>1 || req.count>128 ||
+        (!req.count && (!req.write || req.lba || req.buf))) return SYS_ERR(EINVAL);
+    fd_table_pin_t pin;
+    if (fd>=PROC_MAX_FDS || !fd_table_pin(proc->fd_table,(int)fd,&pin))
+        return SYS_ERR(EBADF);
+    uint64_t rc=SYS_ERR(EBADF);
+    if (pin.file.ops==&layout_ops) {
+        layout_claim_t *c=pin.file.priv;
+        blkdev_t *d=c->drive;
+        if (req.drive_generation!=d->generation || !blkdev_online(d)) rc=SYS_ERR(ENODEV);
+        else if (!req.count) rc=(uint64_t)(int64_t)blkdev_flush(d);
+        else {
+            if (req.write) __atomic_store_n(&c->touched,1,__ATOMIC_RELEASE);
+            rc=raw_transfer(d,req.lba,req.count,req.buf,req.write);
+        }
+    }
+    fd_table_unpin(&pin);
+    return rc;
+}
+
+/* 510 stays unchanged for Setup and Recovery. New commands require the
+ * identity returned by the inventory, never just a reusable disk name. */
+uint64_t sys_media(uint64_t op, uint64_t ptr, uint64_t value)
+{
+    aegis_process_t *p = current_proc();
+    if (cap_check(p->caps, CAP_TABLE_SIZE, CAP_KIND_DISK_ADMIN,
+                  !op || op==5 ? CAP_RIGHTS_READ : CAP_RIGHTS_WRITE)) return SYS_ERR(ENOCAP);
+    if (!op) {
+        blkdev_snapshot_t info;
+        int n = 0;
+        while ((uint64_t)n < value / sizeof(info) && blkdev_snapshot(n, &info)) {
+            COPY_TO_USER(ptr + n * sizeof(info), &info);
+            n++;
+        }
+        return n;
+    }
+    if ((op==3 || op==6 || op==7 || op==8) &&
+        cap_check(p->caps,CAP_TABLE_SIZE,CAP_KIND_DISK_ADMIN,CAP_RIGHTS_READ))
+        return SYS_ERR(ENOCAP);
+    if (op==8) return layout_io(p,ptr,value);
+#ifdef CONFIG_FS_EXT2
+    if (op==3)
+        return (uint64_t)(int64_t)recover_system(ptr,value);
+#endif
+    char name[16];
+    int rc = copy_path_from_user(name, ptr, sizeof(name));
+    if (rc) return (uint64_t)(int64_t)rc;
+    if (!value) return SYS_ERR(EINVAL);
+#ifdef CONFIG_FS_EXT2
+    if (op==5 || op==6) return (uint64_t)(int64_t)disk_check(name,value,op==6);
+#endif
+    if (op==7) return layout_open(p,name,value);
+    if (op == 1) return (uint64_t)(int64_t)blkdev_eject(name, value);
+    if (op==4) {
+        blkdev_t *target=blkdev_claim_change(name,value);
+        if (!target) return SYS_ERR(EBUSY);
+        rc=blkdev_flush(target);
+        blkdev_release(target);
+        return (uint64_t)(int64_t)rc;
+    }
+    if (op != 2) return SYS_ERR(EINVAL);
+    blkdev_t *d = blkdev_claim_change(name, value);
+    if (!d) return SYS_ERR(EBUSY);
+    rc = d->parent ? -EINVAL : gpt_rescan(name);
+    blkdev_release(d);
+    return (uint64_t)(int64_t)rc;
 }
 
 /*
@@ -77,24 +248,21 @@ sys_blkdev_io(uint64_t arg1, uint64_t arg2, uint64_t arg3,
                   CAP_KIND_DISK_ADMIN, rights) != 0)
         return SYS_ERR(ENOCAP);
 
-    /* Copy device name from user */
-    char name[16];
-    {
-        uint64_t i;
-        for (i = 0; i < 15; i++) {
-            if (!user_ptr_valid(arg1 + i, 1))
-                return SYS_ERR(EFAULT);
-            char c;
-            copy_from_user(&c, (const void *)(uintptr_t)(arg1 + i), 1);
-            name[i] = c;
-            if (c == '\0') break;
-        }
-        name[15] = '\0';
-    }
+    char name[17];
+    int cr = copy_path_from_user(name, arg1, sizeof(name));
+    if (cr) return (uint64_t)(int64_t)cr;
+    blkdev_t *dev = arg5 ? blkdev_claim_change(name, 0) : blkdev_pin_read(name);
+    if (!dev) return blkdev_get(name) ? SYS_ERR(EBUSY) : SYS_ERR(ENODEV);
+    uint64_t rc = raw_transfer(dev, arg2, arg3, arg4, arg5);
+    if (arg5) blkdev_release(dev);
+    else blkdev_unpin_read(dev);
+    return rc;
+}
 
-    blkdev_t *dev = blkdev_get(name);
-    if (!dev) return SYS_ERR(ENODEV);
-
+static uint64_t raw_transfer(blkdev_t *dev, uint64_t arg2, uint64_t arg3,
+                             uint64_t arg4, uint64_t arg5)
+{
+    if (arg5 ? !dev->write : !dev->read) return SYS_ERR(EIO);
     uint64_t lba   = arg2;
     uint64_t count = arg3;
     if (count == 0) return 0;
@@ -122,6 +290,7 @@ sys_blkdev_io(uint64_t arg1, uint64_t arg2, uint64_t arg3,
      * the very layer this call is driving. */
     {
         uint32_t vbs = dev->block_size ? dev->block_size : 512u;
+        if (count > UINT64_MAX / vbs) return SYS_ERR(EINVAL);
         uint64_t total = count * (uint64_t)vbs;
         if (total && !user_ptr_valid(arg4, total))
             return SYS_ERR(EFAULT);
@@ -144,8 +313,7 @@ sys_blkdev_io(uint64_t arg1, uint64_t arg2, uint64_t arg3,
     uint64_t done = 0;
     uint64_t rc = 0;
     while (done < count) {
-        uint32_t chunk = (uint32_t)(count - done);
-        if (chunk > max_chunk) chunk = max_chunk;
+        uint32_t chunk = count - done > max_chunk ? max_chunk : (uint32_t)(count - done);
         uint64_t user_off = done * (uint64_t)bs;
         uint64_t nbytes   = (uint64_t)chunk * bs;
 
@@ -155,13 +323,14 @@ sys_blkdev_io(uint64_t arg1, uint64_t arg2, uint64_t arg3,
                 { rc = SYS_ERR(EIO); break; }  /* EIO */
             if (!user_ptr_valid(arg4 + user_off, nbytes))
                 { rc = SYS_ERR(EFAULT); break; }
-            copy_to_user((void *)(uintptr_t)(arg4 + user_off), s_bounce, nbytes);
+            if (copy_to_user((void *)(uintptr_t)(arg4 + user_off), s_bounce, nbytes))
+                { rc = SYS_ERR(EFAULT); break; }
         } else {
             /* Write: user → bounce → dev */
             if (!user_ptr_valid(arg4 + user_off, nbytes))
                 { rc = SYS_ERR(EFAULT); break; }
-            copy_from_user(s_bounce,
-                           (const void *)(uintptr_t)(arg4 + user_off), nbytes);
+            if (copy_from_user(s_bounce, (const void *)(uintptr_t)(arg4 + user_off), nbytes))
+                { rc = SYS_ERR(EFAULT); break; }
             if (dev->write(dev, lba + done, chunk, s_bounce) < 0)
                 { rc = SYS_ERR(EIO); break; }  /* EIO */
         }
@@ -185,21 +354,13 @@ sys_gpt_rescan(uint64_t arg1)
                   CAP_KIND_DISK_ADMIN, CAP_RIGHTS_WRITE) != 0)
         return SYS_ERR(ENOCAP);
 
-    char name[16];
-    {
-        uint64_t i;
-        for (i = 0; i < 15; i++) {
-            if (!user_ptr_valid(arg1 + i, 1))
-                return SYS_ERR(EFAULT);
-            char c;
-            copy_from_user(&c, (const void *)(uintptr_t)(arg1 + i), 1);
-            name[i] = c;
-            if (c == '\0') break;
-        }
-        name[15] = '\0';
-    }
-
-    int n = gpt_rescan(name);
+    char name[17];
+    int cr = copy_path_from_user(name, arg1, sizeof(name));
+    if (cr) return (uint64_t)(int64_t)cr;
+    blkdev_t *dev = blkdev_claim_change(name, 0);
+    if (!dev) return SYS_ERR(EBUSY);
+    int n = dev->parent ? -EINVAL : gpt_rescan(name);
+    blkdev_release(dev);
     return (uint64_t)(int64_t)n;
 }
 

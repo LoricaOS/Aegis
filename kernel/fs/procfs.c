@@ -9,6 +9,7 @@
  */
 #include "procfs.h"
 #include "fs_ops.h"
+#include "mount.h"
 #include "vfs.h"
 #include "proc.h"
 #include "sched.h"
@@ -733,6 +734,26 @@ gen_dmesg(char *buf, uint32_t bufsz)
     return len;
 }
 
+/* /proc/volumes is separate so existing five-field /proc/mounts readers
+ * need not learn the media generation or mount flags. */
+static uint32_t gen_volumes(char *buf, uint32_t bufsz)
+{
+    char *p = buf;
+    for (unsigned i=0; i<MOUNT_MAX && buf+bufsz-p >= 176; i++) {
+        mount_info_t info;
+        if (!mount_info(i,&info) || !info.generation) continue;
+        p=pfs_strcpy(p,info.source); *p++=' ';
+        p=pfs_strcpy(p,info.target); *p++=' ';
+        p=pfs_strcpy(p,info.type); *p++=' ';
+        p=pfs_u64_dec(p,info.generation); *p++=' ';
+        p=pfs_strcpy(p,info.offline ? "offline" : info.writable ? "rw" : "ro"); *p++=' ';
+        p=pfs_u64_dec(p,info.total_kb); *p++=' ';
+        p=pfs_u64_dec(p,info.free_kb); *p++='\n';
+    }
+    if (bufsz) *p=0;
+    return p-buf;
+}
+
 /* /proc/mounts — "<device> <mountpoint> <fstype> <total_kb> <free_kb>".
  * The ext2 root line comes from the in-memory superblock via ext2_statfs.
  * The ramfs mounts (/tmp, /run) are static instances private to vfs.c
@@ -758,7 +779,13 @@ gen_mounts(char *buf, uint32_t bufsz)
         (end - p) >= MOUNTS_MAX_LINE) {
         const char *dev = g_rootfs->devname();
         p = pfs_strcpy(p, dev ? dev : "ext2root");
-        p = pfs_strcpy(p, " / ext2 ");
+        p = pfs_strcpy(p, " / ");
+#ifdef CONFIG_FS_EXT2
+        if (ext2_root_journaled()) p = pfs_strcpy(p, "ext3");
+        else
+#endif
+        p = pfs_strcpy(p, g_rootfs->name);
+        *p++ = ' ';
         p = pfs_u64_dec(p, total_kb);
         *p++ = ' ';
         p = pfs_u64_dec(p, free_kb);
@@ -770,6 +797,20 @@ gen_mounts(char *buf, uint32_t bufsz)
     if ((end - p) >= MOUNTS_MAX_LINE)
         p = pfs_strcpy(p, "ramfs /run ramfs 0 0\n");
 
+    for (unsigned i = 0; i < MOUNT_MAX && end - p >= 144; i++) {
+        mount_info_t info;
+        if (!mount_info(i, &info)) continue;
+        p = pfs_strcpy(p, info.source);
+        *p++ = ' ';
+        p = pfs_strcpy(p, info.target);
+        *p++ = ' ';
+        p = pfs_strcpy(p, info.type);
+        *p++ = ' ';
+        p = pfs_u64_dec(p, info.total_kb);
+        *p++ = ' ';
+        p = pfs_u64_dec(p, info.free_kb);
+        *p++ = '\n';
+    }
     *p = '\0';
     return (uint32_t)(p - buf);
 }
@@ -1156,6 +1197,7 @@ static const procfs_root_node_t s_proc_root[] = {
     { "kbdstat", 8, S_IFREG | 0444, gen_kbdstat,   CAP_KIND_NULL },
     { "dmesg",   8, S_IFREG | 0440, gen_dmesg,     CAP_KIND_PROC_READ },
     { "mounts",  8, S_IFREG | 0444, gen_mounts,    CAP_KIND_NULL },
+    { "volumes",  8, S_IFREG | 0444, gen_volumes,   CAP_KIND_NULL },
     { "usbnet",  8, S_IFREG | 0444, gen_usbnet,    CAP_KIND_NULL },
     { "uptime",  8, S_IFREG | 0444, gen_uptime,    CAP_KIND_NULL },
     { "cpuinfo", 8, S_IFREG | 0444, gen_cpuinfo,   CAP_KIND_NULL },

@@ -250,7 +250,7 @@ reload_binary:
         int vr = vfs_open(path, 0, 0, &vf);
         if (vr != 0)
             { ret = (uint64_t)(int64_t)vr; goto done; }  /* ENOENT/ENOMEM/EACCES */
-        if (vf.size == 0)
+        if ((vf.kflags & VFS_KF_NOEXEC) || vf.size == 0 || vf.size > INT32_MAX)
             { if (vf.ops->close) vf.ops->close(vf.priv);
               ret = SYS_ERR(ENOEXEC); goto done; }  /* ENOEXEC */
         ext2_pages = (vf.size + 4095ULL) / 4096ULL;
@@ -463,10 +463,14 @@ reload_binary:
     int secure_exec = exec_requires_secure_start(prior_caps, newcaps,
                           (int)proc->cap_ceiling_active, new_admin && !prior_admin);
 
-    /* C2: Reset signal state across exec — pending signals, mask, and all
-     * signal dispositions must be cleared.  Matches POSIX exec semantics:
-     * caught signals are reset to SIG_DFL, pending signals are discarded. */
-    proc->pending_signals = 0;
+    /* C2: Reset signal state, but never erase a concurrent fatal
+     * teardown or lose a login stop across an in-place exec. */
+    {
+        irqflags_t fl = spin_lock_irqsave(&sched_lock);
+        __atomic_fetch_and(&proc->pending_signals, 1ULL << SIGKILL, __ATOMIC_RELAXED);
+        if (proc->login_stop) signal_enqueue_locked(&proc->task, proc->login_stop);
+        spin_unlock_irqrestore(&sched_lock, fl);
+    }
     proc->signal_mask = 0;
     __builtin_memset(proc->sigactions, 0, sizeof(proc->sigactions));
     proc->altstack_sp = 0;          /* execve resets the alternate signal stack */
@@ -516,6 +520,10 @@ reload_binary:
             vfs_file_t vf;
             int vr = vfs_open(er.interp, 0, 0, &vf);
             if (vr != 0) { sched_exit(); __builtin_unreachable(); }
+            if ((vf.kflags & VFS_KF_NOEXEC) || !vf.size || vf.size > INT32_MAX) {
+                if (vf.ops->close) vf.ops->close(vf.priv);
+                sched_exit(); __builtin_unreachable();
+            }
             interp_pages = (vf.size + 4095ULL) / 4096ULL;
             interp_buf = kva_alloc_pages(interp_pages);
             if (!interp_buf) {
@@ -932,7 +940,7 @@ sys_spawn(uint64_t path_uptr, uint64_t argv_uptr,
             vfs_file_t vf;
             int vr = vfs_open(path, 0, 0, &vf);
             if (vr != 0) { result = (uint64_t)(int64_t)vr; goto fail_early; }
-            if (vf.size == 0) {
+            if ((vf.kflags & VFS_KF_NOEXEC) || !vf.size || vf.size > INT32_MAX) {
                 if (vf.ops->close) vf.ops->close(vf.priv);
                 result = SYS_ERR(ENOEXEC); goto fail_early;
             }
@@ -1020,6 +1028,10 @@ sys_spawn(uint64_t path_uptr, uint64_t argv_uptr,
             vfs_file_t vf;
             int vr = vfs_open(er.interp, 0, 0, &vf);
             if (vr != 0) goto fail_child;
+            if ((vf.kflags & VFS_KF_NOEXEC) || !vf.size || vf.size > INT32_MAX) {
+                if (vf.ops->close) vf.ops->close(vf.priv);
+                goto fail_child;
+            }
             interp_pages = (vf.size + 4095ULL) / 4096ULL;
             interp_buf = kva_alloc_pages(interp_pages);
             if (!interp_buf) {
@@ -1175,8 +1187,16 @@ sys_spawn(uint64_t path_uptr, uint64_t argv_uptr,
         vmm_write_user_u64(child->pml4_phys, wp, 0ULL); wp += 8;
     }
 
+    /* Only reserve an ID after validating/loading the image. On
+     * exhaustion fail_child still owns all resources, with no stack. */
+    child->pid = proc_alloc_pid();
+    if (!child->pid) {
+        result = SYS_ERR(ENOSPC);
+        goto fail_child;
+    }
+
     /* 9. Allocate kernel stack for child (4 pages / 16KB) */
-    uint8_t *kstack = kva_alloc_pages(4);
+    uint8_t *kstack = kva_alloc_stack(4);
     if (!kstack) goto fail_child;
 
     /* 10. Build initial kernel stack frame for proc_enter_user (iretq to ring-3).
@@ -1233,7 +1253,6 @@ sys_spawn(uint64_t path_uptr, uint64_t argv_uptr,
      * exception).  fxrstor'd when the child is first switched in. */
     fpu_state_init(&child->task);
 
-    child->pid             = proc_alloc_pid();
     child->tgid            = child->pid;
     child->thread_count    = 1;
     child->ppid            = parent->tgid;
@@ -1271,7 +1290,7 @@ sys_spawn(uint64_t path_uptr, uint64_t argv_uptr,
      * releasing the kernel stack, matching the other post-kstack error paths. */
     if (vma_insert((struct aegis_process *)child, USER_STACK_BASE_EXEC,
                    USER_STACK_NPAGES * 4096ULL, 0x01 | 0x02, VMA_STACK) != 0) {
-        kva_free_pages(kstack, 4);
+        kva_free_stack(kstack, 4);
         result = SYS_ERR(ENOMEM);
         goto fail_child;
     }
@@ -1320,7 +1339,7 @@ sys_spawn(uint64_t path_uptr, uint64_t argv_uptr,
             /* cap_mask mode: caller must hold CAP_DELEGATE */
             if (cap_check(parent_caps, CAP_TABLE_SIZE,
                           CAP_KIND_CAP_DELEGATE, CAP_RIGHTS_READ) != 0) {
-                kva_free_pages(kstack, 4);
+                kva_free_stack(kstack, 4);
                 result = SYS_ERR(ENOCAP);
                 goto fail_child;
             }
@@ -1339,13 +1358,13 @@ sys_spawn(uint64_t path_uptr, uint64_t argv_uptr,
             cap_slot_t mask[CAP_TABLE_SIZE];
             __builtin_memset(mask, 0, sizeof(mask));
             if (!user_ptr_valid(cap_mask_uptr, sizeof(mask))) {
-                kva_free_pages(kstack, 4);
+                kva_free_stack(kstack, 4);
                 result = SYS_ERR(EFAULT);
                 goto fail_child;
             }
             if (copy_from_user(mask, (const void *)cap_mask_uptr,
                                sizeof(mask)) != 0) {
-                kva_free_pages(kstack, 4);
+                kva_free_stack(kstack, 4);
                 result = SYS_ERR(EFAULT);
                 goto fail_child;
             }
@@ -1373,7 +1392,7 @@ sys_spawn(uint64_t path_uptr, uint64_t argv_uptr,
                  * silently undelegatable. */
                 if (mask[ci].kind == CAP_KIND_NULL ||
                     mask[ci].kind > CAP_KIND_MAX) {
-                    kva_free_pages(kstack, 4);
+                    kva_free_stack(kstack, 4);
                     result = SYS_ERR(EINVAL);
                     goto fail_child;
                 }
@@ -1383,14 +1402,14 @@ sys_spawn(uint64_t path_uptr, uint64_t argv_uptr,
                  * combining them only after exec would increase authority. */
                 for (uint32_t mi = 0; mi < ci; mi++) {
                     if (mask[mi].kind == mask[ci].kind) {
-                        kva_free_pages(kstack, 4);
+                        kva_free_stack(kstack, 4);
                         result = SYS_ERR(EINVAL);
                         goto fail_child;
                     }
                 }
                 if (cap_check(parent_caps, CAP_TABLE_SIZE,
                               mask[ci].kind, mask[ci].rights) != 0) {
-                    kva_free_pages(kstack, 4);
+                    kva_free_stack(kstack, 4);
                     result = SYS_ERR(ENOCAP);
                     goto fail_child;
                 }
@@ -1422,7 +1441,7 @@ sys_spawn(uint64_t path_uptr, uint64_t argv_uptr,
             exec_requires_secure_start(parent->caps, child->caps,
                 (int)child->cap_ceiling_active,
                 child->admin_session && !parent->admin_session)) != 0) {
-        kva_free_pages(kstack, 4);
+        kva_free_stack(kstack, 4);
         result = SYS_ERR(EFAULT);
         goto fail_child;
     }
@@ -1430,7 +1449,7 @@ sys_spawn(uint64_t path_uptr, uint64_t argv_uptr,
     /* 13. File descriptor table. */
     child->fd_table = fd_table_alloc();
     if (!child->fd_table) {
-        kva_free_pages(kstack, 4);
+        kva_free_stack(kstack, 4);
         goto fail_child;
     }
 

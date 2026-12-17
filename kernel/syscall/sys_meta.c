@@ -1,6 +1,7 @@
 /* sys_meta.c — File metadata syscalls: lstat, symlink, readlink, chmod, chown */
 #include "sys_impl.h"
 #include "fs_ops.h"
+#include "mount.h"
 #include "sched.h"
 #include "proc.h"
 #include "vfs.h"
@@ -62,6 +63,7 @@ resolve_path(const char *kpath, const char *cwd, char *out, uint32_t outsz)
 static int
 meta_gate_locked(const char *resolved, aegis_process_t *proc, int follow)
 {
+    if (mount_covers(resolved)) return -EOPNOTSUPP;
     uint32_t ino;
     if (g_rootfs->open_ex(resolved, &ino, follow) != 0)
         return 0;   /* not an ext2 path (or absent) — mutator reports it */
@@ -181,6 +183,7 @@ sys_symlink(uint64_t arg1, uint64_t arg2)
     /* Resolve linkpath against cwd (target is stored as-is) */
     if (resolve_path(linkpath, proc->cwd, resolved, sizeof(resolved)) != 0)
         return SYS_ERR(ENAMETOOLONG);
+    if (mount_covers(resolved)) return SYS_ERR(EOPNOTSUPP);
 
     /* Install-tree gate is now enforced ATOMICALLY inside ext2_symlink (under
      * the fs lock it holds across resolve+create), closing the symlink-swap
@@ -225,6 +228,7 @@ sys_link(uint64_t arg1, uint64_t arg2)
     if (resolve_path(oldp, proc->cwd, rold, sizeof(rold)) != 0 ||
         resolve_path(newp, proc->cwd, rnew, sizeof(rnew)) != 0)
         return SYS_ERR(ENAMETOOLONG);
+    if (mount_covers(rold) || mount_covers(rnew)) return SYS_ERR(EXDEV);
 
     /* Install-tree gate enforced atomically inside ext2_link (both paths). */
     int has_install = (cap_check(proc->caps, CAP_TABLE_SIZE, CAP_KIND_INSTALL,
@@ -267,6 +271,7 @@ sys_readlink(uint64_t arg1, uint64_t arg2, uint64_t arg3)
     if (resolve_path(path, proc->cwd, resolved, sizeof(resolved)) != 0)
         return SYS_ERR(ENAMETOOLONG);
 
+    if (mount_covers(resolved)) return SYS_ERR(EOPNOTSUPP);
     char kbuf[256];
 
     /* Clamp in 64-bit BEFORE narrowing to uint32, and reject 0. A bufsiz of
@@ -366,7 +371,13 @@ sys_fchmod(uint64_t arg1, uint64_t arg2)
         goto out;
     }
 
-    /* Ownership check via stat: only file owner (or uid 0) may fchmod */
+    /* Mounted files check local ownership under their instance lock.
+     * Their inode numbers are unrelated to the root's protected inodes. */
+    if (f->ops->chmod) {
+        ret = (uint64_t)(int64_t)f->ops->chmod(f->priv, (uint16_t)arg2);
+        goto out;
+    }
+    /* Ownership check via stat: only file owner may fchmod */
     if (f->ops->stat) {
         k_stat_t ks;
         if (f->ops->stat(f->priv, &ks) == 0) {
@@ -519,6 +530,7 @@ sys_utimensat(uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4)
     if (resolve_path(path, proc->cwd, resolved, sizeof(resolved)) != 0)
         return SYS_ERR(ENAMETOOLONG);
 
+    if (mount_covers(resolved)) return SYS_ERR(EOPNOTSUPP);
     /* Install-tree gate enforced atomically inside ext2_utimes. */
     int has_install = (cap_check(proc->caps, CAP_TABLE_SIZE, CAP_KIND_INSTALL,
                                  CAP_RIGHTS_WRITE) == 0);

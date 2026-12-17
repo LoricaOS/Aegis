@@ -1,6 +1,7 @@
 /* sys_file.c — File and filesystem syscalls */
 #include "sys_impl.h"
 #include "fs_ops.h"
+#include "mount.h"
 #include "sched.h"
 #include "proc.h"
 #include "vfs.h"
@@ -12,7 +13,7 @@
 #include "socket.h"
 #include "unix_socket.h"
 #include "pty.h"
-#include "nvme.h"
+#include "blkdev.h"
 
 static void
 init_directory_cap(vfs_file_t *f)
@@ -587,6 +588,11 @@ sys_access(uint64_t arg1, uint64_t arg2)
 
     /* F_OK (mode==0): existence check only */
     if (arg2 == 0) return 0;
+    if (mount_covers(path) == MOUNT_FS_DISK) {
+        aegis_process_t *pr = current_proc();
+        unsigned shift = pr->uid == ks.st_uid ? 6 : pr->gid == ks.st_gid ? 3 : 0;
+        return ((ks.st_mode >> shift) & arg2) == arg2 ? 0 : SYS_ERR(EACCES);
+    }
 
     /* For ext2 files, check permission bits via ext2_check_perm.
      * Non-ext2 files (procfs, /dev, initrd): just check existence. */
@@ -928,6 +934,16 @@ sys_lseek(uint64_t arg1, uint64_t arg2, uint64_t arg3)
         }
         new_off = (int64_t)f->offset + off;
     } else if (arg3 == 2) { /* SEEK_END */
+        /* The open-time size goes stale after writes and truncation, even
+         * those on a different description of the same file. */
+        if ((f->ops == g_rootfs->file_ops || f->ops->write_at) && f->ops->stat) {
+            k_stat_t st;
+            if (f->ops->stat(f->priv, &st) != 0 || st.st_size < 0) {
+                fd_table_unpin(&pin);
+                return SYS_ERR(EIO);
+            }
+            f->size = (uint64_t)st.st_size;
+        }
         /* Guard against signed overflow: f->size is uint64_t.
          * Reject if f->size itself exceeds INT64_MAX, or if adding a positive
          * off would push the result past INT64_MAX. */
@@ -1136,7 +1152,8 @@ copy_path_from_user(char *kpath, uint64_t user_ptr, uint32_t bufsz)
             valid_pg = pg;
         }
         char c;
-        copy_from_user(&c, (const void *)(uintptr_t)(user_ptr + i), 1);
+        if (copy_from_user(&c, (const void *)(uintptr_t)(user_ptr + i), 1))
+            return -EFAULT;
         kpath[i] = c;
         if (c == '\0') return 0;
     }
@@ -1228,11 +1245,33 @@ sys_cap_rights_limit(uint64_t fd_u, uint64_t rights_u, uint64_t confine_u)
     return same ? 0 : SYS_ERR(EBADF);
 }
 
+/* A disconnected USB mount must not prevent a document on another drive
+ * from being saved. Pin the description through its own device barrier. */
+uint64_t sys_fsync(uint64_t fd)
+{
+    fd_table_pin_t pin;
+    if (fd>=PROC_MAX_FDS || !fd_table_pin(current_proc()->fd_table, (int)fd, &pin))
+        return SYS_ERR(EBADF);
+    int rc = 0;
+    if (pin.file.ops->sync) rc=pin.file.ops->sync(pin.file.priv);
+    else if (pin.file.ops==g_rootfs->file_ops) {
+        rc=g_rootfs->sync();
+        const char *name=g_rootfs->devname();
+        blkdev_t *d=name ? blkdev_get(name) : NULL;
+        if (!rc && d) {
+            rc=blkdev_flush(d);
+            if (rc==-EOPNOTSUPP) rc=0; /* e.g. the live RAM root */
+        }
+    }
+    fd_table_unpin(&pin);
+    return (uint64_t)(int64_t)rc;
+}
+
 /*
  * sys_sync — syscall 162
  *
- * Flush all dirty ext2 blocks to disk, then commit the drive's volatile
- * write cache (NVMe FLUSH).  Without the device flush, "synced" data sits
+ * Flush dirty filesystem blocks, then commit physical devices' volatile
+ * write caches. Without the device flush, "synced" data sits
  * in the drive's volatile cache and is not guaranteed to survive the
  * controller reset at reboot — QEMU never loses it, real drives can.
  * Returns 0, or -EIO if a dirty block was dropped on a device write error
@@ -1242,8 +1281,7 @@ uint64_t
 sys_sync(void)
 {
     int err = g_rootfs->sync();
-#ifdef __x86_64__
-    nvme_flush();   /* no NVMe driver on arm64 yet */
-#endif
+    if (mount_sync_disks(0)) err = -EIO;
+    if (blkdev_flush_all()) err = -EIO;
     return (uint64_t)(int64_t)err;   /* 0, or -EIO if a writeback was lost */
 }

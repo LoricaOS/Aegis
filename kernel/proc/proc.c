@@ -29,7 +29,10 @@ uint32_t
 proc_alloc_pid(void)
 {
     irqflags_t fl = spin_lock_irqsave(&pid_lock);
-    uint32_t pid = s_next_pid++;
+    /* wait/kill selectors and userspace pid_t are signed 32-bit. Leave
+     * the cursor at INT32_MAX + 1 after the last successful allocation:
+     * lifetime IDs must never wrap or alias an earlier process. */
+    uint32_t pid = s_next_pid <= INT32_MAX ? s_next_pid++ : 0;
     spin_unlock_irqrestore(&pid_lock, fl);
     return pid;
 }
@@ -101,23 +104,9 @@ proc_spawn(const uint8_t *elf_data, size_t elf_len)
      * Each proc_spawn call gets a distinct kva-mapped VA.
      * 4 pages (16KB) matches the sched task stack size and is sufficient to
      * handle deep PIT ISR → virtio → tcp_rx call chains from user mode. */
-    /* ...plus one unmapped guard page at the bottom, mirroring sched.c's
-     * kernel-task stacks (audit M10). Without it a kernel-stack overflow does
-     * not fault: kva_alloc_pages hands out contiguous mapped pages, so the
-     * overflow silently writes into whatever kva allocation sits below — a
-     * neighbouring PCB or stack — turning a would-be clean #DF/panic into
-     * silent kernel-memory corruption. stack_base/stack_pages still describe
-     * only the usable pages, so the free path is unchanged; the guard VA is
-     * permanently abandoned exactly as in sched.c. */
-    uint8_t *kstack_region = kva_alloc_pages(STACK_PAGES + 1);
-    if (!kstack_region)
+    uint8_t *kstack = kva_alloc_stack(STACK_PAGES);
+    if (!kstack)
         panic_halt("[PROC] FAIL: OOM allocating init kernel stack");
-    {
-        uint64_t guard_phys = kva_page_phys(kstack_region);
-        vmm_unmap_page((uint64_t)(uintptr_t)kstack_region);
-        pmm_free_page(guard_phys);
-    }
-    uint8_t *kstack = kstack_region + 4096UL;
 
     /* Create per-process page tables (kernel high entries shared) */
     proc->pml4_phys = vmm_create_user_pml4();
@@ -392,6 +381,8 @@ proc_spawn(const uint8_t *elf_data, size_t elf_len)
     proc->auth_gid         = AUTH_ID_NONE;
 
     proc->pid              = proc_alloc_pid();   /* 1 for init */
+    if (proc->pid != 1)
+        panic_halt("[PROC] FAIL: init did not receive PID 1");
     proc->tgid             = proc->pid;
     proc->thread_count     = 1;
     proc->ppid             = 0;

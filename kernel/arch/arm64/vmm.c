@@ -167,7 +167,7 @@ map_page_in(uint64_t root_phys, uint64_t va, uint64_t phys,
 
     uint64_t *l3 = pv(l3p);
     uint64_t  i  = (va >> 12) & 0x1FF;
-    if (l3[i] & A64_PTE_VALID) {
+    if ((l3[i] & A64_PTE_VALID) || (tolerate_present && ARCH_PTE_ADDR(l3[i]))) {
         if (tolerate_present)
             return 1;
         printk("[VMM] FAIL: double-map va=0x%lx\n", va);
@@ -465,11 +465,18 @@ int
 vmm_try_map_user_page(uint64_t pml4_phys, uint64_t virt,
                       uint64_t phys, uint64_t flags)
 {
+    return vmm_try_install_user_pte(pml4_phys, virt, phys, flags | VMM_FLAG_PRESENT);
+}
+
+int
+vmm_try_install_user_pte(uint64_t pml4_phys, uint64_t virt,
+                         uint64_t phys, uint64_t flags)
+{
     if ((virt & ~VMM_PAGE_MASK) || (phys & ~VMM_PAGE_MASK))
         panic_halt("[VMM] FAIL: vmm_try_map_user_page misaligned");
 
     irqflags_t fl = spin_lock_irqsave(&vmm_lock);
-    int r = map_page_in(pml4_phys, virt, phys, flags | VMM_FLAG_PRESENT, 1);
+    int r = map_page_in(pml4_phys, virt, phys, flags, 1);
     spin_unlock_irqrestore(&vmm_lock, fl);
     return r;
 }

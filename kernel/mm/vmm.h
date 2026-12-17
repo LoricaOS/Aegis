@@ -60,7 +60,7 @@
  *     the live framebuffer into a kernel stack (wild-write corruption, the
  *     graphical-NVMe #GP). The PTE is still cleared in the execve path. */
 #define VMM_FLAG_SHARED   (1UL << 10)
-/* VMM_FLAG_SHARED_OWNED — this user PTE maps a MAP_SHARED memfd frame: a
+/* VMM_FLAG_SHARED_OWNED — this user PTE maps a shared anonymous or memfd frame: a
  * PMM-REFCOUNTED frame that MULTIPLE processes map at the same physical page
  * (the compositor + a GUI client sharing a window buffer). Software PTE bit 11.
  *
@@ -128,6 +128,11 @@ void vmm_map_user_page(uint64_t pml4_phys, uint64_t virt,
  * page serialize on the window lock; one wins (0), the other loses (1). */
 int vmm_try_map_user_page(uint64_t pml4_phys, uint64_t virt,
                           uint64_t phys, uint64_t flags);
+
+/* As above but install exactly the supplied flags. Shared anonymous
+ * PROT_NONE pages must own a frame without ever granting hardware access. */
+int vmm_try_install_user_pte(uint64_t pml4_phys, uint64_t virt,
+                             uint64_t phys, uint64_t flags);
 
 /* Load pml4_phys into CR3. Flushes TLB. */
 void vmm_switch_to(uint64_t pml4_phys);

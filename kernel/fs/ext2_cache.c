@@ -6,33 +6,16 @@
  * blocks stay resident in 16 slots anyway — so it was dropped.  See
  * research/ext2-cache/design.md.) */
 #include "ext2_internal.h"
+#include "journal.h"
 #include "kva.h"
 #include "arch.h"   /* arch_get_cycles()/arch_tsc_hz() — perfbench timing */
 
-/* Cache globals */
-cache_slot_t s_cache[CACHE_SLOTS];
-uint64_t s_cache_age = 0;
-
-/* Device-I/O counters — the cache-effectiveness / re-walk metric.  A cache MISS
- * issues a device read; a dirty eviction / sync issues a device write.  Read by
- * the perf bench (snapshots before/after each pass). */
-uint64_t s_cache_dev_reads  = 0;
-uint64_t s_cache_dev_writes = 0;
-
-/* Sticky writeback-error flag.  A device write can fail during a dirty
- * eviction (cache_evict) or during ext2_sync.  Silently clearing the dirty bit
- * and moving on reports success to a following sync()/fsync() while the data
- * was actually dropped — silent data loss on I/O error.  Instead we latch the
- * failure here and ext2_sync() reports it as -EIO to the syscall (consume-on-
- * report, like Linux's per-fd errseq: the error surfaces once). */
-static int s_fs_io_error = 0;
-
 /* cache_find — return slot index of block_num, or -1 if not cached */
-int cache_find(uint32_t block_num)
+static int volume_find(const ext2_volume_t *v, uint32_t block_num)
 {
     int i;
     for (i = 0; i < CACHE_SLOTS; i++) {
-        if (s_cache[i].block_num == block_num && s_cache[i].age != 0)
+        if (v->cache[i].block_num == block_num && v->cache[i].age != 0)
             return i;
     }
     return -1;
@@ -40,44 +23,43 @@ int cache_find(uint32_t block_num)
 
 /* cache_evict — find the LRU slot (lowest age, prefer clean over dirty).
  * Writes back dirty data before evicting. Returns slot index. */
-int cache_evict(void)
+static int volume_evict(ext2_volume_t *v)
 {
     int i;
     int best = 0;
+    cache_slot_t *slots = v->cache;
 
     /* Prefer a clean slot with the lowest age */
     for (i = 1; i < CACHE_SLOTS; i++) {
         /* Prefer clean over dirty */
-        if (s_cache[i].dirty == 0 && s_cache[best].dirty != 0) {
+        if (slots[i].dirty == 0 && slots[best].dirty != 0) {
             best = i;
             continue;
         }
-        if (s_cache[i].dirty != 0 && s_cache[best].dirty == 0) {
+        if (slots[i].dirty != 0 && slots[best].dirty == 0) {
             continue;
         }
         /* Same cleanliness: pick lower age */
-        if (s_cache[i].age < s_cache[best].age) {
+        if (slots[i].age < slots[best].age) {
             best = i;
         }
     }
 
     /* Write back if dirty */
-    if (s_cache[best].dirty && s_cache[best].block_num != 0) {
-        uint64_t lba = (uint64_t)s_cache[best].block_num *
-                       (s_block_size / 512);
-        s_cache_dev_writes++;
-        int wr = s_dev->write(s_dev, lba, s_block_size / 512,
-                              s_cache[best].data);
+    if (slots[best].dirty) {
+        if (!v->writable || !slots[best].block_num) return -1;
+        uint64_t lba = (uint64_t)slots[best].block_num * (v->block_size / 512);
+        v->writes++;
+        int wr = v->dev->write(v->dev, lba, v->block_size / 512, slots[best].data);
         if (wr != 0) {
             printk("[EXT2] WARN: cache flush failed for block %u\n",
-                   s_cache[best].block_num);
-            /* Latch the failure so the next sync()/fsync() returns -EIO. We
-             * still clear dirty and reuse the slot — the caller needs it and
-             * re-picking this same dirty block forever would livelock — but the
-             * loss is no longer silent: userland's next sync learns about it. */
-            s_fs_io_error = 1;
+                   slots[best].block_num);
+            /* Never reuse the only copy. Fail this cache miss; sync can
+             * retry the dirty slot and will still report the earlier error. */
+            v->write_error = 1;
+            return -1;
         }
-        s_cache[best].dirty = 0;
+        slots[best].dirty = 0;
     }
 
     return best;
@@ -87,15 +69,20 @@ int cache_evict(void)
 /* cache_mark_dirty — mark the cached slot for block_num dirty */
 void cache_mark_dirty(uint32_t block_num)
 {
-    int idx = cache_find(block_num);
+    ext2_volume_dirty(&ext2_root, block_num);
+}
+
+void ext2_volume_dirty(ext2_volume_t *v, uint32_t block_num)
+{
+    int idx = volume_find(v, block_num);
     if (idx >= 0) {
-        s_cache[idx].dirty = 1;
+        v->cache[idx].dirty = 1;
     }
 }
 
-/* cache_get_slot — return pointer to cached data for block_num,
- * loading from disk if necessary. Returns NULL on I/O error. */
-uint8_t *cache_get_slot(uint32_t block_num)
+/* Newly allocated blocks never need a device read. Reset even a cache hit:
+ * the old owner may have been unlinked without a sync. */
+static uint8_t *cache_slot(ext2_volume_t *v, uint32_t block_num, int fresh)
 {
     /* Defense-in-depth: block numbers reach here from untrusted on-disk
      * metadata (inode i_block[], indirect blocks, group descriptors).
@@ -104,41 +91,39 @@ uint8_t *cache_get_slot(uint32_t block_num)
      * >= s_blocks_count is off the end of the filesystem.  Reject both so a
      * crafted image can't drive a read at an attacker-chosen LBA.  Callers
      * already treat a NULL return as failure. */
-    if (block_num == 0 || block_num >= s_sb.s_blocks_count)
+    if (block_num == 0 || block_num >= v->sb.s_blocks_count)
         return (uint8_t *)0;
 
-    int idx = cache_find(block_num);
+    int idx = volume_find(v, block_num);
 
     if (idx < 0) {
-        idx = cache_evict();
-        s_cache[idx].block_num = block_num;
-        s_cache[idx].dirty = 0;
-        s_cache_age++;
-        s_cache[idx].age = s_cache_age;
-
-        uint64_t lba = (uint64_t)block_num * (s_block_size / 512);
-        s_cache_dev_reads++;
-        int ret = s_dev->read(s_dev, lba, s_block_size / 512,
-                              s_cache[idx].data);
-        if (ret < 0) {
-            /* Read failed: the slot's data is stale/garbage.  Clear it back
-             * to the empty sentinel (age == 0, block_num == 0) so a later
-             * request for this block is a cache_find() MISS and re-reads,
-             * rather than returning poisoned data.  cache_find() treats a
-             * slot as valid only when age != 0, and block 0 is rejected at
-             * function entry so it is never a legitimate cached block. */
-            s_cache[idx].block_num = 0;
-            s_cache[idx].age       = 0;
-            s_cache[idx].dirty     = 0;
-            return (uint8_t *)0;
+        idx = volume_evict(v);
+        if (idx < 0) return (uint8_t *)0;
+        v->cache[idx].block_num = block_num;
+        if (!fresh) {
+            uint64_t lba = (uint64_t)block_num * (v->block_size / 512);
+            v->reads++;
+            if (v->dev->read(v->dev, lba, v->block_size / 512, v->cache[idx].data) != 0) {
+                v->cache[idx].block_num = 0;
+                v->cache[idx].age = 0;
+                return (uint8_t *)0;
+            }
         }
-    } else {
-        s_cache_age++;
-        s_cache[idx].age = s_cache_age;
     }
-
-    return s_cache[idx].data;
+    if (fresh) {
+        __builtin_memset(v->cache[idx].data, 0, v->block_size);
+        v->cache[idx].dirty = 1;
+    }
+    v->cache[idx].age = ++v->age;
+    return v->cache[idx].data;
 }
+
+int ext2_volume_cached(ext2_volume_t *v, uint32_t blk) { return volume_find(v, blk) >= 0; }
+uint8_t *ext2_volume_block(ext2_volume_t *v, uint32_t blk) { return cache_slot(v, blk, 0); }
+uint8_t *cache_get_slot(uint32_t blk) { return ext2_volume_block(&ext2_root, blk); }
+uint8_t *ext2_volume_zero(ext2_volume_t *v, uint32_t blk)
+{ return v->writable ? cache_slot(v, blk, 1) : 0; }
+uint8_t *cache_zero_new(uint32_t blk) { return ext2_volume_zero(&ext2_root, blk); }
 
 /* ------------------------------------------------------------------ */
 /* ext2_sync — flush all dirty cache slots to disk                     */
@@ -146,33 +131,37 @@ uint8_t *cache_get_slot(uint32_t block_num)
 
 int ext2_sync(void)
 {
-    int i;
-    int flushed = 0;
-
     /* Lock ordering: sched_lock > ext2_lock.  ext2_sync may be called from
      * sched_exit (which holds sched_lock), so acquiring ext2_lock here is
      * safe — it is the inner lock. */
     irqflags_t fl = ext2_lock_acquire();
-    if (!s_mounted || !s_dev) {
-        ext2_lock_release(fl);
-        return 0;
-    }
-    for (i = 0; i < CACHE_SLOTS; i++) {
-        if (s_cache[i].dirty && s_cache[i].block_num != 0) {
-            uint64_t lba = (uint64_t)s_cache[i].block_num *
-                           (s_block_size / 512);
-            s_cache_dev_writes++;
-            if (s_dev->write(s_dev, lba, s_block_size / 512,
-                             s_cache[i].data) != 0) {
+    int rc = ext2_root.journal ? journal_sync(ext2_root.journal) :
+             s_mounted && s_dev ? ext2_volume_sync(&ext2_root) : 0;
+    ext2_lock_release(fl);
+    return rc;
+}
+
+int ext2_volume_sync(ext2_volume_t *v)
+{
+    if (!v->writable) return 0;
+    blkdev_t *dev = v->dev;
+    uint32_t sectors = v->block_size / 512;
+    int flushed = 0;
+    for (int i = 0; i < CACHE_SLOTS; i++) {
+        cache_slot_t *slot = &v->cache[i];
+        if (slot->dirty && slot->block_num != 0) {
+            uint64_t lba = (uint64_t)slot->block_num * sectors;
+            v->writes++;
+            if (dev->write(dev, lba, sectors, slot->data) != 0) {
                 /* Leave the block dirty so a later sync retries it (this loop
                  * runs once, so keeping it dirty can't livelock), and latch the
                  * error for the return below. */
                 printk("[EXT2] WARN: sync writeback failed for block %u\n",
-                       s_cache[i].block_num);
-                s_fs_io_error = 1;
+                       slot->block_num);
+                v->write_error = 1;
                 continue;
             }
-            s_cache[i].dirty = 0;
+            slot->dirty = 0;
             flushed++;
         }
     }
@@ -182,45 +171,56 @@ int ext2_sync(void)
      * safe because the bitmap remains authoritative, while publishing a new
      * count before its bitmap could lose reusable space after a crash.
      *
-     * The primary GDT is one 4 KiB block for EXT2_MAX_GROUPS descriptors. The
-     * superblock lives at byte 1024 (512-byte LBAs 2-3) for every supported
-     * block size. Backup copies are recovery snapshots and need not be updated
-     * during normal operation. */
-    if (!s_fs_io_error) {
-        uint32_t bgd_block = (s_sb.s_first_data_block == 1) ? 2 : 1;
-        uint8_t *bgd = cache_get_slot(bgd_block);
-        if (!bgd) {
-            s_fs_io_error = 1;
-        } else {
-            uint32_t n = s_num_groups * sizeof(ext2_bgd_t);
-            uint32_t j;
-            for (j = 0; j < n; j++)
-                bgd[j] = ((uint8_t *)s_bgd)[j];
-            uint64_t lba = (uint64_t)bgd_block * (s_block_size / 512);
-            s_cache_dev_writes++;
-            if (s_dev->write(s_dev, lba, s_block_size / 512, bgd) != 0)
-                s_fs_io_error = 1;
+     * Update only changed primary descriptor blocks. Backups are snapshots.
+     * Preserve trailing bytes of the last block, and keep failed writes
+     * pending for retry (including the final superblock commit). */
+    uint32_t per = v->block_size / sizeof(ext2_bgd_t);
+    uint32_t blocks = (v->groups + per - 1) / per;
+    int changed = 0;
+    for (uint32_t b = 0; b < blocks && !v->write_error && !v->extents; b++) {
+        if (!v->gdt_dirty[b]) continue;
+        changed = 1;
+        uint32_t num = v->sb.s_first_data_block + 1 + b;
+        uint8_t *data = ext2_volume_block(v, num);
+        if (!data) {
+            v->write_error = 1;
+            break;
         }
+        uint32_t count = v->groups - b * per;
+        if (count > per) count = per;
+        __builtin_memcpy(data, v->descs + b * per, count * sizeof(ext2_bgd_t));
+        v->writes++;
+        if (dev->write(dev, (uint64_t)num * sectors, sectors, data) != 0)
+            v->write_error = 1;
     }
-    if (!s_fs_io_error) {
+    if (v->extents && !v->write_error) {
+        /* Modern writers stage the checksum-bearing descriptor blocks
+         * before the cache drain; never overwrite them with 32-byte copies. */
+        blocks=(v->groups*v->desc_size + v->block_size-1)/v->block_size;
+        for (uint32_t b=0; b<blocks; b++) changed |= v->gdt_dirty[b];
+    }
+    if (changed && !v->write_error) {
         uint8_t sb_buf[1024];
-        if (s_dev->read(s_dev, 2, 2, sb_buf) != 0) {
-            s_fs_io_error = 1;
+        if (dev->read(dev, 2, 2, sb_buf) != 0) {
+            v->write_error = 1;
         } else {
-            uint8_t *src = (uint8_t *)&s_sb;
+            uint8_t *src = (uint8_t *)&v->sb;
             uint32_t j;
             /* Totals + free counts are the first five uint32 fields. */
             for (j = 0; j < 5 * sizeof(uint32_t); j++)
                 sb_buf[j] = src[j];
-            if (s_dev->write(s_dev, 2, 2, sb_buf) != 0)
-                s_fs_io_error = 1;
+            if (v->checksummed) ext_put32(sb_buf+1020,ext_crc32c(UINT32_MAX,sb_buf,1020));
+            if (dev->write(dev, 2, 2, sb_buf) != 0)
+                v->write_error = 1;
+            else
+                __builtin_memset(v->gdt_dirty, 0, blocks);
         }
     }
 
-    int err = s_fs_io_error;
-    s_fs_io_error = 0;              /* consume-on-report */
-    ext2_lock_release(fl);
-    printk("[EXT2] sync: flushed %u dirty blocks\n", (uint32_t)flushed);
+    int err = v->write_error;
+    v->write_error = 0;              /* consume-on-report */
+    if (!(v->sb.s_feature_compat & EXT_HAS_JOURNAL))
+        printk("[EXT2] sync: flushed %u dirty blocks\n", (uint32_t)flushed);
     return err ? -EIO : 0;
 }
 

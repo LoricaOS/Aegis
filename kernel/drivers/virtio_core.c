@@ -106,11 +106,18 @@ virtio_reset(virtio_dev_t *d)
 int
 virtio_negotiate(virtio_dev_t *d, uint32_t want_features)
 {
+    return virtio_negotiate_optional(d, want_features, 0);
+}
+
+int
+virtio_negotiate_optional(virtio_dev_t *d, uint32_t want_features,
+                          uint32_t optional_features)
+{
 #ifdef CONFIG_VIRTIO_MMIO
     if (d->is_mmio) {
         /* Offer the low-word subset we support + VIRTIO_F_VERSION_1 (high word). */
         mmio_wr(d, VMMIO_DEVICE_FEATURES_SEL, 0);
-        (void)mmio_rd(d, VMMIO_DEVICE_FEATURES);
+        want_features |= mmio_rd(d, VMMIO_DEVICE_FEATURES) & optional_features;
         mmio_wr(d, VMMIO_DRIVER_FEATURES_SEL, 0);
         mmio_wr(d, VMMIO_DRIVER_FEATURES, want_features);
         mmio_wr(d, VMMIO_DRIVER_FEATURES_SEL, 1);
@@ -129,7 +136,7 @@ virtio_negotiate(virtio_dev_t *d, uint32_t want_features)
 #endif
     volatile virtio_pci_common_cfg_t *c = d->common;
     c->device_feature_select = 0;
-    (void)c->device_feature;
+    want_features |= c->device_feature & optional_features;
 
     c->driver_feature_select = 0;
     c->driver_feature        = want_features;

@@ -242,7 +242,10 @@ static int tcp_send_syn(netdev_t *dev, tcp_conn_t *conn, uint8_t flags)
     tcp_hdr_t *hdr = (tcp_hdr_t *)txbuf;
     hdr->src_port = htons(conn->local_port);
     hdr->dst_port = htons(conn->remote_port);
-    hdr->seq      = htonl(conn->snd_nxt);
+    /* SYN consumes one sequence number. Until it is ACKed, SND.UNA is the
+     * ISN for every attempt (including SYN-ACK); SND.NXT is already one
+     * ahead on a retry, even if ARP deferred the original transmission. */
+    hdr->seq      = htonl(conn->snd_una);
     hdr->ack      = (flags & TCP_ACK) ? htonl(conn->rcv_nxt) : 0;
     hdr->data_off = (uint8_t)((tcp_len / 4) << 4);
     hdr->flags    = flags;
@@ -262,7 +265,7 @@ static int tcp_send_syn(netdev_t *dev, tcp_conn_t *conn, uint8_t flags)
     sum += net_checksum(txbuf, tcp_len);
     hdr->checksum = net_checksum_finish(sum);
 
-    return ip_send(dev, conn->remote_ip, IP_PROTO_TCP, txbuf, tcp_len);
+    return ip_send_from(dev, conn->local_ip, conn->remote_ip, IP_PROTO_TCP, txbuf, tcp_len);
 }
 
 int tcp_send_segment(netdev_t *dev, tcp_conn_t *conn,
@@ -297,7 +300,7 @@ int tcp_send_segment(netdev_t *dev, tcp_conn_t *conn,
     sum += net_checksum(txbuf, tcp_len);
     hdr->checksum = net_checksum_finish(sum);
 
-    return ip_send(dev, conn->remote_ip, IP_PROTO_TCP, txbuf, tcp_len);
+    return ip_send_from(dev, conn->local_ip, conn->remote_ip, IP_PROTO_TCP, txbuf, tcp_len);
 }
 
 /* tcp_send_at_seq — like tcp_send_segment but stamps an explicit sequence
@@ -336,7 +339,7 @@ static int tcp_send_at_seq(netdev_t *dev, tcp_conn_t *conn, uint8_t flags,
     sum += net_checksum(txbuf, tcp_len);
     hdr->checksum = net_checksum_finish(sum);
 
-    return ip_send(dev, conn->remote_ip, IP_PROTO_TCP, txbuf, tcp_len);
+    return ip_send_from(dev, conn->local_ip, conn->remote_ip, IP_PROTO_TCP, txbuf, tcp_len);
 }
 
 /* tcp_unacked — bytes in sbuf awaiting ACK == SND.NXT - SND.UNA. */
@@ -494,6 +497,7 @@ void tcp_rx(netdev_t *dev, ip4_addr_t src_ip, ip4_addr_t dst_ip,
     uint8_t  flags = seg->flags;
 
     tcp_conn_t *conn = tcp_find(src_ip, remote_port, dst_ip, local_port);
+    if (conn && conn->dev != dev) goto out;
 
     if (!conn) {
         if (flags & TCP_SYN) {
@@ -533,8 +537,8 @@ void tcp_rx(netdev_t *dev, ip4_addr_t src_ip, ip4_addr_t dst_ip,
             conn->remote_ip   = src_ip;
             conn->remote_port = remote_port;
             conn->rcv_nxt     = seq + 1;
-            conn->snd_nxt     = isn;
-            conn->snd_una     = conn->snd_nxt;
+            conn->snd_una     = isn;
+            conn->snd_nxt     = isn + 1u;
             conn->snd_wnd     = ntohs(seg->window);   /* SYN window: unscaled */
             conn->listener_id = listener->sock_id;
             /* Not accepted yet: no socket owns this half-open conn. Leave it
@@ -559,7 +563,6 @@ void tcp_rx(netdev_t *dev, ip4_addr_t src_ip, ip4_addr_t dst_ip,
                 conn->snd_mss = tcp_parse_mss(opts, optlen);
             }
             tcp_send_syn(dev, conn, TCP_SYN | TCP_ACK);
-            conn->snd_nxt++;
             conn->retransmit_at    = (uint32_t)arch_get_ticks() + TCP_RTO_INITIAL;
             conn->retransmit_count = 0;
         }
@@ -1209,7 +1212,7 @@ tcp_pick_local_port(ip4_addr_t dst_ip, uint16_t dst_port)
 }
 
 int
-tcp_listen(uint16_t port, uint32_t sock_id)
+tcp_listen(uint16_t port, uint32_t sock_id, ip4_addr_t local_ip)
 {
     irqflags_t fl = spin_lock_irqsave(&tcp_lock);
     uint32_t i;
@@ -1229,6 +1232,7 @@ tcp_listen(uint16_t port, uint32_t sock_id)
         if (s_tcp[i].state == TCP_CLOSED) {
             tcp_claim_slot(i);
             s_tcp[i].state      = TCP_LISTEN;
+            s_tcp[i].local_ip   = local_ip;
             s_tcp[i].local_port = port;
             s_tcp[i].sock_id    = sock_id;
             spin_unlock_irqrestore(&tcp_lock, fl);
@@ -1294,13 +1298,16 @@ tcp_unlisten(uint32_t owner, uint16_t port)
  * rings before the SYN so allocation failure is reported synchronously as
  * ENOMEM, and a SYN-ACK can always enter ESTABLISHED with usable rings. */
 int
-tcp_connect(uint32_t sock_id, ip4_addr_t dst_ip, uint16_t dst_port,
+tcp_connect(uint32_t sock_id, ip4_addr_t source, ip4_addr_t dst_ip, uint16_t dst_port,
             uint32_t *conn_id_out)
 {
-    extern netdev_t *netdev_get(const char *name);
     uint32_t isn;
     if (tcp_isn(&isn) != 0)
         return -EAGAIN;
+    /* netdev_poll_all holds the registry lock into tcp_rx → tcp_lock. */
+    ip4_addr_t local;
+    netdev_t *dev = ip_route(dst_ip, source, &local);
+    if (!local || !dst_ip) return -EHOSTUNREACH;
     irqflags_t fl = spin_lock_irqsave(&tcp_lock);
     uint32_t i;
     for (i = 0; i < TCP_MAX_CONNS; i++) {
@@ -1311,13 +1318,7 @@ tcp_connect(uint32_t sock_id, ip4_addr_t dst_ip, uint16_t dst_port,
                 return -ENOMEM;
             }
             s_tcp[i].state       = TCP_SYN_SENT;
-            net_get_config(&s_tcp[i].local_ip, (ip4_addr_t *)0, (ip4_addr_t *)0);
-            /* Loopback: use 127.0.0.1 as local IP (net_get_config returns
-             * 0.0.0.0 when no NIC is configured). */
-            if ((ntohl(dst_ip) >> 24) == 127)
-                s_tcp[i].local_ip = dst_ip;  /* 127.0.0.1 */
-            else if (s_tcp[i].local_ip == 0 && dst_ip == s_tcp[i].local_ip)
-                s_tcp[i].local_ip = dst_ip;  /* self-connect */
+            s_tcp[i].local_ip    = local;
             s_tcp[i].local_port  = tcp_pick_local_port(dst_ip, dst_port);
             if (s_tcp[i].local_port == 0) {      /* no free 4-tuple */
                 s_tcp[i].state = TCP_CLOSED;
@@ -1327,30 +1328,24 @@ tcp_connect(uint32_t sock_id, ip4_addr_t dst_ip, uint16_t dst_port,
             s_tcp[i].remote_ip   = dst_ip;
             s_tcp[i].remote_port = dst_port;
             s_tcp[i].sock_id     = sock_id;
-            s_tcp[i].snd_nxt     = isn;
-            s_tcp[i].snd_una     = s_tcp[i].snd_nxt;
+            s_tcp[i].snd_una     = isn;
+            s_tcp[i].snd_nxt     = isn + 1u;
             /* RFC 7323: offer window scaling on our SYN.  rcv_wscale set now so
              * tcp_send_syn emits the WScale option; the SYN-ACK handler keeps it
              * if the peer reciprocates, else resets it to 0 (no scaling). */
             s_tcp[i].rcv_wscale  = TCP_RCV_WSCALE;
-            *conn_id_out = i;
-            netdev_t *dev = netdev_get("eth0");
             s_tcp[i].dev = dev;
-            /* Set retransmit far enough in the future that tcp_tick won't
-             * fire before we send the SYN.  We must release tcp_lock before
-             * tcp_send_segment because ip_send → arp_resolve may block. */
-            s_tcp[i].retransmit_at = (uint32_t)arch_get_ticks() + TCP_RTO_INITIAL + 200;
             /* Snapshot the wire-visible fields before dropping tcp_lock.  The
              * live slot can be closed by RX and reclaimed on another CPU while
              * ip_send blocks in ARP; packet construction must not follow that
              * reusable slot after unlock. */
             tcp_conn_t wire = s_tcp[i];
-            s_tcp[i].snd_nxt++;
             s_tcp[i].retransmit_at = (uint32_t)arch_get_ticks() + TCP_RTO_INITIAL;
+            /* Publish to the pinned socket before RX or the timer can see
+             * SYN_SENT. All synchronous failures leave the id untouched. */
+            *conn_id_out = i;
             spin_unlock_irqrestore(&tcp_lock, fl);
             tcp_send_syn(dev, &wire, TCP_SYN);
-            /* wire retained the ISN while the live slot advanced to ISN+1, so
-             * the peer's ACK matches without exposing the slot after unlock. */
             return 0;
         }
     }

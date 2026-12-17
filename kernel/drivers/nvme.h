@@ -91,10 +91,6 @@ void nvme_set_dma_offset(uint64_t off);
  * RPi5 Broadcom RC. Call before nvme_init; default is coherent (0). */
 void nvme_set_dma_noncoherent(int nc);
 
-/* Commit the drive's volatile write cache to media (NVMe FLUSH).
- * No-op when no NVMe controller is present. Called from sys_sync. */
-void nvme_flush(void);
-
 /* SMART / Health information from the controller's Get Log Page (LID 0x02). */
 typedef struct {
     uint8_t  critical_warning;   /* nonzero = a health bit is set */

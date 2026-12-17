@@ -8,24 +8,14 @@
  */
 
 #include "ext2_internal.h"
+#include "journal.h"
+#include "kva.h"
 #include "spinlock.h"
 #include "smp.h"   /* percpu_self()->cpu_id for the recursive lock owner */
 #include "sched.h"
 #include "proc.h"
 #include "ext2_vfs.h"
 #include "vfs.h"   /* vfs_open/vfs_file_t — ext2_anchors_reload reads /etc/aegis/anchors */
-
-/* ext2_internal.h defines EIO/EINVAL/etc. but not EFBIG.  ext2_write needs
- * it to reject writes that would exceed the driver's max file size. */
-#ifndef EFBIG
-#define EFBIG        27
-#endif
-
-/* Maximum file size this driver supports — see ext2_max_file_size() below.
- * The on-disk ext2 inode stores only the low 32 bits of the size in i_size
- * (this driver does not implement the i_size_high / i_dir_acl 64-bit
- * extension), so files are inherently below 4 GiB. */
-static uint64_t ext2_max_file_size(void);
 
 spinlock_t ext2_lock = SPINLOCK_INIT;
 
@@ -112,12 +102,41 @@ static uint32_t ext2_now(void)
 }
 static uint32_t ext2_block_num_impl(const ext2_inode_t *inode, uint32_t file_block,
                                    int *status);
-static uint32_t ext2_ind_get(uint32_t blk, uint32_t idx);
 static int      ext2_read_symlink_target_impl(uint32_t ino, char *buf, uint32_t bufsiz);
 static int      ext2_walk_impl(uint32_t start_ino, uint32_t root_ino,
                                const char *path, uint32_t *inode_out,
                                int follow_final, int *touched);
 static void     icache_clear(void);   /* parsed-inode cache; defined below */
+
+/* Keep the existing root policy and namespace locking. The outermost
+ * mutation owns the transaction, even when rename calls rmdir or an fd
+ * operation updates an inode under an existing recursive root lock. */
+static unsigned root_tx_depth;
+static int root_tx_error;
+
+static int root_begin(void)
+{
+    if (!ext2_root.journal) return 0;
+    if (!root_tx_depth) {
+        if (journal_begin(ext2_root.journal)) return -EIO;
+        root_tx_error=0;
+    }
+    root_tx_depth++;
+    return 0;
+}
+
+static int root_finish(irqflags_t fl, int rc)
+{
+    if (ext2_root.journal) {
+        if (rc<0 && !root_tx_error) root_tx_error=rc;
+        if (!--root_tx_depth) {
+            rc=journal_finish(ext2_root.journal,root_tx_error ? root_tx_error : rc);
+            if (rc<0) icache_clear();
+        }
+    }
+    ext2_lock_release(fl);
+    return rc;
+}
 
 int ext2_read_inode(uint32_t ino, ext2_inode_t *out)
 {
@@ -130,9 +149,8 @@ int ext2_read_inode(uint32_t ino, ext2_inode_t *out)
 int ext2_write_inode(uint32_t ino, const ext2_inode_t *inode)
 {
     irqflags_t fl = ext2_lock_acquire();
-    int r = ext2_write_inode_impl(ino, inode);
-    ext2_lock_release(fl);
-    return r;
+    if (root_begin()) { ext2_lock_release(fl); return -EIO; }
+    return root_finish(fl,ext2_write_inode_impl(ino,inode));
 }
 
 uint32_t ext2_block_num(const ext2_inode_t *inode, uint32_t file_block)
@@ -162,49 +180,43 @@ static int ext2_walk(const char *path, uint32_t *inode_out, int follow_final,
 }
 
 /* ------------------------------------------------------------------ */
-/* Shared globals — accessed by ext2_cache.c and ext2_dir.c via extern */
+/* Writable boot volume and allocator                                 */
 /* ------------------------------------------------------------------ */
 
-blkdev_t *s_dev;
-ext2_superblock_t s_sb;
-uint32_t s_block_size;
-uint32_t s_num_groups;
-ext2_bgd_t s_bgd[EXT2_MAX_GROUPS];
+/* Single-group boot modules don't need an allocation. Larger disks get an
+ * exact-sized table plus the two per-group search hints, never on the stack. */
+ext2_volume_t ext2_root = { .block_hint = ext2_root.hints,
+                           .inode_hint = ext2_root.hints + 1, .writable = 1 };
 int s_mounted = 0;
 
-/* Per-group allocation resume-hints (block + inode bitmaps).  The bitmap scan
- * in ext2_alloc_block/ext2_alloc_inode used to restart at bit 0 on every call,
- * so the k-th allocation in a group scanned past the k-1 already-set bits —
- * O(n²) per group, the dominant CPU cost when writing a large file or
- * extracting an install (thousands of sequential allocations).  The hint
- * records the next bit to try; the scan resumes there and only wraps to
- * [0, hint) if the tail is full, so a freed low bit is still found (correctness
- * preserved) while sequential allocation is amortized O(1).  Reset at mount. */
-static uint32_t s_blk_hint[EXT2_MAX_GROUPS];
-static uint32_t s_ino_hint[EXT2_MAX_GROUPS];
-
-/* Largest file this driver can address, derived from the mounted block size:
- * direct (12) + single-indirect (ppb) + double-indirect (ppb*ppb) data blocks,
- * where ppb = block_size/4.  This is ≈67 MiB at 1 KiB blocks and ≈4 GiB at
- * 4 KiB blocks.  Capped one block below 4 GiB because i_size is a 32-bit field
- * and every derived byte offset / file_block must stay within uint32.  The old
- * fixed 256 MiB cap truncated large downloads (e.g. a 279 MB herald package)
- * even though 4 KiB-block filesystems can address far more.  Triple-indirect is
- * not implemented, so this is the true ceiling. */
-static uint64_t ext2_max_file_size(void)
+/* The logical block number still fits in 32 bits at all three supported
+ * block sizes. i_blocks counts allocated sectors, not holes; enforce that
+ * separate limit when a branch is actually allocated. */
+static uint64_t ext2_max_file_size(const ext2_volume_t *v)
 {
-    uint64_t ppb    = (uint64_t)s_block_size / 4u;
-    uint64_t blocks = 12u + ppb + ppb * ppb;
-    uint64_t bytes  = blocks * (uint64_t)s_block_size;
-    uint64_t cap    = (uint64_t)0xFFFFFFFFu - (uint64_t)s_block_size;
+    uint64_t n = v->block_size / 4u;
+    uint64_t bytes = (12 + n + n*n + n*n*n) * v->block_size;
+    /* Keep the logical ceiling within the Linux ext2 sector-count range.
+     * Never write high size bits without the large_file feature. */
+    uint64_t cap = (v->sb.s_rev_level && (v->sb.s_feature_ro_compat & EXT2_RO_LARGE_FILE))
+                 ? (uint64_t)UINT32_MAX * 512 : INT32_MAX;
     return bytes < cap ? bytes : cap;
+}
+
+int64_t ext2_volume_size(const ext2_volume_t *v, const ext2_inode_t *inode)
+{
+    if ((inode->i_mode & EXT2_S_IFMT) != EXT2_S_IFREG)
+        return inode->i_size;
+    uint64_t bytes = inode->i_size | ((uint64_t)inode->i_dir_acl << 32);
+    if (bytes > ext2_max_file_size(v)) return -EIO;
+    return (int64_t)bytes;
 }
 
 /* See ext2_internal.h for why every directory walker must go through this. */
 uint32_t ext2_dir_size(const ext2_inode_t *inode)
 {
-    uint64_t max = ext2_max_file_size();
-    return (uint64_t)inode->i_size > max ? (uint32_t)max : inode->i_size;
+    uint32_t max = UINT32_MAX - s_block_size;
+    return inode->i_size > max ? max : inode->i_size;
 }
 
 /* Inode of /etc/shadow on the mounted ext2 volume.  Populated at mount
@@ -384,87 +396,155 @@ ext2_ino_is_guarded(uint32_t ino)
  * in-memory copy of (ext2_superblock_t) — is preserved.  The superblock block
  * is never held in the block cache, so a direct device RMW is coherent.
  * Caller holds ext2_lock. */
-static void ext2_super_write_state(uint16_t state)
+int ext2_volume_state(ext2_volume_t *v, uint16_t state)
 {
     uint8_t sb_buf[1024];
-    if (!s_dev)
-        return;
-    if (s_dev->read(s_dev, 2, 2, sb_buf) < 0)
-        return;
+    if (!v->writable || !v->dev || v->dev->read(v->dev, 2, 2, sb_buf) != 0)
+        return -EIO;
     sb_buf[58] = (uint8_t)(state & 0xffu);
     sb_buf[59] = (uint8_t)((state >> 8) & 0xffu);
-    s_dev->write(s_dev, 2, 2, sb_buf);
-    s_sb.s_state = state;
+    if (v->dev->write(v->dev, 2, 2, sb_buf) != 0) return -EIO;
+    v->sb.s_state = state;
+    return 0;
 }
 
-void ext2_mark_clean(void)
+int ext2_mark_clean(void)
 {
     irqflags_t fl = ext2_lock_acquire();
-    if (s_mounted && s_dev)
-        ext2_super_write_state((uint16_t)(s_sb.s_state | EXT2_VALID_FS));
+    int rc = 0;
+    if (ext2_root.journal) rc=journal_sync(ext2_root.journal);
+    else if (s_mounted && s_dev)
+        rc = ext2_volume_state(&ext2_root, (uint16_t)(s_sb.s_state | EXT2_VALID_FS));
     ext2_lock_release(fl);
+    return rc;
 }
 
 /* ------------------------------------------------------------------ */
 /* ext2_mount                                                          */
 /* ------------------------------------------------------------------ */
 
-int ext2_mount(const char *devname)
+int ext2_backup_group(const ext2_volume_t *v, uint32_t g)
 {
-    irqflags_t fl = ext2_lock_acquire();
-    uint32_t i;
-
-    /* Initialise cache slots to age 0 (unused) */
-    for (i = 0; i < CACHE_SLOTS; i++) {
-        s_cache[i].block_num = 0;
-        s_cache[i].dirty = 0;
-        s_cache[i].age = 0;
+    if (g <= 1 || !(v->sb.s_feature_ro_compat & EXT2_RO_SPARSE_SUPER))
+        return 1;
+    for (unsigned base = 3; base <= 7; base += 2) {
+        uint32_t n = g;
+        while (n % base == 0) n /= base;
+        if (n == 1) return 1;
     }
+    return 0;
+}
 
-    /* Reset per-group allocation resume-hints for this mount. */
-    for (i = 0; i < EXT2_MAX_GROUPS; i++) {
-        s_blk_hint[i] = 0;
-        s_ino_hint[i] = 0;
+/* Validate the complete layout before the first write, including a short
+ * final group. Classic tables are group-local; ext4 may pack the tables
+ * of several groups into a single flex group. */
+static int ext2_load_groups(ext2_volume_t *v, uint32_t reserved)
+{
+    const ext2_superblock_t *sb = &v->sb;
+    uint32_t per = v->block_size / v->desc_size;
+    uint32_t blocks = (v->groups + per - 1) / per;
+    uint32_t isz = sb->s_rev_level ? sb->s_inode_size : 128;
+    uint32_t table = (sb->s_inodes_per_group * isz + v->block_size - 1) / v->block_size;
+    for (uint32_t i = 0; i < blocks; i++) {
+        uint8_t *src = ext2_volume_block(v, sb->s_first_data_block + 1 + i);
+        if (!src) return -EIO;
+        uint32_t count = v->groups - i * per;
+        if (count > per) count = per;
+        for (uint32_t k = 0; k < count; k++) {
+            uint32_t g = i * per + k;
+            uint8_t *raw = src + k * v->desc_size;
+            if (v->extents && ext4_descriptor(v,g,raw,0)) return -EIO;
+            __builtin_memcpy(&v->descs[g],raw,sizeof(ext2_bgd_t));
+        }
     }
+    for (uint32_t g = 0; g < v->groups; g++) {
+        uint32_t first = sb->s_first_data_block + g * sb->s_blocks_per_group;
+        uint32_t end = first + sb->s_blocks_per_group;
+        if (end > sb->s_blocks_count) end = sb->s_blocks_count;
+        if (sb->s_feature_incompat & EXT_FLEX_BG) {
+            uint32_t span=1u<<v->flex_shift, base=g&~(span-1);
+            first=sb->s_first_data_block+base*sb->s_blocks_per_group;
+            end=first+span*sb->s_blocks_per_group;
+            if (end>sb->s_blocks_count) end=sb->s_blocks_count;
+            if (ext2_backup_group(v,base)) first+=1+blocks+reserved;
+            const ext2_bgd_t *a=&v->descs[g];
+            for (uint32_t other=base;other<g;other++) {
+                const ext2_bgd_t *b=&v->descs[other];
+                uint32_t lo[]={a->bg_block_bitmap,a->bg_inode_bitmap,a->bg_inode_table};
+                uint32_t prev[]={b->bg_block_bitmap,b->bg_inode_bitmap,b->bg_inode_table};
+                for (unsigned i=0;i<3;i++)
+                    for (unsigned k=0;k<3;k++)
+                        if ((uint64_t)lo[i] < (uint64_t)prev[k]+(k==2 ? table : 1) &&
+                            (uint64_t)prev[k] < (uint64_t)lo[i]+(i==2 ? table : 1))
+                            return -EIO;
+            }
+        } else if (ext2_backup_group(v, g)) first += 1 + blocks + reserved;
+        const ext2_bgd_t *d = &v->descs[g];
+        uint32_t bb = d->bg_block_bitmap, ib = d->bg_inode_bitmap, it = d->bg_inode_table;
+        if (bb < first || bb >= end || ib < first || ib >= end || bb == ib ||
+            it < first || it >= end || table > end - it ||
+            (bb >= it && bb - it < table) || (ib >= it && ib - it < table))
+            return -EIO;
+    }
+    return 0;
+}
 
-    /* Drop any parsed inodes cached from a previous mount. */
-    icache_clear();
+void ext2_volume_drop(ext2_volume_t *v)
+{
+    if (v->pages) kva_free_pages(v->descs, v->pages);
+    v->pages = 0;
+    v->descs = &v->first;
+    v->dev = 0;
+}
 
-    /* Reset the ancestor-guard set for this mount (repopulated below). */
-    s_guard_count = 0;
+/* Probe into an unpublished instance. No writes, including on rejection. */
+int ext2_volume_load(ext2_volume_t *v, blkdev_t *dev)
+{
+    return ext_load_data(v,dev,2,0);
+}
 
-    int ret = -1;
-
-    s_dev = blkdev_get(devname);
-    if (!s_dev)
-        goto mount_out;  /* silent — no NVMe on -machine pc */
-
-    /* Superblock is at byte offset 1024 from partition start.
-     * blkdev uses 512-byte sectors: LBA 2 = byte 1024. */
+int ext_load_data(ext2_volume_t *v, blkdev_t *dev, unsigned version, int writable)
+{
+    __builtin_memset(v, 0, sizeof(*v));
+    v->descs = &v->first;
+    if (!dev || !dev->read || dev->block_size != 512 || dev->block_count < 4)
+        return -ENODEV;
+    v->dev = dev;
+    ext2_superblock_t *sb = &v->sb;
     uint8_t sb_buf[1024];
-    if (s_dev->read(s_dev, 2, 2, sb_buf) < 0)
-        goto mount_out;
-
-    /* Copy superblock from start of buffer */
-    uint8_t *src = sb_buf;
-    uint8_t *dst = (uint8_t *)&s_sb;
-    for (i = 0; i < sizeof(ext2_superblock_t); i++)
-        dst[i] = src[i];
-
-    if (s_sb.s_magic != EXT2_MAGIC)
-        goto mount_out;
+    if (dev->read(dev, 2, 2, sb_buf) != 0) return -EIO;
+    __builtin_memcpy(sb, sb_buf, sizeof(*sb));
+    if (sb->s_magic != EXT2_MAGIC) return -ENODEV;
+    if (version>=3) v->orphan=ext_u32(sb_buf+232);
+    if (v->orphan && !(sb->s_feature_compat & EXT_HAS_JOURNAL)) return -EUCLEAN;
+    if (version>=3 && !writable && (sb->s_feature_compat & EXT_HAS_JOURNAL) &&
+        ((sb->s_feature_incompat & EXT_NEEDS_RECOVERY) || v->orphan)) return -EUCLEAN;
+    v->desc_size = sizeof(ext2_bgd_t);
+    v->writable = writable;
+    if (sb->s_rev_level > 1) return -EOPNOTSUPP;
+    if (version == 4) {
+        int rc = ext4_geometry(v,sb_buf);
+        if (rc) return rc;
+    } else {
+        uint32_t journal = version == 3 ? EXT_HAS_JOURNAL : 0;
+        uint32_t recover = version == 3 && writable ? EXT_NEEDS_RECOVERY : 0;
+        if ((sb->s_feature_compat & ~EXT2_COMPAT_SUPPORTED) != journal ||
+            (sb->s_feature_incompat & ~(EXT2_INCOMPAT_FILETYPE | recover)) ||
+            (sb->s_feature_ro_compat & ~(EXT2_RO_SPARSE_SUPER | EXT2_RO_LARGE_FILE)))
+            return -EOPNOTSUPP;
+    }
+    if (version >= 3 && (sb->s_rev_level != 1 || sb->s_state != EXT2_VALID_FS ||
+        sb->s_first_ino < 11 ||
+        ((sb->s_feature_compat & EXT_HAS_JOURNAL) &&
+         (ext_u32(sb_buf+224)!=8 || ext_u32(sb_buf+228))))) return -EOPNOTSUPP;
 
     /* The whole driver assumes block size <= 4096: every cache slot is a
      * fixed 4096-byte buffer (cache_slot_t.data[4096] in ext2_internal.h)
      * and cache_get_slot reads s_block_size/512 sectors into it.  A larger
      * block (s_log_block_size > 2 → > 4096 bytes) would overflow that buffer
      * and clobber adjacent cache slots, so reject it at mount time. */
-    if (s_sb.s_log_block_size > 2) {   /* block size > 4096 unsupported */
-        printk("[EXT2] FAIL: invalid log_block_size %u\n",
-               (unsigned)s_sb.s_log_block_size);
-        goto mount_out;
-    }
-    s_block_size = 1024u << s_sb.s_log_block_size;
+    if (sb->s_log_block_size > 2) return -EINVAL;
+    uint32_t bs = v->block_size = 1024u << sb->s_log_block_size;
     /* s_inode_size must be a power of two in [128, block_size].  The inode-read
      * path computes in_block = (index * inode_size) % s_block_size and copies a
      * fixed 128 bytes from cache_slot.data + in_block; a non-power-of-two size
@@ -472,76 +552,117 @@ int ext2_mount(const char *devname)
      * read runs past it into the adjacent cache slot (OOB read).  Requiring a
      * power of two <= block_size also guarantees block_size % inode_size == 0,
      * so every inode lies wholly within one block — true for any real ext2. */
-    if (s_sb.s_rev_level >= 1) {
-        uint32_t isz = s_sb.s_inode_size;
-        if (isz < 128 || isz > s_block_size || (isz & (isz - 1)) != 0) {
-            printk("[EXT2] FAIL: invalid inode_size %u (block_size=%u)\n",
-                   (unsigned)isz, (unsigned)s_block_size);
-            goto mount_out;
-        }
+    if (sb->s_rev_level >= 1) {
+        uint32_t isz = sb->s_inode_size;
+        if (isz < 128 || isz > bs || (isz & (isz - 1)) != 0) return -EINVAL;
     }
 
-    /* Validate the divisor fields BEFORE any division.  s_blocks_per_group is
-     * the divisor just below; s_inodes_per_group divides in ext2_read_inode /
-     * ext2_alloc_inode.  A crafted (or corrupt) image with either == 0 would
-     * otherwise trigger a divide-by-zero #DE kernel fault mid-mount.  Reject
-     * the mount instead (the kernel falls back to the RAM rootfs).  Also reject
-     * s_first_data_block > 1: the BGD-block computation below only handles the
-     * standard values (1 for 1 KiB blocks, 0 otherwise); a larger value would
-     * read the group descriptors from the wrong block. */
-    if (s_sb.s_blocks_per_group == 0 || s_sb.s_inodes_per_group == 0 ||
-        s_sb.s_first_data_block > 1) {
-        printk("[EXT2] FAIL: bad superblock geometry "
-               "(blocks_per_group=%u inodes_per_group=%u first_data_block=%u)\n",
-               (unsigned)s_sb.s_blocks_per_group,
-               (unsigned)s_sb.s_inodes_per_group,
-               (unsigned)s_sb.s_first_data_block);
-        goto mount_out;
+    /* Both per-group counts are divisors and each bitmap is one block. */
+    if (!sb->s_blocks_per_group || !sb->s_inodes_per_group ||
+        sb->s_blocks_per_group > 8u * bs || sb->s_inodes_per_group > 8u * bs ||
+        sb->s_first_data_block != (bs == 1024) ||
+        sb->s_blocks_count <= sb->s_first_data_block ||
+        (uint64_t)sb->s_blocks_count * (bs / 512) > dev->block_count)
+        return -EINVAL;
+    v->groups = 1 + (sb->s_blocks_count - sb->s_first_data_block - 1)
+                    / sb->s_blocks_per_group;
+    if (v->groups > EXT2_MAX_GROUPS ||
+        sb->s_inodes_count != v->groups * sb->s_inodes_per_group)
+        return -EINVAL;
+    if (v->groups > 1) {
+        uint32_t stride = sizeof(*v->descs) + 2 * sizeof(uint16_t);
+        uint32_t pages = (v->groups * stride + 4095) / 4096;
+        v->descs = kva_alloc_pages(pages);
+        if (!v->descs) return -ENOMEM;
+        v->pages = pages;
     }
+    v->block_hint = v->groups == 1 ? v->hints : (uint16_t *)(v->descs + v->groups);
+    v->inode_hint = v->block_hint + v->groups;
+    __builtin_memset(v->block_hint, 0, 2 * sizeof(uint16_t) * v->groups);
+    v->reserved_gdt = ext_u16(sb_buf+206);
+    int rc = ext2_load_groups(v, v->reserved_gdt);
+    if (rc) ext2_volume_drop(v);
+    return rc;
+}
 
-    /* Each group's inode/block bitmap is exactly one block (<= 4096 bytes), so a
-     * group can describe at most 8 * block_size objects.  The allocators and the
-     * unlink/rmdir bitmap-clear index bitmap[bit/8] directly from a one-block
-     * cache slot; an unbounded inodes_per_group/blocks_per_group (a crafted image
-     * can set either to e.g. 2^20) drives that index far past the slot — an OOB
-     * read+write into adjacent cache slots (kernel BSS).  Reject at mount. */
-    if (s_sb.s_inodes_per_group > 8u * s_block_size ||
-        s_sb.s_blocks_per_group > 8u * s_block_size) {
-        printk("[EXT2] FAIL: per-group count exceeds one bitmap block "
-               "(inodes_per_group=%u blocks_per_group=%u block_size=%u)\n",
-               (unsigned)s_sb.s_inodes_per_group,
-               (unsigned)s_sb.s_blocks_per_group,
-               (unsigned)s_block_size);
-        goto mount_out;
+/* Reload counters and invalidate staged cache entries on abort/recovery.
+ * The journal never changes filesystem geometry or the inode-8 mapping. */
+int ext_reload(ext2_volume_t *v)
+{
+    uint8_t b[1024];
+    if (v->dev->read(v->dev,2,2,b)) return -EIO;
+    if (v->checksummed && ext_crc32c(UINT32_MAX,b,1020)!=ext_u32(b+1020)) return -EIO;
+    v->sb.s_free_blocks_count=ext_u32(b+12);
+    v->sb.s_free_inodes_count=ext_u32(b+16);
+    v->sb.s_feature_incompat=ext_u32(b+96);
+    v->orphan=ext_u32(b+232);
+    __builtin_memset(v->cache,0,sizeof(v->cache));
+    __builtin_memset(v->gdt_dirty,0,sizeof(v->gdt_dirty));
+    v->write_error=0;
+    return ext2_load_groups(v,v->reserved_gdt);
+}
+
+int ext2_root_journaled(void) { return ext2_root.journal!=0; }
+
+/* Only the installation profile, never a generic foreign journal. Check
+ * this before replay: boot consumes executable and account data here. */
+int ext3_system_load(ext2_volume_t *v, blkdev_t *dev)
+{
+    uint8_t b[1024];
+    if (!dev->system || !dev->read || !dev->write || dev->block_size!=512 ||
+        dev->block_count<4 || dev->read(dev,2,2,b) ||
+        __builtin_memcmp(b+120,"lorica-journal",15) || ext_u32(b+24)!=2 ||
+        ext_u32(b+84)!=11 || ext_u32(b+32)!=32768 ||
+        !(ext_u32(b+96)&EXT2_INCOMPAT_FILETYPE) || blkdev_flush(dev)) return -EOPNOTSUPP;
+    int rc=ext_load_data(v,dev,3,1);
+    if (rc) return rc;
+    /* Setup's fixed journal and backup must agree. A volume label alone
+     * does not select a filesystem that offline recovery can maintain. */
+    ext2_inode_t in;
+    uint32_t first=ext_u32(b+268);
+    if (b[253]!=1 || !first || first+1024ULL>=v->sb.s_blocks_count ||
+        first+1024ULL>=32768 || ext2_volume_inode(v,8,&in) ||
+        in.i_size!=4096*1024 || in.i_blocks!=8*1025 || in.i_block[13] || in.i_block[14] ||
+        __builtin_memcmp(b+268,in.i_block,60)) rc=-EUCLEAN;
+    for (unsigned i=0;!rc && i<=12;i++)
+        if (in.i_block[i]!=first+i) rc=-EUCLEAN;
+    uint8_t *indirect=rc ? 0 : ext2_volume_block(v,first+12);
+    if (!indirect) rc=-EUCLEAN;
+    for (unsigned i=0;!rc && i<1024;i++)
+        if (ext_u32(indirect+4*i)!=(i<1012 ? first+13+i : 0)) rc=-EUCLEAN;
+    uint8_t *bits=rc ? 0 : ext2_volume_block(v,v->descs[0].bg_block_bitmap);
+    if (!bits) rc=-EUCLEAN;
+    for (unsigned i=first;!rc && i<=first+1024;i++)
+        if (!(bits[i/8]&(1u<<(i%8)))) rc=-EUCLEAN;
+    if (!rc) rc=journal_open(v,&v->journal);
+    if (rc) ext2_volume_drop(v);
+    return rc;
+}
+
+int ext2_mount(const char *devname)
+{
+    /* Only boot may establish the writable root. Secondary volumes use
+     * ext2_volume_load and never install global policy or allocation state. */
+    if (s_mounted) return -EBUSY;
+    blkdev_t *dev = blkdev_claim(devname);
+    if (!dev) return -ENODEV;
+    int rc=dev->write ? ext2_volume_load(&ext2_root,dev) : -EROFS;
+    if (rc==-EOPNOTSUPP && dev->system) rc=ext3_system_load(&ext2_root,dev);
+    if (!rc && dev->system && !ext2_root.journal &&
+        !__builtin_memcmp(s_sb.s_volume_name,"lorica-journal",15)) {
+        /* Missing has_journal is not permission to bypass journal checks. */
+        ext2_volume_drop(&ext2_root);
+        rc=-EUCLEAN;
     }
-
-    s_num_groups = (s_sb.s_blocks_count + s_sb.s_blocks_per_group - 1)
-                   / s_sb.s_blocks_per_group;
-    uint32_t max_groups = s_block_size / sizeof(ext2_bgd_t);
-    if (max_groups > EXT2_MAX_GROUPS)
-        max_groups = EXT2_MAX_GROUPS;
-    if (s_num_groups > max_groups) {
-        printk("[EXT2] FAIL: %u groups exceeds descriptor-block maximum %u\n",
-               (unsigned)s_num_groups, (unsigned)max_groups);
-        goto mount_out;
+    if (rc) {
+        blkdev_release(dev);
+        return -1;
     }
-
-    /* BGD table is at the block immediately after the superblock.
-     * For 1024-byte blocks: superblock is in block 1, BGD at block 2.
-     * For larger blocks:    superblock is in block 0, BGD at block 1. */
-    uint32_t bgd_block = (s_sb.s_first_data_block == 1) ? 2 : 1;
-
-    uint8_t *bgd_buf = cache_get_slot(bgd_block);
-    if (!bgd_buf)
-        goto mount_out;
-
-    uint32_t bgd_bytes = s_num_groups * sizeof(ext2_bgd_t);
-    src = bgd_buf;
-    dst = (uint8_t *)s_bgd;
-    for (i = 0; i < bgd_bytes; i++)
-        dst[i] = src[i];
-
-    s_mounted = 1;
+    irqflags_t fl = ext2_lock_acquire();
+    int ret = -1;
+    ext2_root.writable = 1;
+    icache_clear();
+    s_guard_count = 0;
 
     /* Unclean-shutdown detection: if the volume still has EXT2_VALID_FS set it
      * was cleanly unmounted; if not, a previous run left it dirty (crash / power
@@ -551,7 +672,14 @@ int ext2_mount(const char *devname)
     if (!(s_sb.s_state & EXT2_VALID_FS))
         printk("[EXT2] WARN: %s was not cleanly unmounted (s_state=%u)\n",
                devname, (unsigned)s_sb.s_state);
-    ext2_super_write_state((uint16_t)(s_sb.s_state & ~(uint16_t)EXT2_VALID_FS));
+    ext2_inode_t root;
+    if (ext2_volume_inode(&ext2_root, EXT2_ROOT_INODE, &root) ||
+        (root.i_mode & EXT2_S_IFMT) != EXT2_S_IFDIR ||
+        !root.i_size || root.i_size % s_block_size ||
+        (!ext2_root.journal &&
+         ext2_volume_state(&ext2_root, (uint16_t)(s_sb.s_state & ~EXT2_VALID_FS)) != 0))
+        goto mount_out;
+    s_mounted = 1;
 
     /* Record the inode of /etc/shadow for post-resolution capability
      * enforcement in vfs_open.  Must happen after s_mounted=1 so
@@ -611,11 +739,17 @@ int ext2_mount(const char *devname)
     ext2_guard_record_ancestors("/sbin");
     ext2_guard_record_ancestors("/lib");
 
-    printk("[EXT2] OK: mounted %s, %u blocks, %u inodes\n",
-           devname, s_sb.s_blocks_count, s_sb.s_inodes_count);
+    printk("[%s] OK: mounted %s, %u blocks, %u inodes\n",
+           ext2_root.journal ? "EXT3" : "EXT2", devname, s_sb.s_blocks_count, s_sb.s_inodes_count);
     ret = 0;
 mount_out:
     ext2_lock_release(fl);
+    if (ret) {
+        journal_close(ext2_root.journal);
+        ext2_root.journal=0;
+        ext2_volume_drop(&ext2_root);
+        blkdev_release(dev);
+    }
     return ret;
 }
 
@@ -714,33 +848,26 @@ static int icache_get(uint32_t ino, ext2_inode_t *out)
 /* ext2_read_inode (internal)                                          */
 /* ------------------------------------------------------------------ */
 
+int ext2_volume_inode(ext2_volume_t *v, uint32_t ino, ext2_inode_t *out)
+{
+    if (!ino || ino > v->sb.s_inodes_count) return -EIO;
+    uint32_t group = (ino - 1) / v->sb.s_inodes_per_group;
+    uint32_t index = (ino - 1) % v->sb.s_inodes_per_group;
+    if (group >= v->groups) return -EIO;
+    if (v->extents && (v->descs[group].bg_pad & EXT_BG_INODE_UNINIT)) return -EIO;
+    uint32_t offset = index * (v->sb.s_rev_level ? v->sb.s_inode_size : 128u);
+    uint32_t block = v->descs[group].bg_inode_table + offset / v->block_size;
+    uint8_t *data = ext2_volume_block(v, block);
+    if (!data) return -EIO;
+    if (v->checksummed && ext4_inode_crc(v,ino,data + offset % v->block_size,0)) return -EIO;
+    __builtin_memcpy(out, data + offset % v->block_size, sizeof(*out));
+    return 0;
+}
+
 static int ext2_read_inode_impl(uint32_t ino, ext2_inode_t *out)
 {
-    if (ino == 0) return -EIO;   /* inode 0 is reserved/invalid in ext2 */
-    if (icache_get(ino, out))
-        return 0;                /* parsed-inode cache hit */
-    uint32_t group       = (ino - 1) / s_sb.s_inodes_per_group;
-    uint32_t index       = (ino - 1) % s_sb.s_inodes_per_group;
-    if (group >= s_num_groups || group >= EXT2_MAX_GROUPS) {
-        return -1;
-    }
-    uint32_t inode_size  = (s_sb.s_rev_level >= 1)
-                           ? (uint32_t)s_sb.s_inode_size : 128u;
-    uint32_t inode_table_block = s_bgd[group].bg_inode_table;
-    uint32_t byte_offset = index * inode_size;
-    uint32_t block_offset = byte_offset / s_block_size;
-    uint32_t in_block    = byte_offset % s_block_size;
-
-    uint8_t *data = cache_get_slot(inode_table_block + block_offset);
-    if (!data)
-        return -1;
-
-    uint8_t *src = data + in_block;
-    uint8_t *dst = (uint8_t *)out;
-    uint32_t i;
-    for (i = 0; i < sizeof(ext2_inode_t); i++)
-        dst[i] = src[i];
-
+    if (icache_get(ino, out)) return 0;
+    if (ext2_volume_inode(&ext2_root, ino, out)) return -EIO;
     icache_put(ino, out);   /* warm the parsed-inode cache */
     return 0;
 }
@@ -751,30 +878,24 @@ static int ext2_read_inode_impl(uint32_t ino, ext2_inode_t *out)
 
 static int ext2_write_inode_impl(uint32_t ino, const ext2_inode_t *inode)
 {
-    uint32_t group       = (ino - 1) / s_sb.s_inodes_per_group;
-    uint32_t index       = (ino - 1) % s_sb.s_inodes_per_group;
-    if (group >= s_num_groups || group >= EXT2_MAX_GROUPS) {
-        return -1;
-    }
-    uint32_t inode_size  = (s_sb.s_rev_level >= 1)
-                           ? (uint32_t)s_sb.s_inode_size : 128u;
-    uint32_t inode_table_block = s_bgd[group].bg_inode_table;
-    uint32_t byte_offset = index * inode_size;
-    uint32_t block_offset = byte_offset / s_block_size;
-    uint32_t in_block    = byte_offset % s_block_size;
+    return ext2_volume_store(&ext2_root, ino, inode);
+}
 
-    uint8_t *data = cache_get_slot(inode_table_block + block_offset);
-    if (!data)
-        return -1;
-
-    uint8_t *dst = data + in_block;
-    const uint8_t *src = (const uint8_t *)inode;
-    uint32_t i;
-    for (i = 0; i < sizeof(ext2_inode_t); i++)
-        dst[i] = src[i];
-
-    cache_mark_dirty(inode_table_block + block_offset);
-    icache_put(ino, inode);   /* keep the parsed-inode cache coherent */
+int ext2_volume_store(ext2_volume_t *v, uint32_t ino, const ext2_inode_t *inode)
+{
+    if (!v->writable) return -EROFS;
+    if (!ino || ino > v->sb.s_inodes_count) return -EIO;
+    uint32_t group = (ino - 1) / v->sb.s_inodes_per_group;
+    uint32_t index = (ino - 1) % v->sb.s_inodes_per_group;
+    if (group >= v->groups) return -EIO;
+    uint32_t offset = index * (v->sb.s_rev_level ? v->sb.s_inode_size : 128u);
+    uint32_t block = v->descs[group].bg_inode_table + offset / v->block_size;
+    uint8_t *data = ext2_volume_block(v, block);
+    if (!data) return -EIO;
+    __builtin_memcpy(data + offset % v->block_size, inode, sizeof(*inode));
+    if (v->checksummed && ext4_inode_crc(v,ino,data + offset % v->block_size,1)) return -EIO;
+    ext2_volume_dirty(v, block);
+    if (v == &ext2_root) icache_put(ino, inode);
     return 0;
 }
 
@@ -782,76 +903,64 @@ static int ext2_write_inode_impl(uint32_t ino, const ext2_inode_t *inode)
 /* ext2_block_num (internal)                                           */
 /* ------------------------------------------------------------------ */
 
-/* Map a file block to a device block number.  0 means "no block here" — a
- * hole, or an address past what this driver maps (triple indirect).  A
- * pointer block that cannot be READ also yields 0, which a hole-tolerant
- * caller would mistake for 4 KiB of zeros, so `status` (optional) carries the
- * distinction: left 0 for a hole, set to -EIO when a pointer block read
- * failed.  Pass NULL where only "is there a block" matters. */
-static uint32_t ext2_block_num_impl(const ext2_inode_t *inode,
-                        uint32_t file_block, int *status)
+/* One walk for lookup and allocation. path[0] indexes the inode, the
+ * remaining base-n digits index indirect blocks, most significant first. */
+typedef struct {
+    uint32_t path[4], block[4];
+    unsigned depth, found;
+} ext2_branch_t;
+
+static int ext2_branch(ext2_volume_t *v, const ext2_inode_t *inode,
+                       uint32_t index, ext2_branch_t *b)
 {
-    uint32_t ptrs_per_block = s_block_size / 4;
-
-    if (status)
-        *status = 0;
-
-    if (file_block < 12)
-        return inode->i_block[file_block];
-
-    if (file_block < 12 + ptrs_per_block) {
-        uint32_t indirect = inode->i_block[12];
-        if (indirect == 0)
-            return 0;
-        uint8_t *data = cache_get_slot(indirect);
-        if (!data) {
-            if (status) *status = -EIO;
-            return 0;
+    uint32_t n = v->block_size / 4;
+    b->depth = 0;
+    if (index < EXT2_DIRECT_BLOCKS) {
+        b->path[0] = index;
+    } else {
+        index -= EXT2_DIRECT_BLOCKS;
+        uint32_t span = n;
+        b->depth = 1;
+        while (index >= span) {
+            if (b->depth == 3) return -EFBIG;
+            index -= span;
+            span *= n;
+            b->depth++;
         }
-        uint32_t off = file_block - 12;
-        uint32_t entry;
-        uint8_t *p = data + off * 4;
-        entry  = (uint32_t)p[0];
-        entry |= (uint32_t)p[1] << 8;
-        entry |= (uint32_t)p[2] << 16;
-        entry |= (uint32_t)p[3] << 24;
-        return entry;
+        b->path[0] = 11 + b->depth;
+        for (unsigned i = b->depth; i; i--) {
+            b->path[i] = index % n;
+            index /= n;
+        }
     }
-
-    /* Double indirect: i_block[13] → block of pointers → block of pointers */
-    if (file_block < 12 + ptrs_per_block + ptrs_per_block * ptrs_per_block) {
-        uint32_t dind = inode->i_block[13];
-        if (dind == 0) return 0;
-        uint8_t *outer = cache_get_slot(dind);
-        if (!outer) {
-            if (status) *status = -EIO;
-            return 0;
-        }
-        uint32_t idx       = file_block - 12 - ptrs_per_block;
-        uint32_t outer_off = idx / ptrs_per_block;
-        uint32_t inner_off = idx % ptrs_per_block;
-        uint8_t *op = outer + outer_off * 4;
-        uint32_t ind;
-        ind  = (uint32_t)op[0];
-        ind |= (uint32_t)op[1] << 8;
-        ind |= (uint32_t)op[2] << 16;
-        ind |= (uint32_t)op[3] << 24;
-        if (ind == 0) return 0;
-        uint8_t *inner = cache_get_slot(ind);
-        if (!inner) {
-            if (status) *status = -EIO;
-            return 0;
-        }
-        uint8_t *ip = inner + inner_off * 4;
-        uint32_t entry;
-        entry  = (uint32_t)ip[0];
-        entry |= (uint32_t)ip[1] << 8;
-        entry |= (uint32_t)ip[2] << 16;
-        entry |= (uint32_t)ip[3] << 24;
-        return entry;
+    uint32_t blk = inode->i_block[b->path[0]];
+    b->found = 0;
+    while (blk) {
+        if (blk >= v->sb.s_blocks_count) return -EIO;
+        b->block[b->found++] = blk;
+        if (b->found > b->depth) break;
+        uint8_t *data = ext2_volume_block(v, blk);
+        if (!data) return -EIO;
+        __builtin_memcpy(&blk, data + b->path[b->found] * 4, 4);
     }
+    return 0;
+}
 
-    return 0;   /* triple indirect not supported */
+uint32_t ext2_volume_map(ext2_volume_t *v, uint32_t ino, const ext2_inode_t *inode,
+                           uint32_t file_block, int *status)
+{
+    if (v->extents && (inode->i_flags & EXT_INODE_EXTENTS))
+        return ext4_map(v,ino,inode,file_block,status);
+    ext2_branch_t b;
+    int rc = ext2_branch(v, inode, file_block, &b);
+    if (status) *status = rc;
+    return !rc && b.found > b.depth ? b.block[b.depth] : 0;
+}
+
+static uint32_t ext2_block_num_impl(const ext2_inode_t *inode,
+                                    uint32_t file_block, int *status)
+{
+    return ext2_volume_map(&ext2_root, 0, inode, file_block, status);
 }
 
 /* ext2_open moved below ext2_is_dir — now a thin wrapper around ext2_open_ex */
@@ -867,47 +976,39 @@ int ext2_read(uint32_t inode_num, void *buf, uint64_t offset, uint32_t len)
     irqflags_t fl = ext2_lock_acquire();
 
     ext2_inode_t inode;
-    if (ext2_read_inode(inode_num, &inode) < 0) {
-        ext2_lock_release(fl);
-        return -1;
-    }
+    int rc = ext2_read_inode_impl(inode_num, &inode);
+    if (!rc) rc = ext2_volume_read(&ext2_root, inode_num, &inode, buf, offset, len);
+    ext2_lock_release(fl);
+    return rc;
+}
 
-    /* S9: Reject inodes whose i_size exceeds what this driver can address
-     * (guards against corrupt/malicious ext2 images claiming an absurd size). */
-    if ((uint64_t)inode.i_size > ext2_max_file_size()) {
-        ext2_lock_release(fl);
-        return -EIO;
-    }
-
-    if (offset >= inode.i_size) {
-        ext2_lock_release(fl);
-        return 0;
-    }
-
-    if (offset + len > inode.i_size)
-        len = (uint32_t)(inode.i_size - offset);
+int ext2_volume_read(ext2_volume_t *v, uint32_t ino, const ext2_inode_t *inode, void *buf,
+                     uint64_t offset, uint32_t len)
+{
+    uint32_t bs = v->block_size;
+    int64_t size = ext2_volume_size(v, inode);
+    if (size < 0) return -EIO;
+    if (offset >= (uint64_t)size) return 0;
+    if (len > INT32_MAX) len = INT32_MAX;
+    if (len > (uint64_t)size - offset)
+        len = (uint32_t)((uint64_t)size - offset);
 
     uint8_t *out = (uint8_t *)buf;
     uint32_t bytes_read = 0;
 
-    /* offset < i_size (a 32-bit on-disk field) is guaranteed by the EOF check
-     * above, so the low 32 bits below are lossless even though offset is u64. */
-    uint32_t offset32 = (uint32_t)offset;
-
     while (bytes_read < len) {
-        uint32_t cur_off = offset32 + bytes_read;
-        uint32_t file_block = cur_off / s_block_size;
-        uint32_t in_block   = cur_off % s_block_size;
-        uint32_t can_copy   = s_block_size - in_block;
+        uint64_t cur_off = offset + bytes_read;
+        uint32_t file_block = cur_off / bs;
+        uint32_t in_block   = cur_off % bs;
+        uint32_t can_copy   = bs - in_block;
         if (can_copy > len - bytes_read)
             can_copy = len - bytes_read;
 
         int map_status = 0;
-        uint32_t blk = ext2_block_num_impl(&inode, file_block, &map_status);
+        uint32_t blk = ext2_volume_map(v, ino, inode, file_block, &map_status);
         if (map_status < 0) {
             /* The block map itself is unreadable — report that as an error (or
              * a short read), never as a hole's block of zeros. */
-            ext2_lock_release(fl);
             return bytes_read ? (int)bytes_read : map_status;
         }
         if (blk == 0) {
@@ -915,8 +1016,7 @@ int ext2_read(uint32_t inode_num, void *buf, uint64_t offset, uint32_t len)
             uint32_t i;
             for (i = 0; i < can_copy; i++)
                 out[bytes_read + i] = 0;
-        } else if (in_block == 0 && can_copy == s_block_size &&
-                   blk < s_sb.s_blocks_count && cache_find(blk) < 0) {
+        } else if (in_block == 0 && can_copy == bs && !ext2_volume_cached(v, blk)) {
             /* Multi-block fast path: this and the following blocks are
              * full-block reads.  Gather a run of blocks that are consecutive
              * ON DISK and not in the cache (a cached block may be dirty — its
@@ -927,40 +1027,36 @@ int ext2_read(uint32_t inode_num, void *buf, uint64_t offset, uint32_t len)
              * also stops bulk data evicting the hot indirect/bitmap blocks
              * from its 16 slots.  Runs are capped so one request can never
              * exceed the block layer's per-command ceiling. */
-            uint32_t max_run = (len - bytes_read) / s_block_size;
-            uint32_t run_cap = EXT2_READ_RUN_BYTES / s_block_size;
+            uint32_t max_run = (len - bytes_read) / bs;
+            uint32_t run_cap = EXT2_READ_RUN_BYTES / bs;
             if (max_run > run_cap) max_run = run_cap;
             uint32_t run = 1;
             while (run < max_run) {
                 int nb_status = 0;
-                uint32_t nb = ext2_block_num_impl(&inode, file_block + run,
-                                                 &nb_status);
+                uint32_t nb = ext2_volume_map(v, ino, inode, file_block + run, &nb_status);
                 if (nb_status < 0 || nb != blk + run ||
-                    nb >= s_sb.s_blocks_count || cache_find(nb) >= 0)
+                    ext2_volume_cached(v, nb))
                     break;
                 run++;
             }
-            uint32_t spb = s_block_size / 512;
-            s_cache_dev_reads++;
-            if (s_dev->read(s_dev, (uint64_t)blk * spb, run * spb,
-                            out + bytes_read) < 0) {
-                ext2_lock_release(fl);
-                return (int)bytes_read;
+            uint32_t spb = bs / 512;
+            v->reads++;
+            if (v->dev->read(v->dev, (uint64_t)blk * spb, run * spb,
+                             out + bytes_read) != 0) {
+                return bytes_read ? (int)bytes_read : -EIO;
             }
-            bytes_read += run * s_block_size;
+            bytes_read += run * bs;
             continue;
         } else {
-            uint8_t *data = cache_get_slot(blk);
+            uint8_t *data = ext2_volume_block(v, blk);
             if (!data) {
-                ext2_lock_release(fl);
-                return (int)bytes_read;
+                return bytes_read ? (int)bytes_read : -EIO;
             }
             __builtin_memcpy(out + bytes_read, data + in_block, can_copy);
         }
         bytes_read += can_copy;
     }
 
-    ext2_lock_release(fl);
     return (int)bytes_read;
 }
 
@@ -1025,7 +1121,7 @@ int64_t ext2_file_size(uint32_t inode_num)
     if (ext2_read_inode(inode_num, &inode) < 0)
         return -1;
 
-    return (int64_t)inode.i_size;
+    return ext2_volume_size(&ext2_root, &inode);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1059,79 +1155,67 @@ const char *ext2_devname(void)
 }
 
 /* ------------------------------------------------------------------ */
-/* ext2_readdir — index-based directory iteration                      */
+/* Directory iteration. A cached byte position avoids rescanning the     */
+/* entire prefix for every sequential getdents record.                  */
 /* ------------------------------------------------------------------ */
 
-int ext2_readdir(uint32_t dir_inode, uint64_t index,
-                 char *name_out, uint8_t *type_out)
+int ext2_volume_next(ext2_volume_t *v, uint32_t dir_ino, const ext2_inode_t *dir, uint32_t *pos,
+                     char *name, uint8_t *type, uint32_t *ino)
+{
+    if ((dir->i_mode & EXT2_S_IFMT) != EXT2_S_IFDIR) return -ENOTDIR;
+    uint32_t bs = v->block_size;
+    if (dir->i_size % bs) return -EIO;
+    while (*pos < dir->i_size) {
+        uint32_t off = *pos % bs;
+        int rc;
+        uint32_t blk = ext2_volume_map(v, dir_ino, dir, *pos / bs, &rc);
+        if (rc || !blk || off + 8 > bs) return -EIO;
+        uint8_t *data = ext2_volume_block(v, blk);
+        if (!data) return -EIO;
+        if (v->checksummed && ext4_directory(v,dir_ino,dir,data,0)) return -EIO;
+        const ext2_dirent_t *de = (const ext2_dirent_t *)(data + off);
+        if (de->rec_len < 8 || (de->rec_len & 3) || de->rec_len > bs - off)
+            return -EIO;
+        *pos += de->rec_len;
+        if (!de->inode) continue;
+        if (!de->name_len || de->name_len > de->rec_len - 8 ||
+            de->inode > v->sb.s_inodes_count) return -EIO;
+        for (unsigned i = 0; i < de->name_len; i++) {
+            if (!de->name[i] || de->name[i] == '/') return -EIO;
+            name[i] = de->name[i];
+        }
+        name[de->name_len] = 0;
+        *ino = de->inode;
+        *type = de->file_type == EXT2_FT_DIR ? 4 :
+                de->file_type == EXT2_FT_SYMLINK ? 10 : 8;
+        return 0;
+    }
+    return -ENOENT;
+}
+
+int ext2_readdir_cursor(uint32_t ino, uint64_t index, uint64_t *next,
+                        uint32_t *pos, char *name, uint8_t *type)
 {
     if (!s_mounted) return -1;
     irqflags_t fl = ext2_lock_acquire();
-    ext2_inode_t inode;
-    if (ext2_read_inode(dir_inode, &inode) < 0) {
-        ext2_lock_release(fl);
-        return -1;
+    ext2_inode_t dir;
+    uint32_t child;
+    int rc = ext2_read_inode_impl(ino, &dir);
+    if (index != *next) { *next = 0; *pos = 0; }
+    while (!rc && *next <= index) {
+        rc = ext2_volume_next(&ext2_root, ino, &dir, pos, name, type, &child);
+        if (!rc) (*next)++;
     }
-    if ((inode.i_mode & EXT2_S_IFMT) != EXT2_S_IFDIR) {
-        ext2_lock_release(fl);
-        return -1;
-    }
-
-    uint64_t count = 0;
-    uint32_t file_block_idx = 0;
-    uint32_t bytes_walked = 0;
-    uint32_t dir_bytes = ext2_dir_size(&inode);   /* crafted i_size → wrap */
-
-    while (bytes_walked < dir_bytes) {
-        uint32_t blk = ext2_block_num(&inode, file_block_idx);
-        if (blk == 0) {
-            bytes_walked += s_block_size;
-            file_block_idx++;
-            continue;
-        }
-        uint8_t *data = cache_get_slot(blk);
-        if (!data) {
-            ext2_lock_release(fl);
-            return -1;
-        }
-        uint32_t block_pos = 0;
-        while (block_pos + 8 <= s_block_size) {
-            ext2_dirent_t *de = (ext2_dirent_t *)(data + block_pos);
-            if (de->rec_len < 8 || block_pos + de->rec_len > s_block_size)
-                break;
-            /* name_len must fit inside the entry record (rec_len already
-             * validated >= 8 above, so rec_len - 8 cannot underflow).
-             * Promote to uint32_t for the compare.  A crafted entry with
-             * name_len > rec_len - 8 would otherwise read past the 4096
-             * cache buffer and leak those bytes to userspace via getdents. */
-            if ((uint32_t)de->name_len + 8u > (uint32_t)de->rec_len) {
-                block_pos += de->rec_len;
-                continue;
-            }
-            if (de->inode != 0) {
-                if (count == index) {
-                    uint8_t nlen = de->name_len;
-                    uint32_t k;
-                    for (k = 0; k < nlen; k++) name_out[k] = de->name[k];
-                    name_out[nlen] = '\0';
-                    if (de->file_type == EXT2_FT_DIR)
-                        *type_out = 4u;   /* DT_DIR */
-                    else if (de->file_type == EXT2_FT_SYMLINK)
-                        *type_out = 10u;  /* DT_LNK */
-                    else
-                        *type_out = 8u;   /* DT_REG */
-                    ext2_lock_release(fl);
-                    return 0;
-                }
-                count++;
-            }
-            block_pos += de->rec_len;
-        }
-        bytes_walked += s_block_size;
-        file_block_idx++;
-    }
+    if (rc) { *next = 0; *pos = 0; }
     ext2_lock_release(fl);
-    return -1;
+    return rc ? -1 : 0;
+}
+
+int ext2_readdir(uint32_t ino, uint64_t index, char *name, uint8_t *type)
+{
+    uint64_t next = 0;
+    uint32_t pos = 0;
+    return ext2_readdir_cursor(ino, index, &next, &pos, name, type);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1538,7 +1622,7 @@ static int ext2_descends_from(uint32_t ino, uint32_t root)
          * crafted directory with i_size above 0xFFFFF000 lets this 32-bit pos
          * counter wrap to 0 and restart the scan forever (under ext2_lock, so
          * it wedges the whole filesystem).  ext2_dir_size caps at
-         * ext2_max_file_size() <= 0xFFFFFFFF - s_block_size, and rec_len is
+         * ext2_dir_size() <= 0xFFFFFFFF - s_block_size, and rec_len is
          * checked against the block size below, so pos + rec_len cannot wrap. */
         for (uint32_t pos = 0; pos < ext2_dir_size(&dir) && !parent;) {
             uint32_t blk = ext2_block_num(&dir, pos / s_block_size);
@@ -1690,7 +1774,7 @@ int ext2_open_protected(const char *path, uint32_t *inode_out, int *is_protected
 /* ext2_symlink — create a symbolic link                               */
 /* ------------------------------------------------------------------ */
 
-int ext2_symlink(const char *linkpath, const char *target, int has_install)
+static int root_symlink(const char *linkpath, const char *target, int has_install)
 {
     if (!s_mounted)
         return -1;
@@ -1806,7 +1890,7 @@ int ext2_symlink(const char *linkpath, const char *target, int has_install)
 /* unlink path already only frees the inode when links_count hits 0.    */
 /* ------------------------------------------------------------------ */
 
-int ext2_link(const char *oldpath, const char *newpath, int has_install)
+static int root_link(const char *oldpath, const char *newpath, int has_install)
 {
     if (!s_mounted)
         return -1;
@@ -1916,9 +2000,9 @@ int ext2_chmod(const char *path, uint16_t mode, int has_install)
 
     /* Preserve type bits (upper 4), replace permission bits (lower 12) */
     inode.i_mode = (inode.i_mode & EXT2_S_IFMT) | (mode & 0x0FFF);
-    ext2_write_inode(ino, &inode);
+    int rc=ext2_write_inode(ino, &inode);
     ext2_lock_release(fl);
-    return 0;
+    return rc;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1950,9 +2034,9 @@ int ext2_chown(const char *path, uint16_t uid, uint16_t gid, int follow, int has
 
     inode.i_uid = uid;
     inode.i_gid = gid;
-    ext2_write_inode(ino, &inode);
+    int rc=ext2_write_inode(ino, &inode);
     ext2_lock_release(fl);
-    return 0;
+    return rc;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1987,9 +2071,9 @@ int ext2_utimes(const char *path, uint32_t atime, uint32_t mtime, int follow, in
     if (atime != EXT2_UTIME_KEEP) inode.i_atime = atime;
     if (mtime != EXT2_UTIME_KEEP) inode.i_mtime = mtime;
     inode.i_ctime = ext2_now();
-    ext2_write_inode(ino, &inode);
+    int rc=ext2_write_inode(ino, &inode);
     ext2_lock_release(fl);
-    return 0;
+    return rc;
 }
 
 /* ------------------------------------------------------------------ */
@@ -2000,125 +2084,167 @@ int ext2_utimes(const char *path, uint32_t atime, uint32_t mtime, int follow, in
  * free-block counters.  No-op for blk 0 (sparse / unallocated).  Caller holds
  * ext2_lock.  Centralizes what ext2_unlink / ext2_rmdir used to open-code so
  * the indirect-block walk (ext2_free_inode_blocks) can reuse it. */
-static void ext2_free_block(uint32_t blk)
+int ext2_free_block(ext2_volume_t *v, uint32_t blk)
 {
-    if (blk == 0 || blk < s_sb.s_first_data_block || blk >= s_sb.s_blocks_count)
-        return;
-    if (s_sb.s_blocks_per_group == 0)
-        return;
-    uint32_t grp = (blk - s_sb.s_first_data_block) / s_sb.s_blocks_per_group;
-    if (grp >= s_num_groups)
-        return;
-    uint8_t *bitmap = cache_get_slot(s_bgd[grp].bg_block_bitmap);
+    if (!blk) return 0;
+    if (blk >= v->sb.s_blocks_count || !v->sb.s_blocks_per_group) return -EIO;
+    uint32_t grp = (blk - v->sb.s_first_data_block) / v->sb.s_blocks_per_group;
+    if (grp >= v->groups)
+        return -EIO;
+    if (v->extents && (v->descs[grp].bg_pad & EXT_BG_BLOCK_UNINIT)) return -EIO;
+    uint8_t *bitmap = ext2_volume_block(v, v->descs[grp].bg_block_bitmap);
     if (!bitmap)
-        return;
-    uint32_t bit = (blk - s_sb.s_first_data_block) % s_sb.s_blocks_per_group;
+        return -EIO;
+    uint32_t bit = (blk - v->sb.s_first_data_block) % v->sb.s_blocks_per_group;
+    if (!(bitmap[bit / 8] & (1u << (bit % 8)))) return -EIO;
     bitmap[bit / 8] &= (uint8_t)~(1u << (bit % 8));
-    cache_mark_dirty(s_bgd[grp].bg_block_bitmap);
-    s_bgd[grp].bg_free_blocks_count++;
-    s_sb.s_free_blocks_count++;
+    ext2_volume_dirty(v, v->descs[grp].bg_block_bitmap);
+    v->descs[grp].bg_free_blocks_count++;
+    ext2_group_changed(v, grp);
+    v->sb.s_free_blocks_count++;
+    return 0;
 }
 
-/* ext2_free_inode_blocks — free EVERY data block an inode references: the 12
- * direct blocks, the single-indirect tree (i_block[12] + the blocks it points
- * to), and the double-indirect tree (i_block[13] + its inner pointer blocks +
- * their data blocks).  The pointer (indirect) blocks themselves are freed too.
- * Clears the inode's i_block[] so a later write can't reuse a freed pointer.
- * Caller holds ext2_lock.  Before this, unlink/rmdir freed only i_block[0..11],
- * leaking all indirect-referenced blocks of files larger than 12 blocks. */
-static void ext2_free_inode_blocks(ext2_inode_t *inode)
+/* Postorder, depth <= 3. Never keep a cache pointer over a recursive call;
+ * even the bitmap update alone can evict the parent block. */
+static int ext2_free_tree(ext2_volume_t *v, uint32_t blk, unsigned depth)
 {
-    uint32_t ppb = s_block_size / 4;
-    uint32_t i;
-
-    /* Direct */
-    for (i = 0; i < 12; i++) {
-        ext2_free_block(inode->i_block[i]);
-        inode->i_block[i] = 0;
-    }
-
-    /* Single indirect: i_block[12] → block of data-block pointers. */
-    uint32_t ind = inode->i_block[12];
-    if (ind != 0) {
-        for (i = 0; i < ppb; i++)
-            ext2_free_block(ext2_ind_get(ind, i));
-        ext2_free_block(ind);            /* the pointer block itself */
-        inode->i_block[12] = 0;
-    }
-
-    /* Double indirect: i_block[13] → block of indirect-block pointers. */
-    uint32_t dind = inode->i_block[13];
-    if (dind != 0) {
-        for (i = 0; i < ppb; i++) {
-            uint32_t inner = ext2_ind_get(dind, i);
-            if (inner == 0)
-                continue;
-            uint32_t j;
-            for (j = 0; j < ppb; j++)
-                ext2_free_block(ext2_ind_get(inner, j));
-            ext2_free_block(inner);      /* inner pointer block */
+    if (!blk) return 0;
+    if (depth) {
+        for (uint32_t i = 0; i < v->block_size / 4; i++) {
+            uint8_t *p = ext2_volume_block(v, blk);
+            uint32_t child;
+            if (!p) return -EIO;
+            __builtin_memcpy(&child, p + 4*i, 4);
+            if (child && ext2_free_tree(v, child, depth - 1)) return -EIO;
         }
-        ext2_free_block(dind);           /* outer pointer block */
-        inode->i_block[13] = 0;
     }
+    return ext2_free_block(v, blk);
+}
+
+/* Detach first: on an I/O failure leaking blocks for offline checking is
+ * preferable to leaving live pointers to blocks that can be reallocated. */
+int ext2_volume_truncate(ext2_volume_t *v, uint32_t ino, ext2_inode_t *inode)
+{
+    uint32_t roots[15];
+    if (v->extents) {
+        int rc=ext4_free_extents(v,ino,inode);
+        if (rc) return rc;
+    }
+    __builtin_memcpy(roots, inode->i_block, sizeof(roots));
+    __builtin_memset(inode->i_block, 0, sizeof(roots));
+    if (v->extents) {
+        inode->i_block[0]=0xf30a;
+        inode->i_block[1]=4;
+    }
+    if ((inode->i_mode & EXT2_S_IFMT) == EXT2_S_IFREG)
+        inode->i_dir_acl = 0;
+    inode->i_size = 0;
+    inode->i_blocks = inode->i_file_acl ? v->block_size / 512 : 0;
+    inode->i_mtime = inode->i_ctime = ext2_now();
+    if (ext2_volume_store(v, ino, inode)) return -EIO;
+    if (v->extents) return 0;
+    for (unsigned i = 0; i < 15; i++) {
+        if (ext2_free_tree(v, roots[i], i < 12 ? 0 : i - 11)) {
+            if (!(v->sb.s_feature_compat & EXT_HAS_JOURNAL))
+                ext2_volume_state(v, v->sb.s_state | EXT2_ERROR_FS);
+            return -EIO;
+        }
+    }
+    return 0;
 }
 
 /* Reclaim only after the last name AND open description are gone.
  * Caller holds the recursive namespace lock (including close and allocation). */
 void ext2_reclaim_unlinked(uint32_t ino)
 {
-    if (ext2_pool_has_inode(ino)) return;
-    ext2_inode_t inode;
-    if (ext2_read_inode(ino, &inode) != 0 || inode.i_links_count || inode.i_dtime)
+    if (!ext2_root.journal) {
+        if (!ext2_pool_has_inode(ino)) ext2_volume_reclaim(&ext2_root,ino);
         return;
+    }
+    ext2_inode_t in;
+    if (ext2_volume_inode(&ext2_root,ino,&in)) {
+        if (root_tx_depth) root_tx_error=-EIO;
+        return;
+    }
+    if (in.i_links_count) return;
+    if (root_tx_depth) {
+        int rc=ext2_pool_has_inode(ino) ? journal_orphan(ext2_root.journal,ino,&in)
+                                       : ext2_volume_reclaim(&ext2_root,ino);
+        if (rc) root_tx_error=rc;
+    } else if (!ext2_pool_has_inode(ino) && ext2_root.orphan) {
+        irqflags_t fl=ext2_lock_acquire();
+        if (root_begin()) { ext2_lock_release(fl); return; }
+        int rc=root_finish(fl,journal_reclaim(ext2_root.journal,ino));
+        if (rc) printk("[EXT3] orphan retained for offline recovery: %u\n",ino);
+    }
+}
+
+int ext2_volume_reclaim(ext2_volume_t *v, uint32_t ino)
+{
+    ext2_inode_t inode;
+    if (ext2_volume_inode(v, ino, &inode)) return -EIO;
+    if (inode.i_links_count || inode.i_dtime) return 0;
     if ((inode.i_mode & EXT2_S_IFMT) == EXT2_S_IFLNK && inode.i_blocks == 0)
         __builtin_memset(inode.i_block, 0, sizeof(inode.i_block));
-    else
-        ext2_free_inode_blocks(&inode);
-    uint32_t grp = (ino - 1) / s_sb.s_inodes_per_group;
-    if (grp >= s_num_groups) return;
-    uint8_t *bitmap = cache_get_slot(s_bgd[grp].bg_inode_bitmap);
-    if (!bitmap) return;
-    uint32_t bit = (ino - 1) % s_sb.s_inodes_per_group;
+    else if (ext2_volume_truncate(v, ino, &inode))
+        return -EIO;
+    uint32_t grp = (ino - 1) / v->sb.s_inodes_per_group;
+    if (grp >= v->groups) return -EIO;
+    ext2_bgd_t *d = &v->descs[grp];
+    uint8_t *bitmap = ext2_volume_block(v, d->bg_inode_bitmap);
+    if (!bitmap) return -EIO;
+    uint32_t bit = (ino - 1) % v->sb.s_inodes_per_group;
+    if (!(bitmap[bit / 8] & (1u << (bit % 8)))) return -EIO;
     bitmap[bit / 8] &= (uint8_t)~(1u << (bit % 8));
-    cache_mark_dirty(s_bgd[grp].bg_inode_bitmap);
-    s_bgd[grp].bg_free_inodes_count++;
-    s_sb.s_free_inodes_count++;
-    if ((inode.i_mode & EXT2_S_IFMT) == EXT2_S_IFDIR &&
-        s_bgd[grp].bg_used_dirs_count)
-        s_bgd[grp].bg_used_dirs_count--;
+    ext2_volume_dirty(v, d->bg_inode_bitmap);
+    d->bg_free_inodes_count++;
+    ext2_group_changed(v, grp);
+    v->sb.s_free_inodes_count++;
+    if ((inode.i_mode & EXT2_S_IFMT) == EXT2_S_IFDIR && d->bg_used_dirs_count)
+        d->bg_used_dirs_count--;
     inode.i_size = inode.i_blocks = 0;
-    inode.i_dtime = 1;
-    ext2_write_inode(ino, &inode);
+    /* On an unclean filesystem e2fsck interprets small nonzero dtime
+     * values as links in the orphan list. This inode is already free.
+     * If the clock isn't set yet, prefer the last filesystem write time,
+     * or a nonzero marker outside the inode range for a fresh image. */
+    inode.i_dtime = ext2_now();
+    if (inode.i_dtime <= v->sb.s_inodes_count)
+        inode.i_dtime = v->sb.s_wtime > v->sb.s_inodes_count
+                      ? v->sb.s_wtime : v->sb.s_inodes_count + 1;
+    return ext2_volume_store(v, ino, &inode);
 }
 
 /* ext2_alloc_block — scan block bitmaps for a free bit.
  * preferred_group: start scanning from this group (locality hint).
  * Returns allocated block number, or 0 on failure. */
-uint32_t ext2_alloc_block(uint32_t preferred_group)
+uint32_t volume_alloc_block(ext2_volume_t *v, uint32_t preferred_group)
 {
     uint32_t g, i;
-    for (g = 0; g < s_num_groups; g++) {
-        uint32_t grp = (g + preferred_group) % s_num_groups;
-        if (s_bgd[grp].bg_free_blocks_count == 0)
-            continue;
-        uint8_t *bitmap = cache_get_slot(s_bgd[grp].bg_block_bitmap);
+    for (g = 0; g < v->groups; g++) {
+        uint32_t grp = (g + preferred_group) % v->groups;
+        ext2_bgd_t *d = &v->descs[grp];
+        if (!d->bg_free_blocks_count) continue;
+        if (v->extents && (d->bg_pad & EXT_BG_BLOCK_UNINIT) && ext4_init_bitmap(v,grp,0)) {
+            v->write_error = 1;
+            return 0;
+        }
+        uint8_t *bitmap = ext2_volume_block(v, d->bg_block_bitmap);
         if (!bitmap)
             continue;
-        uint32_t blocks_in_group = (grp == s_num_groups - 1)
-            ? (s_sb.s_blocks_count - grp * s_sb.s_blocks_per_group)
-            : s_sb.s_blocks_per_group;
+        uint32_t first = v->sb.s_first_data_block + grp * v->sb.s_blocks_per_group;
+        uint32_t blocks_in_group = v->sb.s_blocks_count - first;
         /* A group's block count can never exceed blocks_per_group (one
          * bitmap's worth of bits), so keep a defensive clamp even though mount
          * now rejects filesystems beyond EXT2_MAX_GROUPS. */
-        if (blocks_in_group > s_sb.s_blocks_per_group)
-            blocks_in_group = s_sb.s_blocks_per_group;
-        if (blocks_in_group > 8u * s_block_size)
-            blocks_in_group = 8u * s_block_size;   /* bitmap byte capacity */
+        if (blocks_in_group > v->sb.s_blocks_per_group)
+            blocks_in_group = v->sb.s_blocks_per_group;
+        if (blocks_in_group > 8u * v->block_size)
+            blocks_in_group = 8u * v->block_size;
         /* Resume from the per-group hint; wrap once to cover [0, hint) so a
          * freed low bit is still found (correctness) — amortized O(1) for the
          * common sequential-allocation case. */
-        uint32_t hint = s_blk_hint[grp];
+        uint32_t hint = v->block_hint[grp];
         if (hint >= blocks_in_group)
             hint = 0;
         uint32_t scanned;
@@ -2128,11 +2254,13 @@ uint32_t ext2_alloc_block(uint32_t preferred_group)
                 i -= blocks_in_group;
             if (!(bitmap[i / 8] & (1u << (i % 8)))) {
                 bitmap[i / 8] |= (1u << (i % 8));
-                cache_mark_dirty(s_bgd[grp].bg_block_bitmap);
-                s_bgd[grp].bg_free_blocks_count--;
-                s_sb.s_free_blocks_count--;
-                s_blk_hint[grp] = i + 1;
-                return grp * s_sb.s_blocks_per_group + i + s_sb.s_first_data_block;
+                ext2_volume_dirty(v, d->bg_block_bitmap);
+                d->bg_free_blocks_count--;
+                ext2_group_changed(v, grp);
+                v->alloc_group = grp;
+                v->sb.s_free_blocks_count--;
+                v->block_hint[grp] = i + 1;
+                return first + i;
             }
         }
     }
@@ -2142,19 +2270,26 @@ uint32_t ext2_alloc_block(uint32_t preferred_group)
 /* ext2_alloc_inode — scan inode bitmaps for a free bit.
  * preferred_group: start scanning from this group.
  * Returns allocated inode number (1-based), or 0 on failure. */
-uint32_t ext2_alloc_inode(uint32_t preferred_group)
+static uint32_t volume_alloc_inode(ext2_volume_t *v, uint32_t preferred_group)
 {
     uint32_t g, i;
-    for (g = 0; g < s_num_groups; g++) {
-        uint32_t grp = (g + preferred_group) % s_num_groups;
-        if (s_bgd[grp].bg_free_inodes_count == 0)
-            continue;
-        uint8_t *bitmap = cache_get_slot(s_bgd[grp].bg_inode_bitmap);
+    for (g = 0; g < v->groups; g++) {
+        uint32_t grp = (g + preferred_group) % v->groups;
+        ext2_bgd_t *d = &v->descs[grp];
+        if (!d->bg_free_inodes_count) continue;
+        if (v->extents && (d->bg_pad & (EXT_BG_INODE_UNINIT | EXT_BG_BLOCK_UNINIT)) &&
+            ext4_init_bitmap(v,grp,1)) {
+            v->write_error = 1;
+            return 0;
+        }
+        uint8_t *bitmap = ext2_volume_block(v, d->bg_inode_bitmap);
         if (!bitmap)
             continue;
-        uint32_t ipg = s_sb.s_inodes_per_group;
-        uint32_t hint = s_ino_hint[grp];
-        if (hint >= ipg)
+        uint32_t ipg = v->sb.s_inodes_per_group;
+        uint32_t hint = v->inode_hint[grp];
+        /* A hint can survive journal rollback. Do not skip uninitialized
+         * inode slots when advancing the table's high-water mark. */
+        if (hint >= ipg || (v->checksummed && hint > ipg - ext_u16(d->bg_reserved+8)))
             hint = 0;
         uint32_t scanned;
         for (scanned = 0; scanned < ipg; scanned++) {
@@ -2163,234 +2298,198 @@ uint32_t ext2_alloc_inode(uint32_t preferred_group)
                 i -= ipg;
             if (!(bitmap[i / 8] & (1u << (i % 8)))) {
                 bitmap[i / 8] |= (1u << (i % 8));
-                cache_mark_dirty(s_bgd[grp].bg_inode_bitmap);
-                s_bgd[grp].bg_free_inodes_count--;
-                s_sb.s_free_inodes_count--;
-                s_ino_hint[grp] = i + 1;
-                return grp * s_sb.s_inodes_per_group + i + 1; /* 1-based */
+                ext2_volume_dirty(v, d->bg_inode_bitmap);
+                d->bg_free_inodes_count--;
+                if (v->checksummed && ipg-i-1 < ext_u16(d->bg_reserved+8))
+                    ext_put16(d->bg_reserved+8,ipg-i-1); /* bg_itable_unused */
+                ext2_group_changed(v, grp);
+                v->sb.s_free_inodes_count--;
+                v->inode_hint[grp] = i + 1;
+                return grp * ipg + i + 1; /* 1-based, local to this volume */
             }
         }
     }
     return 0;
 }
 
+uint32_t ext2_alloc_block(uint32_t group) { return volume_alloc_block(&ext2_root, group); }
+uint32_t ext2_alloc_inode(uint32_t group) { return volume_alloc_inode(&ext2_root, group); }
+
+/* The data-mount adapter has already walked and checked the parent. No
+ * lookup through root policy, symlink following or global inode numbering. */
+int ext2_volume_create(ext2_volume_t *v, uint32_t parent, const char *name,
+                       uint16_t mode, uint16_t uid, uint16_t gid, uint32_t *ino)
+{
+    int dir = (mode & EXT2_S_IFMT) == EXT2_S_IFDIR;
+    ext2_inode_t p;
+    if (!v->writable) return -EROFS;
+    if (ext2_volume_inode(v, parent, &p)) return -EIO;
+    if (dir && p.i_links_count == UINT16_MAX) return -ENOSPC;
+    *ino = volume_alloc_inode(v, (parent - 1) / v->sb.s_inodes_per_group);
+    if (!*ino) return v->write_error ? -EIO : -ENOSPC;
+    ext2_inode_t in = { .i_mode = mode, .i_uid = uid, .i_gid = gid,
+                        .i_links_count = dir ? 2 : 1 };
+    if (v->extents) {
+        in.i_flags=EXT_INODE_EXTENTS;
+        in.i_block[0]=0xf30a;
+        in.i_block[1]=4;
+    }
+    in.i_mtime = in.i_ctime = in.i_atime = ext2_now();
+    uint32_t group = (*ino - 1) / v->sb.s_inodes_per_group;
+    /* Inode reuse must not revive inline attributes from an earlier owner. */
+    uint32_t stride = v->sb.s_rev_level ? v->sb.s_inode_size : 128;
+    uint32_t off = (*ino - 1) % v->sb.s_inodes_per_group * stride;
+    uint32_t block = v->descs[group].bg_inode_table + off / v->block_size;
+    uint8_t *table = ext2_volume_block(v, block);
+    if (!table) return -EIO;
+    __builtin_memset(table + off % v->block_size, 0, stride);
+    if (v->extra_isize) ext_put16(table + off % v->block_size + 128,v->extra_isize);
+    if (ext2_volume_store(v, *ino, &in)) return -EIO;
+    int rc = 0;
+    if (dir) {
+        v->descs[group].bg_used_dirs_count++;
+        rc = ext2_volume_add(v, *ino, *ino, ".", EXT2_FT_DIR);
+        if (!rc) rc = ext2_volume_add(v, *ino, parent, "..", EXT2_FT_DIR);
+    }
+    if (!rc) rc = ext2_volume_add(v, parent, *ino, name,
+                                  dir ? EXT2_FT_DIR : EXT2_FT_REG_FILE);
+    if (rc) {
+        if (ext2_volume_inode(v, *ino, &in)) return -EIO;
+        in.i_links_count = 0;
+        if (ext2_volume_store(v, *ino, &in) || ext2_volume_reclaim(v, *ino)) return -EIO;
+        return rc;
+    }
+    if (ext2_volume_inode(v, parent, &p)) return -EIO;
+    if (dir) p.i_links_count++;
+    p.i_mtime = p.i_ctime = ext2_now();
+    return ext2_volume_store(v, parent, &p);
+}
+
 /* ------------------------------------------------------------------ */
 /* Write path                                                          */
 /* ------------------------------------------------------------------ */
 
-/* ------------------------------------------------------------------ */
-/* Write-side block mapping: allocate the data block backing file_block,   */
-/* creating direct / single-indirect / double-indirect metadata as needed. */
-/* ------------------------------------------------------------------ */
-
-/* Zero an entire block in the cache and mark it dirty. */
-static void ext2_zero_block(uint32_t blk)
+/* Build a missing branch leaf-first, detached until every block is ready.
+ * ENOSPC midway through a sparse write must not extend the file or leak
+ * empty indirect blocks. Caller holds ext2_lock. */
+int ext2_bmap_alloc(ext2_volume_t *v, uint32_t ino, ext2_inode_t *inode, uint32_t file_block, uint32_t *out)
 {
-    uint8_t *d = cache_get_slot(blk);
-    uint32_t i;
-    if (!d)
-        return;
-    for (i = 0; i < s_block_size; i++)
-        d[i] = 0;
-    cache_mark_dirty(blk);
-}
-
-/* Read a little-endian u32 pointer at index `idx` of pointer-block `blk`. */
-static uint32_t ext2_ind_get(uint32_t blk, uint32_t idx)
-{
-    uint8_t *d = cache_get_slot(blk);
-    uint8_t *p;
-    if (!d)
-        return 0;
-    p = d + idx * 4;
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
-           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-
-/* Write a little-endian u32 pointer at index `idx` of pointer-block `blk`. */
-static void ext2_ind_set(uint32_t blk, uint32_t idx, uint32_t val)
-{
-    uint8_t *d = cache_get_slot(blk);
-    uint8_t *p;
-    if (!d)
-        return;
-    p = d + idx * 4;
-    p[0] = (uint8_t)(val & 0xff);
-    p[1] = (uint8_t)((val >> 8) & 0xff);
-    p[2] = (uint8_t)((val >> 16) & 0xff);
-    p[3] = (uint8_t)((val >> 24) & 0xff);
-    cache_mark_dirty(blk);
-}
-
-/* Return the data block backing file_block, allocating it (and any indirect
- * blocks on the path) if absent. Newly allocated blocks are zeroed. Updates
- * inode->i_block[12]/[13] for the indirect roots. Returns 0 on allocation
- * failure (disk full) or beyond double-indirect range. Each cache_get_slot
- * result is used and released before the next, so LRU eviction is safe. */
-static uint32_t ext2_bmap_alloc(ext2_inode_t *inode, uint32_t file_block)
-{
-    uint32_t ppb = s_block_size / 4;
-    uint32_t sectors_per_block = s_block_size / 512;
-
-    if (file_block < 12) {
-        if (inode->i_block[file_block] == 0) {
-            uint32_t b = ext2_alloc_block(0);
-            if (b == 0)
-                return 0;
-            ext2_zero_block(b);
-            inode->i_block[file_block] = b;
-            inode->i_blocks += sectors_per_block;
+    if (v->extents) return ext4_bmap_alloc(v,ino,inode,file_block,out);
+    ext2_branch_t b;
+    int rc = ext2_branch(v, inode, file_block, &b);
+    if (rc) return rc;
+    unsigned next = b.depth + 1;
+    uint32_t sectors = (next - b.found) * (v->block_size / 512);
+    if (sectors > UINT32_MAX - inode->i_blocks) return -EFBIG;
+    while (next > b.found) {
+        uint32_t blk = volume_alloc_block(v, v->alloc_group);
+        if (!blk) {
+            rc = -ENOSPC;
+            goto rollback;
         }
-        return inode->i_block[file_block];
+        b.block[--next] = blk;
+        uint8_t *p = ext2_volume_zero(v, blk);
+        if (!p) goto rollback;
+        if (next < b.depth)
+            __builtin_memcpy(p + 4 * b.path[next+1], &b.block[next+1], 4);
     }
-
-    /* Single indirect */
-    if (file_block < 12 + ppb) {
-        uint32_t off = file_block - 12;
-        uint32_t data;
-        if (inode->i_block[12] == 0) {
-            uint32_t ib = ext2_alloc_block(0);
-            if (ib == 0)
-                return 0;
-            ext2_zero_block(ib);
-            inode->i_block[12] = ib;
-            inode->i_blocks += sectors_per_block;
+    if (sectors) {
+        if (next == 0) {
+            inode->i_block[b.path[0]] = b.block[0];
+        } else {
+            uint32_t parent = b.block[next-1];
+            uint8_t *p = ext2_volume_block(v, parent);
+            if (!p) goto rollback;
+            __builtin_memcpy(p + 4 * b.path[next], &b.block[next], 4);
+            ext2_volume_dirty(v, parent);
         }
-        data = ext2_ind_get(inode->i_block[12], off);
-        if (data == 0) {
-            data = ext2_alloc_block(0);
-            if (data == 0)
-                return 0;
-            ext2_zero_block(data);
-            ext2_ind_set(inode->i_block[12], off, data);
-            inode->i_blocks += sectors_per_block;
-        }
-        return data;
+        inode->i_blocks += sectors;
     }
-
-    /* Double indirect */
-    if (file_block < 12 + ppb + ppb * ppb) {
-        uint32_t idx = file_block - 12 - ppb;
-        uint32_t outer_off = idx / ppb;
-        uint32_t inner_off = idx % ppb;
-        uint32_t ind, data;
-        if (inode->i_block[13] == 0) {
-            uint32_t db = ext2_alloc_block(0);
-            if (db == 0)
-                return 0;
-            ext2_zero_block(db);
-            inode->i_block[13] = db;
-            inode->i_blocks += sectors_per_block;
-        }
-        ind = ext2_ind_get(inode->i_block[13], outer_off);
-        if (ind == 0) {
-            ind = ext2_alloc_block(0);
-            if (ind == 0)
-                return 0;
-            ext2_zero_block(ind);
-            ext2_ind_set(inode->i_block[13], outer_off, ind);
-            inode->i_blocks += sectors_per_block;
-        }
-        data = ext2_ind_get(ind, inner_off);
-        if (data == 0) {
-            data = ext2_alloc_block(0);
-            if (data == 0)
-                return 0;
-            ext2_zero_block(data);
-            ext2_ind_set(ind, inner_off, data);
-            inode->i_blocks += sectors_per_block;
-        }
-        return data;
-    }
-
-    return 0;   /* beyond double indirect — unsupported */
+    *out = b.block[b.depth];
+    return 0;
+rollback:
+    while (next <= b.depth)
+        if (ext2_free_block(v, b.block[next++])) rc = -EIO;
+    return rc ? rc : -EIO;
 }
 
 int ext2_write(uint32_t inode_num, const void *buf,
-               uint32_t offset, uint32_t len)
+               uint64_t offset, uint32_t len)
 {
-    if (!s_mounted || len == 0)
-        return 0;
+    if (!s_mounted) return -EIO;
+    irqflags_t fl = ext2_lock_acquire();
+    if (root_begin()) { ext2_lock_release(fl); return -EIO; }
+    return root_finish(fl,ext2_volume_write(&ext2_root,inode_num,buf,offset,len));
+}
 
-    /* Reject writes that would overflow the driver's max file size BEFORE
-     * touching the disk.  All byte offsets below are computed in 64-bit so
-     * this comparison can never wrap; offset and len are each at most
-     * UINT32_MAX, so (uint64_t)offset + len fits in 33 bits.  Capping the
-     * end offset at EXT2_MAX_FILE_SIZE (< 4 GiB) guarantees every cur_offset,
-     * file_block and the final i_size fit in uint32_t — the historical
-     * uint32 wrap (offset + bytes_written rolling past 4 GiB and aliasing
-     * file_block 0 / filesystem metadata) is structurally impossible. */
-    uint64_t end_off  = (uint64_t)offset + (uint64_t)len;
-    uint64_t max_size = ext2_max_file_size();
-    if ((uint64_t)offset > max_size || end_off > max_size)
+int ext2_volume_write(ext2_volume_t *v, uint32_t inode_num, const void *buf,
+                      uint64_t offset, uint32_t len)
+{
+    if (!v->writable) return -EROFS;
+    if (!len) return 0;
+    uint64_t max_size = ext2_max_file_size(v);
+    if (offset > max_size || len > max_size - offset || len > INT32_MAX)
         return -EFBIG;
 
-    irqflags_t fl = ext2_lock_acquire();
-
     ext2_inode_t inode;
-    if (ext2_read_inode(inode_num, &inode) != 0) {
-        ext2_lock_release(fl);
-        return -1;
-    }
-
-    if ((inode.i_mode & EXT2_S_IFMT) != EXT2_S_IFREG) {
-        ext2_lock_release(fl);
-        return -EISDIR;
-    }
+    int rc = v == &ext2_root ? ext2_read_inode_impl(inode_num, &inode)
+                             : ext2_volume_inode(v, inode_num, &inode);
+    if (rc) return -EIO;
+    if ((inode.i_mode & EXT2_S_IFMT) != EXT2_S_IFREG) return -EISDIR;
 
     const uint8_t *src = (const uint8_t *)buf;
     uint32_t bytes_written = 0;
-    uint32_t orig_size = inode.i_size;   /* save before write loop */
+    int64_t orig_size = ext2_volume_size(v, &inode);
+    if (orig_size < 0) return -EIO;
+    uint32_t bs = v->block_size;
+    /* A gap after a previously partial block must read as zero, even if
+     * that block was last written by another implementation. */
+    if (offset > (uint64_t)orig_size && orig_size % bs) {
+        uint32_t tail = ext2_volume_map(v, inode_num, &inode, orig_size / bs, &rc);
+        uint8_t *data = tail ? ext2_volume_block(v, tail) : 0;
+        if (rc || (tail && !data)) return -EIO;
+        if (tail) {
+            uint32_t used = orig_size % bs;
+            __builtin_memset(data + used, 0, bs - used);
+            ext2_volume_dirty(v, tail);
+        }
+    }
 
     while (bytes_written < len) {
-        /* 64-bit accumulator: cannot wrap.  Bounded above by end_off which
-         * we already capped at EXT2_MAX_FILE_SIZE, so the truncation to
-         * uint32_t for file_block/in_block is always exact. */
-        uint64_t cur_offset = (uint64_t)offset + (uint64_t)bytes_written;
-        uint32_t file_block = (uint32_t)(cur_offset / s_block_size);
-        uint32_t in_block   = (uint32_t)(cur_offset % s_block_size);
-        uint32_t can_write  = s_block_size - in_block;
+        uint64_t cur_offset = offset + bytes_written;
+        uint32_t file_block = (uint32_t)(cur_offset / bs);
+        uint32_t in_block   = (uint32_t)(cur_offset % bs);
+        uint32_t can_write  = bs - in_block;
         if (can_write > len - bytes_written)
             can_write = len - bytes_written;
 
-        uint32_t blk = ext2_block_num(&inode, file_block);
-        if (blk == 0) {
-            /* Allocate the backing block (direct, single- or double-indirect). */
-            blk = ext2_bmap_alloc(&inode, file_block);
-            if (blk == 0) {
-                /* Allocation failed (disk full or beyond double-indirect):
-                 * commit what was written so far as a partial write.  Bounded
-                 * by EXT2_MAX_FILE_SIZE, so actual_end fits in uint32_t. */
-                uint32_t actual_end = (uint32_t)((uint64_t)offset +
-                                                 (uint64_t)bytes_written);
-                inode.i_size = (actual_end > orig_size) ? actual_end : orig_size;
-                ext2_write_inode(inode_num, &inode);
-                ext2_lock_release(fl);
-                return (bytes_written > 0) ? (int)bytes_written : -EIO;
-            }
-            /* ext2_bmap_alloc already zeroed the freshly allocated block. */
-        }
-
-        uint8_t *data = cache_get_slot(blk);
-        if (!data)
+        uint32_t blk;
+        rc = ext2_bmap_alloc(v, inode_num, &inode, file_block, &blk);
+        if (rc) break;
+        uint8_t *data = ext2_volume_block(v, blk);
+        if (!data) {
+            rc = -EIO;
             break;
-        uint32_t wi;
-        for (wi = 0; wi < can_write; wi++)
-            data[in_block + wi] = src[bytes_written + wi];
-        cache_mark_dirty(blk);
+        }
+        __builtin_memcpy(data + in_block, src + bytes_written, can_write);
+        ext2_volume_dirty(v, blk);
         bytes_written += can_write;
     }
 
     /* Update inode size.  i_blocks is maintained by ext2_bmap_alloc from the
      * blocks actually allocated (including indirect metadata), not file size:
      * ext2 records 512-byte sectors and sparse files need not match i_size. */
-    uint32_t end = (uint32_t)((uint64_t)offset + (uint64_t)bytes_written);
-    if (end > inode.i_size)
-        inode.i_size = end;
+    /* Extent splits may have staged multiple metadata updates. Roll back
+     * the entire operation rather than committing a partial tree. */
+    if (!bytes_written || (v->extents && rc)) return rc;
+    uint64_t end = offset + bytes_written;
+    if (end > (uint64_t)orig_size) {
+        inode.i_size = (uint32_t)end;
+        inode.i_dir_acl = (uint32_t)(end >> 32);
+    }
     inode.i_mtime = inode.i_ctime = ext2_now();   /* content changed */
-    ext2_write_inode(inode_num, &inode);
-    ext2_lock_release(fl);
-    return (int)bytes_written;
+    rc = ext2_volume_store(v, inode_num, &inode);
+    return rc ? -EIO : (int)bytes_written;
 }
 
 /* ext2_truncate — shrink a regular file to length 0 and free ALL its data
@@ -2414,17 +2513,11 @@ int ext2_truncate(uint32_t inode_num)
         return -1;
     }
 
-    ext2_free_inode_blocks(&inode);   /* frees + zeroes i_block[] */
-    inode.i_size   = 0;
-    inode.i_blocks = 0;
-    inode.i_mtime  = inode.i_ctime = ext2_now();
-    ext2_write_inode(inode_num, &inode);
-
-    ext2_lock_release(fl);
-    return 0;
+    if (root_begin()) { ext2_lock_release(fl); return -EIO; }
+    return root_finish(fl,ext2_volume_truncate(&ext2_root,inode_num,&inode));
 }
 
-int ext2_create(const char *path, uint16_t mode, int has_install)
+static int root_create(const char *path, uint16_t mode, int has_install)
 {
     if (!s_mounted)
         return -1;
@@ -2469,7 +2562,7 @@ int ext2_create(const char *path, uint16_t mode, int has_install)
     if (new_ino == 0) {
         printk("[EXT2] creat: alloc_inode failed\n");
         ext2_lock_release(fl);
-        return -1;
+        return -ENOSPC;
     }
 
     ext2_inode_t inode;
@@ -2484,16 +2577,22 @@ int ext2_create(const char *path, uint16_t mode, int has_install)
     }
     inode.i_generation = ext2_next_gen();   /* secfix M2: unique per allocation */
     inode.i_atime = inode.i_mtime = inode.i_ctime = ext2_now();
-    ext2_write_inode(new_ino, &inode);
+    if (ext2_write_inode(new_ino, &inode)) {
+        ext2_lock_release(fl);
+        return -EIO;
+    }
     int r = ext2_dir_add_entry(parent_ino, new_ino, basename, EXT2_FT_REG_FILE);
-    if (r != 0)
+    if (r != 0) {
+        inode.i_links_count = 0;
+        if (!ext2_write_inode(new_ino, &inode)) ext2_reclaim_unlinked(new_ino);
         printk("[EXT2] creat: dir_add_entry failed parent=%u ino=%u\n",
                parent_ino, new_ino);
+    }
     ext2_lock_release(fl);
     return r;
 }
 
-int ext2_unlink(const char *path, int has_install)
+static int root_unlink(const char *path, int has_install)
 {
     if (!s_mounted)
         return -1;
@@ -2559,7 +2658,7 @@ int ext2_unlink(const char *path, int has_install)
     return r;
 }
 
-int ext2_mkdir(const char *path, uint16_t mode, int has_install)
+static int root_mkdir(const char *path, uint16_t mode, int has_install)
 {
     if (!s_mounted)
         return -1;
@@ -2657,12 +2756,14 @@ int ext2_mkdir(const char *path, uint16_t mode, int has_install)
     if (ext2_read_inode(parent_ino, &parent) == 0) {
         parent.i_links_count++;
         ext2_write_inode(parent_ino, &parent);
-    }
+    } else if (root_tx_depth) root_tx_error=-EIO;
 
     /* update block group directory count */
     uint32_t grp = (new_ino - 1) / s_sb.s_inodes_per_group;
-    if (grp < s_num_groups)
+    if (grp < s_num_groups) {
         s_bgd[grp].bg_used_dirs_count++;
+        ext2_group_changed(&ext2_root, grp);
+    }
 
     int r = ext2_dir_add_entry(parent_ino, new_ino, basename, EXT2_FT_DIR);
     ext2_lock_release(fl);
@@ -2673,7 +2774,7 @@ int ext2_mkdir(const char *path, uint16_t mode, int has_install)
  * Returns 0 on success, -20 (ENOTDIR) if path is not a directory,
  * -39 (ENOTEMPTY) if it holds anything besides "." and "..",
  * -1 on other failures. */
-int ext2_rmdir(const char *path, int has_install)
+static int root_rmdir(const char *path, int has_install)
 {
     if (!s_mounted)
         return -1;
@@ -2782,7 +2883,7 @@ int ext2_rmdir(const char *path, int has_install)
             if (parent.i_links_count > 0)
                 parent.i_links_count--;
             ext2_write_inode(parent_ino, &parent);
-        }
+        } else if (root_tx_depth) root_tx_error=-EIO;
     }
 
     int r = 0;
@@ -2790,7 +2891,7 @@ int ext2_rmdir(const char *path, int has_install)
     return r;
 }
 
-int ext2_rename(const char *old_path, const char *new_path, int has_install)
+static int root_rename(const char *old_path, const char *new_path, int has_install)
 {
     if (!s_mounted)
         return -1;
@@ -2854,8 +2955,9 @@ int ext2_rename(const char *old_path, const char *new_path, int has_install)
         ext2_lock_release(fl);
         return -1;
     }
-    uint8_t ftype = ((inode.i_mode & EXT2_S_IFMT) == EXT2_S_IFDIR)
-                    ? EXT2_FT_DIR : EXT2_FT_REG_FILE;
+    uint8_t ftype = ((inode.i_mode & EXT2_S_IFMT) == EXT2_S_IFDIR) ? EXT2_FT_DIR :
+                    ((inode.i_mode & EXT2_S_IFMT) == EXT2_S_IFLNK) ? EXT2_FT_SYMLINK :
+                    EXT2_FT_REG_FILE;
 
     /* If the destination name already exists, deal with it BEFORE adding the
      * new entry — otherwise ext2_dir_add_entry appends a SECOND dirent with the
@@ -2929,19 +3031,39 @@ int ext2_rename(const char *old_path, const char *new_path, int has_install)
      * two parents' link counts (a child dir contributes 1 to its parent's
      * i_links_count via "..").  Same-parent moves need none of this. */
     if (ftype == EXT2_FT_DIR && new_parent_ino != old_parent_ino) {
-        ext2_dir_remove_entry(ino, "..");
-        ext2_dir_add_entry(ino, new_parent_ino, "..", EXT2_FT_DIR);
+        if (ext2_volume_replace(&ext2_root,ino,"..",new_parent_ino)) {
+            ext2_lock_release(fl);
+            return -EIO;
+        }
         ext2_inode_t op, np;
         if (ext2_read_inode(old_parent_ino, &op) == 0) {
             if (op.i_links_count > 0) op.i_links_count--;
             ext2_write_inode(old_parent_ino, &op);
-        }
+        } else if (root_tx_depth) root_tx_error=-EIO;
         if (ext2_read_inode(new_parent_ino, &np) == 0) {
             np.i_links_count++;
             ext2_write_inode(new_parent_ino, &np);
-        }
+        } else if (root_tx_depth) root_tx_error=-EIO;
     }
 
     ext2_lock_release(fl);
     return 0;
 }
+
+/* Namespace routines retain the permission checks under the root lock.
+ * The transaction spans all nested inode and directory updates. */
+#define ROOT_MUTATION(op, signature, args)                 \
+    int ext2_##op signature                               \
+    {                                                     \
+        irqflags_t fl=ext2_lock_acquire();                 \
+        if (root_begin()) { ext2_lock_release(fl); return -EIO; } \
+        return root_finish(fl,root_##op args);             \
+    }
+ROOT_MUTATION(create, (const char *p,uint16_t m,int a), (p,m,a))
+ROOT_MUTATION(mkdir, (const char *p,uint16_t m,int a), (p,m,a))
+ROOT_MUTATION(unlink, (const char *p,int a), (p,a))
+ROOT_MUTATION(rmdir, (const char *p,int a), (p,a))
+ROOT_MUTATION(rename, (const char *p,const char *q,int a), (p,q,a))
+ROOT_MUTATION(link, (const char *p,const char *q,int a), (p,q,a))
+ROOT_MUTATION(symlink, (const char *p,const char *q,int a), (p,q,a))
+#undef ROOT_MUTATION

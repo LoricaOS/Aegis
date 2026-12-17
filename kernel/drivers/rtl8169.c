@@ -274,6 +274,14 @@ find_pm_pmcsr(const pcie_device_t *d)
 static int  rtl8169_send(netdev_t *dev, const void *pkt, uint16_t len);
 static void rtl8169_poll(netdev_t *dev);
 
+static int rtl8169_link_state(netdev_t *dev)
+{
+    (void)dev;
+    uint8_t status = rd8(REG_PHY_STATUS);
+    if (status == 0xff) return NET_LINK_UNKNOWN;
+    return status & PHY_LINK_STS ? NET_LINK_UP : NET_LINK_DOWN;
+}
+
 /* ── Init ─────────────────────────────────────────────────────────── */
 
 void
@@ -499,6 +507,7 @@ rtl8169_init(void)
     s_dev.mtu  = 1500;
     s_dev.send = rtl8169_send;
     s_dev.poll = rtl8169_poll;
+    s_dev.link_state = rtl8169_link_state;
     s_dev.priv = &s_priv;
 
     if (netdev_register(&s_dev) < 0) {

@@ -57,6 +57,7 @@
 #define ATA_IDENTIFY        0xECu
 #define ATA_READ_DMA_EXT    0x25u
 #define ATA_WRITE_DMA_EXT   0x35u
+#define ATA_FLUSH_CACHE_EXT 0xEAu
 
 #define AHCI_SECTOR     512u
 #define AHCI_BOUNCE_PAGES 8u                          /* 32 KiB / 64 sectors */
@@ -184,6 +185,16 @@ ahci_build(uint8_t command, uint64_t lba, uint16_t count, int write, int nseg)
     f[10] = (uint8_t)(lba >> 40);
     f[12] = (uint8_t)(count);
     f[13] = (uint8_t)(count >> 8);
+}
+
+static int ahci_flush(blkdev_t *dev)
+{
+    (void)dev;
+    irqflags_t fl = spin_lock_irqsave(&s_lock);
+    ahci_build(ATA_FLUSH_CACHE_EXT, 0, 0, 0, 0);
+    int rc = ahci_run_slot0();
+    spin_unlock_irqrestore(&s_lock, fl);
+    return rc;
 }
 
 static int
@@ -365,6 +376,7 @@ ahci_init(void)
     s_blk.lba_offset  = 0;
     s_blk.read  = ahci_read;
     s_blk.write = ahci_write;
+    s_blk.flush = ahci_flush;
     s_blk.priv  = NULL;
     blkdev_register(&s_blk);
 

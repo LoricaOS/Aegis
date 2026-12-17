@@ -503,7 +503,13 @@ kernel_main(uint32_t mb_magic, void *mb_info)
     gpt_scan("pvscsi0");    /* GPT on VMware PVSCSI — silent if absent        */
     gpt_scan("hvdisk0");    /* GPT on Hyper-V StorVSC — silent if absent      */
     gpt_scan("pmem0");      /* GPT on virtio-pmem — silent if absent         */
-    gpt_scan("usb0");       /* GPT on USB mass storage — silent if absent    */
+    /* Discover data partitions on every attached stick, without adding
+     * additional removable devices to the automatic root selection order. */
+    for (unsigned i=0; i<XHCI_MSC_MAX; i++) {
+        char name[]="usb0";
+        name[3]+=(char)i;
+        gpt_scan(name);
+    }
     /* Mount ext2 root filesystem.
      * If a ramdisk module is present (live USB/CDROM boot), ALWAYS use it —
      * never silently pick up an NVMe install which may be stale or broken.
@@ -556,7 +562,14 @@ kernel_main(uint32_t mb_magic, void *mb_info)
     rtl8139_init();         /* RTL8139 NIC — [NET] OK or silent skip        */
     e1000_init();           /* Intel e1000 NIC — [NET] OK or silent skip    */
     vmxnet3_init();         /* VMware vmxnet3 NIC — [NET] OK or silent skip  */
-    iwl_ax200_init();       /* Intel Wi-Fi 6 AX200 — Phase 1 bring-up or skip */
+    /* The current station only registers when no wired eth0 exists.
+     * Mark that registration, not every machine that happens to have a radio. */
+    netdev_t *wired = netdev_get("eth0");
+    iwl_ax200_init();
+    if (!wired) {
+        netdev_t *station = netdev_get("eth0");
+        if (station) station->wireless = 1;
+    }
 #endif
 #ifdef CONFIG_AUDIO_HDA
     hda_init();             /* Intel HD Audio — [HDA] OK or silent skip      */

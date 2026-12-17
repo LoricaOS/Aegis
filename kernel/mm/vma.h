@@ -17,6 +17,7 @@
 #define VMA_SHARED       8   /* MAP_SHARED mapping — phys pages owned by memfd */
 #define VMA_FILE         9   /* demand-paged MAP_PRIVATE file mapping (ext2) */
 #define VMA_SHARED_RO   10   /* MAP_SHARED from a read-only fd: no write upgrade */
+#define VMA_SHARED_ANON 11   /* eager, refcounted shared pages; no backing fd */
 
 typedef struct {
     uint64_t base;

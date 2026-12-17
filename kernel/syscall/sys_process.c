@@ -5,7 +5,6 @@
 #include "signal.h"
 #include "vfs.h"
 #include "vmm.h"
-#include "pmm.h"   /* pmm_free_page — kernel-stack guard page */
 #include "kva.h"
 #include "tty.h"
 #include "printk.h"
@@ -244,19 +243,9 @@ thread_group_teardown(void)
         aegis_task_t *t = cur->next;
         while (t != cur) {
             if (t->is_user && ((aegis_process_t *)t)->tgid == my_tgid) {
-                aegis_process_t *tp = (aegis_process_t *)t;
                 if (t->state != TASK_ZOMBIE) {
                     live = 1;
-                    /* RMW-atomic: another CPU may be setting bits too. */
-                    (void)__atomic_or_fetch(&tp->pending_signals,
-                                            1ULL << SIGKILL, __ATOMIC_RELAXED);
-                    /* Closes the check→block window the same way
-                     * signal_send_pid does: a sibling between its condition
-                     * check and sched_block() records the wake instead of
-                     * sleeping through it. */
-                    t->wake_pending = 1;
-                    if (t->state == TASK_BLOCKED || t->state == TASK_STOPPED)
-                        sched_wake_locked(t);
+                    signal_enqueue_locked(t, SIGKILL);
                 } else if (__atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE) >= 0) {
                     live = 1;   /* zombie, but still on its own kernel stack */
                 }
@@ -385,6 +374,9 @@ sys_clone(syscall_frame_t *frame, uint64_t flags, uint64_t child_stack,
         return (uint64_t)(int64_t)-11;  /* -EAGAIN */
 
     /* 1. Allocate child PCB. */
+    uint32_t pid = proc_alloc_pid();
+    if (!pid)
+        return SYS_ERR(ENOSPC);
     aegis_process_t *child = kva_alloc_pages(2);
     if (!child)
         return SYS_ERR(ENOMEM);  /* -ENOMEM */
@@ -430,7 +422,7 @@ sys_clone(syscall_frame_t *frame, uint64_t flags, uint64_t child_stack,
     vma_share(child, parent);
     __builtin_memcpy(child->exe_path, parent->exe_path, sizeof(parent->exe_path));
     __builtin_memcpy(child->cwd, parent->cwd, sizeof(parent->cwd));
-    child->pid       = proc_alloc_pid();
+    child->pid       = pid;
     /* Threads have their process's parent; new processes belong to the
      * creator's group, not to the particular thread that called clone. */
     child->ppid      = (cl & CLONE_THREAD) ? parent->ppid : parent->tgid;
@@ -487,20 +479,7 @@ sys_clone(syscall_frame_t *frame, uint64_t flags, uint64_t child_stack,
     fpu_state_save_live(&child->task);
 
     /* 6. Allocate child kernel stack (4 pages / 16 KB). */
-    /* 4 usable pages + one unmapped guard page below them (audit M10),
-     * mirroring sched.c's kernel-task stacks. kva_alloc_pages returns
-     * contiguous mapped pages, so without the guard a kernel-stack overflow
-     * silently scribbles over the adjacent kva allocation (another PCB or
-     * stack) instead of taking a clean fault. stack_pages stays 4 — it counts
-     * usable pages, so the teardown path is unchanged and the guard VA is
-     * abandoned, exactly as sched.c does. */
-    uint8_t *kstack = kva_alloc_pages(4 + 1);
-    if (kstack) {
-        uint64_t guard_phys = kva_page_phys(kstack);
-        vmm_unmap_page((uint64_t)(uintptr_t)kstack);
-        pmm_free_page(guard_phys);
-        kstack += 4096UL;
-    }
+    uint8_t *kstack = kva_alloc_stack(4);
     if (!kstack) {
         /* Security: undo all allocations made before this point.
          * fd_table was ref'd or copied at step 3, vma_share
@@ -609,7 +588,7 @@ sys_clone(syscall_frame_t *frame, uint64_t flags, uint64_t child_stack,
          (!user_ptr_valid(ctid, sizeof(tid_val)) ||
           copy_to_user((void *)(uintptr_t)ctid, &tid_val, sizeof(tid_val))))) {
         if (cl & CLONE_THREAD) parent->thread_count--;
-        kva_free_pages(kstack, 4);
+        kva_free_stack(kstack, 4);
         vma_free(child);
         fd_table_unref(child->fd_table);
         kva_free_pages(child, 2);
@@ -698,8 +677,9 @@ sys_vfork(syscall_frame_t *frame, uint64_t u_rdi, uint64_t u_rsi, uint64_t u_rdx
  *   6. Add child to the run queue.
  *   7. Return child PID to the parent.
  */
-uint64_t
-sys_fork(syscall_frame_t *frame, uint64_t u_rdi, uint64_t u_rsi, uint64_t u_rdx)
+static uint64_t
+fork_process(syscall_frame_t *frame, uint64_t u_rdi, uint64_t u_rsi, uint64_t u_rdx,
+             uint32_t new_scope)
 {
     /* u_rdi/u_rsi/u_rdx are the caller's rdi/rsi/rdx at syscall entry (the x86
      * syscall_frame_t does not save them — they arrive as arg1/arg2/arg3). The
@@ -717,6 +697,9 @@ sys_fork(syscall_frame_t *frame, uint64_t u_rdi, uint64_t u_rsi, uint64_t u_rdx)
         return (uint64_t)(int64_t)-11;  /* -EAGAIN */
 
     /* 1. Allocate child PCB */
+    uint32_t pid = proc_alloc_pid();
+    if (!pid)
+        return SYS_ERR(ENOSPC);
     aegis_process_t *child = kva_alloc_pages(2);
     if (!child)
         return SYS_ERR(ENOMEM);   /* -ENOMEM */
@@ -763,10 +746,11 @@ sys_fork(syscall_frame_t *frame, uint64_t u_rdi, uint64_t u_rsi, uint64_t u_rdx)
     child->task.fs_base    = parent_task->fs_base;
 #endif
     __builtin_memcpy(child->cwd, parent->cwd, sizeof(parent->cwd));
-    child->pid             = proc_alloc_pid();
+    child->pid             = pid;
     child->tgid            = child->pid;
     child->thread_count    = 1;
     child->ppid            = parent->tgid;
+    child->login_scope     = new_scope;
     child->pgid            = parent->pgid;
     child->sid             = parent->sid;
     child->uid             = parent->uid;
@@ -886,20 +870,7 @@ sys_fork(syscall_frame_t *frame, uint64_t u_rdi, uint64_t u_rsi, uint64_t u_rdx)
     /* 5. Allocate child kernel stack (4 pages / 16 KB — same as proc_spawn).
      * pipe_write_fn's 4060-byte staging buffer requires at least 4 pages;
      * see proc.c KSTACK_NPAGES comment for the full budget analysis. */
-    /* 4 usable pages + one unmapped guard page below them (audit M10),
-     * mirroring sched.c's kernel-task stacks. kva_alloc_pages returns
-     * contiguous mapped pages, so without the guard a kernel-stack overflow
-     * silently scribbles over the adjacent kva allocation (another PCB or
-     * stack) instead of taking a clean fault. stack_pages stays 4 — it counts
-     * usable pages, so the teardown path is unchanged and the guard VA is
-     * abandoned, exactly as sched.c does. */
-    uint8_t *kstack = kva_alloc_pages(4 + 1);
-    if (kstack) {
-        uint64_t guard_phys = kva_page_phys(kstack);
-        vmm_unmap_page((uint64_t)(uintptr_t)kstack);
-        pmm_free_page(guard_phys);
-        kstack += 4096UL;
-    }
+    uint8_t *kstack = kva_alloc_stack(4);
     if (!kstack) {
         vmm_free_user_pml4(child->pml4_phys);
         /* Release the copied fd_table through its refcount/close path, not a
@@ -1036,6 +1007,69 @@ sys_fork(syscall_frame_t *frame, uint64_t u_rdi, uint64_t u_rsi, uint64_t u_rdx)
     return (uint64_t)child_pid;
 }
 
+uint64_t
+sys_fork(syscall_frame_t *frame, uint64_t u_rdi, uint64_t u_rsi, uint64_t u_rdx)
+{
+    return fork_process(frame, u_rdi, u_rsi, u_rdx, 0);
+}
+
+/* A scoped fork avoids a window in which an already-runnable child
+ * could create untagged descendants. No attach, detach, arbitrary signal,
+ * or target PID interface. Scope IDs never repeat during this boot. */
+uint64_t
+sys_login_scope(syscall_frame_t *frame, uint64_t op, uint64_t generation)
+{
+    static uint32_t last_scope;
+    aegis_task_t *cur = sched_current();
+    if (!cur || !cur->is_user) return SYS_ERR(EPERM);
+    aegis_process_t *caller = current_proc();
+    if (op == AEGIS_SCOPE_MEMBER)
+        return generation ? SYS_ERR(EINVAL) : (caller->login_scope != 0);
+
+    irqflags_t fl = spin_lock_irqsave(&sched_lock);
+    if (caller->pid != 1 || caller->tgid != 1 || caller->login_scope ||
+        cap_check(caller->caps, CAP_TABLE_SIZE, CAP_KIND_PROC_READ, CAP_RIGHTS_WRITE)) {
+        spin_unlock_irqrestore(&sched_lock, fl);
+        return SYS_ERR(EPERM);
+    }
+    if (op == AEGIS_SCOPE_FORK && !generation) {
+        /* Keep the packed success value positive even through libc's
+         * signed syscall wrapper. Failed forks consume their generation. */
+        if (last_scope == INT32_MAX) {
+            spin_unlock_irqrestore(&sched_lock, fl);
+            return SYS_ERR(ENOSPC);
+        }
+        uint32_t id = ++last_scope;
+        spin_unlock_irqrestore(&sched_lock, fl);
+        uint64_t pid = fork_process(frame, op, 0, 0, id);
+        if (sc_is_err(pid)) return pid;
+        return ((uint64_t)id << 32) | pid;
+    }
+    if ((op != AEGIS_SCOPE_TERM && op != AEGIS_SCOPE_KILL) ||
+        !generation || generation > last_scope) {
+        spin_unlock_irqrestore(&sched_lock, fl);
+        return SYS_ERR(EINVAL);
+    }
+
+    /* Keep counting through adoption and zombie publication. Only the
+     * ordinary wait/reap paths unlink tasks. Never sleep, free a PCB, or
+     * force a task to ZOMBIE here: each must unwind its own kernel waits. */
+    uint32_t count = 0;
+    for (aegis_task_t *t = cur->next; t != cur; t = t->next) {
+        if (!t->is_user) continue;
+        aegis_process_t *p = (aegis_process_t *)t;
+        if (p->login_scope != generation) continue;
+        count++;
+        if (t->state == TASK_ZOMBIE) continue;
+        if (op == AEGIS_SCOPE_TERM && p->login_stop) continue;
+        uint32_t sig = op == AEGIS_SCOPE_TERM ? SIGTERM : SIGKILL;
+        __atomic_store_n(&p->login_stop, sig, __ATOMIC_RELEASE);
+        signal_enqueue_locked(t, sig);
+    }
+    spin_unlock_irqrestore(&sched_lock, fl);
+    return count;
+}
+
 /*
  * reap_group_zombies — free the thread zombies a reaped group leader leaves.
  *
@@ -1106,7 +1140,7 @@ reap_group_zombies(uint32_t tgid)
             fd_table_unref(sib->fd_table);
             sib->fd_table = (fd_table_t *)0;
         }
-        kva_free_pages(sib->task.stack_base, sib->task.stack_pages);
+        kva_free_stack(sib->task.stack_base, sib->task.stack_pages);
         vma_free(sib);
         kva_free_pages(sib, 2);
     }
@@ -1352,7 +1386,7 @@ retry:;
                     fd_table_unref(child->fd_table);
                     child->fd_table = (fd_table_t *)0;
                 }
-                kva_free_pages(stack_base, stack_pages);
+                kva_free_stack(stack_base, stack_pages);
                 if (free_pml4)
                     vmm_free_user_pml4(pml4_phys);
                 vma_free(child);
@@ -1381,6 +1415,13 @@ retry:;
         sched_current()->waiting_for = 0;
         spin_unlock_irqrestore(&sched_lock, fl);
         return 0;
+    }
+    /* Don't sleep again with a fatal signal queued. In particular, a
+     * parent and its children may all be cancelled in the same sweep. */
+    if (signal_fatal_pending()) {
+        sched_current()->waiting_for = 0;
+        spin_unlock_irqrestore(&sched_lock, fl);
+        return SYS_ERR(EINTR);
     }
 
     /* Block until a child changes state, then retry.  We BLOCK WITHOUT DROPPING

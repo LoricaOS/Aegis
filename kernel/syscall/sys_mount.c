@@ -1,11 +1,12 @@
 /* sys_mount.c — the mount(2) / umount(2) syscall surface.
  *
- * v1 mounts a fresh tmpfs (ramfs) instance into the /mnt tree. The whole
+ * Mount tmpfs or a supported data device in the /mnt tree. The whole
  * operation is gated on CAP_KIND_MOUNT and the target is restricted to the
  * /mnt subtree so a mount can never shadow /, /etc/aegis, /bin, or any
  * security-relevant path — that shadowing is a privilege-escalation primitive,
  * so it fails closed. See kernel/fs/mount.c for the table the VFS routes. */
 #include "sys_impl.h"
+#include "vmm.h"
 #include "mount.h"
 #include "ramfs.h"
 #include "vfs.h"
@@ -35,6 +36,8 @@ static int mount_target_ok(const char *t)
         return 0;                                  /* not under /mnt/ */
     uint32_t n = 0;
     for (const char *p = t; *p; p++, n++) {
+        if ((unsigned char)*p <= ' ' || (p[0]=='/' && p[1]=='/')) return 0;
+        if (p[0]=='.' && (p[1]=='/' || !p[1]) && p[-1]=='/') return 0;
         /* reject a ".." path component (start-of-string or after '/') */
         if (p[0]=='.' && p[1]=='.' && (p[2]=='\0' || p[2]=='/') &&
             (p==t || p[-1]=='/'))
@@ -79,16 +82,44 @@ sys_mount(uint64_t source, uint64_t target_u, uint64_t fstype_u,
 
     if (!mount_target_ok(target))
         return SYS_ERR(EPERM);
-    if (!(m_str_eq(fstype, "tmpfs") || m_str_eq(fstype, "ramfs")))
-        return SYS_ERR(ENODEV);                    /* v1: tmpfs only */
+    int tmpfs = m_str_eq(fstype, "tmpfs") || m_str_eq(fstype, "ramfs");
+    enum disk_format format = DISK_EXT2;
+    if (m_str_eq(fstype, "fat32") || m_str_eq(fstype, "vfat")) format = DISK_FAT32;
+    else if (m_str_eq(fstype, "ext3")) format = DISK_EXT3;
+    else if (m_str_eq(fstype, "ext4")) format = DISK_EXT4;
+    else if (m_str_eq(fstype, "exfat")) format = DISK_EXFAT;
+    else if (m_str_eq(fstype, "auto")) format = DISK_AUTO;
+    else if (!tmpfs && !m_str_eq(fstype, "ext2")) return SYS_ERR(ENODEV);
 
     /* POSIX: the mountpoint must exist and be a directory. */
     k_stat_t st;
-    if (vfs_stat_path(target, &st) != 0)
+    if (vfs_stat_path_ex(target, &st, 0) != 0)
         return SYS_ERR(ENOENT);
     if ((st.st_mode & 0170000U) != S_IFDIR)
         return SYS_ERR(ENOTDIR);
 
+    if (!tmpfs) {
+#ifdef CONFIG_FS_EXT2
+        /* Nodev, nosuid and noexec are unconditional. A published mount
+         * is an explicit admin grant to one uid, not a global auto-mount. */
+        if (mountflags & ~15ULL) return SYS_ERR(EINVAL);
+        disk_options_t options = {0};
+        if (data) {
+            if (!user_ptr_valid(data, sizeof(options)) ||
+                copy_from_user(&options, (void *)(uintptr_t)data, sizeof(options)))
+                return SYS_ERR(EFAULT);
+            if (!options.generation || options.publish > 1 || options.uid > UINT16_MAX)
+                return SYS_ERR(EINVAL);
+        }
+        char name[17];
+        cr = copy_path_from_user(name, source, sizeof(name));
+        if (cr) return (uint64_t)(int64_t)cr;
+        return (uint64_t)(int64_t)disk_attach(name, target, format, !(mountflags & 1), &options);
+#else
+        (void)format;
+        return SYS_ERR(ENODEV);
+#endif
+    }
     /* A tmpfs instance is ~553 KB — kva, allocated on demand, never BSS. */
     uint64_t pages = (sizeof(ramfs_t) + 4095) / 4096;
     ramfs_t *r = (ramfs_t *)kva_alloc_pages(pages);
@@ -106,7 +137,9 @@ sys_mount(uint64_t source, uint64_t target_u, uint64_t fstype_u,
 uint64_t
 sys_umount(uint64_t target_u, uint64_t flags)
 {
-    (void)flags;
+    /* Aegis: identity in bits 8..63, bit 7 explicitly forgets a physically
+     * disconnected device. Never treat Linux force/lazy flags as success. */
+    if ((flags & 127) || (flags && !(flags >> 8))) return SYS_ERR(EINVAL);
 
     if (!mount_capable())
         return SYS_ERR(ENOCAP);
@@ -134,11 +167,16 @@ sys_umount(uint64_t target_u, uint64_t flags)
      * checks under the mount-table lock, then removes the entry in the same
      * critical section. That closes the check/remove race. */
     void *ctx = (void *)0;
-    int ft = mount_remove_idle(target, &ctx);
+    int ft = mount_detach(target, flags >> 8, flags & 128, &ctx);
     if (ft < 0)
         return (uint64_t)(int64_t)ft;              /* -EINVAL: not mounted */
-    if (ft == MOUNT_FS_TMPFS && ctx)
+    if (ft == MOUNT_FS_TMPFS && ctx) {
+        ramfs_destroy(ctx);
         kva_free_pages(ctx, (sizeof(ramfs_t) + 4095) / 4096);
+    }
+#ifdef CONFIG_FS_EXT2
+    if (ft == MOUNT_FS_DISK) disk_destroy(ctx);
+#endif
     return 0;
 }
 
@@ -194,7 +232,10 @@ void mount_selftest(void)
     /* umount, then the path must no longer resolve to the tmpfs */
     void *ctx = (void *)0;
     if (mount_remove(mp, &ctx) < 0) { printk("[MOUNTTEST] FAIL: umount\n"); ok = 0; }
-    if (ctx) kva_free_pages(ctx, pages);
+    if (ctx) {
+        ramfs_destroy(ctx);
+        kva_free_pages(ctx, pages);
+    }
     if (ok) {
         vfs_file_t h;
         if (vfs_open("/mnt/selftest/hi", 0, 0, &h) == 0) {

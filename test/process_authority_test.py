@@ -83,7 +83,7 @@ static unsigned copy_from_user(void *out, const void *in, unsigned n) {
     memcpy(out, in, n);
     return short_copy ? 1 : 0;
 }
-static void kva_free_pages(void *p, unsigned n) {
+static void kva_free_stack(void *p, unsigned n) {
     (void)p; assert(n == 4 && !sched_lock);
 }
 '''
@@ -319,7 +319,9 @@ with tempfile.TemporaryDirectory(prefix="aegis-authority-test-") as tmp:
     subprocess.run([str(binary)], check=True, timeout=10)
 
 clone = function("kernel/syscall/sys_process.c", "sys_clone")
-fork = function("kernel/syscall/sys_process.c", "sys_fork")
+fork = function("kernel/syscall/sys_process.c", "fork_process")
+assert "return fork_process(frame, u_rdi, u_rsi, u_rdx, 0);" in function(
+    "kernel/syscall/sys_process.c", "sys_fork")
 vfork = function("kernel/syscall/sys_process.c", "sys_vfork")
 assert "init_child_authority(child, parent, (cl & CLONE_THREAD) != 0);" in clone
 assert "init_child_authority(child, parent, 0);" in fork

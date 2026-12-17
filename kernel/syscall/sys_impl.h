@@ -8,6 +8,7 @@
 #include "../mm/uaccess_user.h"   /* COPY_FROM_USER / COPY_TO_USER (+ _checked) */
 #include "../limits.h"
 #include "../include/aegis_errno.h"
+#include "../include/login_scope.h"
 #include "../fs/vfs.h"       /* k_stat_t (emit_stat below) */
 #include <stdint.h>
 #include <stddef.h>
@@ -151,6 +152,7 @@ uint64_t sys_clone(syscall_frame_t *frame, uint64_t flags, uint64_t child_stack,
                    uint64_t ptid, uint64_t ctid, uint64_t tls,
                    uint64_t u_rdi, uint64_t u_rsi, uint64_t u_rdx);
 uint64_t sys_fork(syscall_frame_t *frame, uint64_t u_rdi, uint64_t u_rsi, uint64_t u_rdx);
+uint64_t sys_login_scope(syscall_frame_t *frame, uint64_t op, uint64_t generation);
 uint64_t sys_vfork(syscall_frame_t *frame, uint64_t u_rdi, uint64_t u_rsi, uint64_t u_rdx);
 uint64_t sys_waitpid(uint64_t a1, uint64_t a2, uint64_t a3);
 
@@ -221,6 +223,7 @@ uint64_t sys_dup2(uint64_t a1, uint64_t a2);
 uint64_t sys_dup3(uint64_t oldfd, uint64_t newfd, uint64_t flags);
 uint64_t sys_getrusage(uint64_t who, uint64_t ubuf);
 uint64_t sys_sync(void);
+uint64_t sys_fsync(uint64_t fd);
 uint64_t sys_mount(uint64_t source, uint64_t target, uint64_t fstype,
                    uint64_t mountflags, uint64_t data);
 uint64_t sys_umount(uint64_t target, uint64_t flags);
@@ -321,6 +324,7 @@ uint64_t sys_getrandom(uint64_t buf, uint64_t buflen, uint64_t flags);
 
 /* ── sys_disk.c ────────────────────────────────────────────────────────── */
 uint64_t sys_blkdev_list(uint64_t arg1, uint64_t arg2);
+uint64_t sys_media(uint64_t op, uint64_t ptr, uint64_t value);
 uint64_t sys_blkdev_io(uint64_t arg1, uint64_t arg2, uint64_t arg3,
                         uint64_t arg4, uint64_t arg5);
 uint64_t sys_gpt_rescan(uint64_t arg1);

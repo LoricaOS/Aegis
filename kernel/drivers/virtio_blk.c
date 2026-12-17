@@ -29,6 +29,8 @@
 /* Request types (§5.2.6). */
 #define VIRTIO_BLK_T_IN    0u   /* read: device → memory */
 #define VIRTIO_BLK_T_OUT   1u   /* write: memory → device */
+#define VIRTIO_BLK_T_FLUSH 4u
+#define VIRTIO_BLK_F_FLUSH (1u << 9)
 
 /* Status byte values. */
 #define VIRTIO_BLK_S_OK    0u
@@ -75,20 +77,19 @@ _memcpy(void *dst, const void *src, uint32_t n)
 }
 
 /* Submit one ≤VBLK_MAX_SECTORS request and wait for completion.
- * is_write: 0 = read (device fills bounce → nothing copied here),
- *           1 = write (caller already staged data into the bounce pages).
+ * Reads and writes use the bounce pages; FLUSH has no data descriptor.
  * Returns 0 on success, -1 on error. Caller holds s_blk_vq.lock. */
 static int
-vblk_xfer_locked(uint64_t sector, uint32_t nsec, int is_write)
+vblk_xfer_locked(uint64_t sector, uint32_t nsec, uint32_t type)
 {
     uint32_t nbytes  = nsec * VBLK_SECTOR;
     uint32_t npages  = (nbytes + 4095u) / 4096u;
-    if (npages == 0 || npages > VBLK_BOUNCE_PAGES)
+    if ((npages == 0) != (type == VIRTIO_BLK_T_FLUSH) || npages > VBLK_BOUNCE_PAGES)
         return -1;
 
     /* Build the chain: header (OUT) + data segments + status (IN). */
     virtio_blk_req_hdr_t *hdr = (virtio_blk_req_hdr_t *)s_hdr_va;
-    hdr->type     = is_write ? VIRTIO_BLK_T_OUT : VIRTIO_BLK_T_IN;
+    hdr->type     = type;
     hdr->reserved = 0;
     hdr->sector   = sector;
 
@@ -105,7 +106,7 @@ vblk_xfer_locked(uint64_t sector, uint32_t nsec, int is_write)
         uint32_t seg = remaining < 4096u ? remaining : 4096u;
         segs[n].phys  = s_data_pa[pg];
         segs[n].len   = seg;
-        segs[n].write = is_write ? 0 : 1;   /* read → device writes data IN */
+        segs[n].write = type == VIRTIO_BLK_T_IN;
         n++;
         remaining -= seg;
     }
@@ -156,7 +157,7 @@ virtio_blk_read(blkdev_t *dev, uint64_t lba, uint32_t count, void *buf)
         uint32_t chunk = count < VBLK_MAX_SECTORS ? count : VBLK_MAX_SECTORS;
 
         irqflags_t fl = spin_lock_irqsave(&s_blk_vq.lock);
-        int rc = vblk_xfer_locked(lba, chunk, 0);
+        int rc = vblk_xfer_locked(lba, chunk, VIRTIO_BLK_T_IN);
         if (rc == 0) {
             /* Copy device-written bounce pages out to the caller buffer. */
             uint32_t nbytes = chunk * VBLK_SECTOR;
@@ -206,7 +207,7 @@ virtio_blk_write(blkdev_t *dev, uint64_t lba, uint32_t count, const void *buf)
             off += seg;
             pg++;
         }
-        int rc = vblk_xfer_locked(lba, chunk, 1);
+        int rc = vblk_xfer_locked(lba, chunk, VIRTIO_BLK_T_OUT);
         spin_unlock_irqrestore(&s_blk_vq.lock, fl);
         if (rc < 0)
             return -1;
@@ -218,6 +219,15 @@ virtio_blk_write(blkdev_t *dev, uint64_t lba, uint32_t count, const void *buf)
     return 0;
 }
 
+static int virtio_blk_flush(blkdev_t *dev)
+{
+    (void)dev;
+    irqflags_t fl = spin_lock_irqsave(&s_blk_vq.lock);
+    int rc = vblk_xfer_locked(0, 0, VIRTIO_BLK_T_FLUSH);
+    spin_unlock_irqrestore(&s_blk_vq.lock, fl);
+    return rc;
+}
+
 void
 virtio_blk_init(void)
 {
@@ -225,7 +235,7 @@ virtio_blk_init(void)
         return;  /* silent: no virtio-blk present */
 
     virtio_reset(&s_blk_dev);
-    if (virtio_negotiate(&s_blk_dev, 0) < 0)
+    if (virtio_negotiate(&s_blk_dev, VIRTIO_BLK_F_FLUSH) < 0)
         return;
     if (virtio_setup_queue(&s_blk_dev, 0, &s_blk_vq) < 0) {
         s_blk_dev.common->device_status = VIRTIO_STATUS_FAILED;
@@ -260,6 +270,8 @@ virtio_blk_init(void)
     s_blk.lba_offset  = 0;
     s_blk.read        = virtio_blk_read;
     s_blk.write       = virtio_blk_write;
+    if (s_blk_dev.features & VIRTIO_BLK_F_FLUSH)
+        s_blk.flush = virtio_blk_flush;
     s_blk.priv        = &s_blk_dev;
     blkdev_register(&s_blk);
 

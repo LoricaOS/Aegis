@@ -6,7 +6,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define GPT_MAX_PARTS 7   /* BLKDEV_MAX=8 minus 1 slot for the parent disk */
+#define GPT_MAX_PARTS (BLKDEV_MAX - 1)
 
 static spinlock_t s_gpt_lock = SPINLOCK_INIT;
 static int s_gpt_owner = -1, s_gpt_depth;
@@ -105,7 +105,7 @@ static uint8_t         s_registered[GPT_MAX_PARTS];
 
 /* Aegis partition type GUID prefix (first 8 bytes).
  * Full GUID: A3618F24-0C76-4B3D-{role}-000000000000
- * Only partitions with this prefix are registered as blkdevs.
+ * Only partitions with this prefix receive boot-candidate names (pN).
  * See CLAUDE.md "Aegis GPT Partition Type GUIDs" for the full scheme.
  *
  * IMPORTANT: GPT stores GUIDs in mixed-endian format per UEFI spec.
@@ -114,6 +114,15 @@ static uint8_t         s_registered[GPT_MAX_PARTS];
  * (first 3 groups little-endian, last 2 big-endian) */
 static const uint8_t k_aegis_guid_prefix[8] = {
     0x24, 0x8F, 0x61, 0xA3, 0x76, 0x0C, 0x3D, 0x4B
+};
+
+/* Linux filesystem and Microsoft basic data GUIDs, in GPT byte order.
+ * Never register an ESP, recovery or arbitrary unknown type as data. */
+static const uint8_t linux_data[16] = {
+    0xaf,0x3d,0xc6,0x0f,0x83,0x84,0x72,0x47,0x8e,0x79,0x3d,0x69,0xd8,0x47,0x7d,0xe4
+};
+static const uint8_t basic_data[16] = {
+    0xa2,0xa0,0xd0,0xeb,0xe5,0xb9,0x33,0x44,0x87,0xc0,0x68,0xb6,0xb7,0x26,0x99,0xc7
 };
 
 /*
@@ -126,7 +135,8 @@ static const uint8_t k_aegis_guid_prefix[8] = {
  * For 4K-native drives, callers (ext2_cache) issue reads like lba=2, count=2
  * (two 512B sectors = 1024 bytes) which do NOT align to a 4K boundary.  We
  * use a static bounce buffer (one native sector = 4096 bytes max) to handle
- * sub-block alignment, walking ONE native sector per iteration.
+ * partial sectors. Forward runs of complete sectors directly, in at most
+ * 64 KiB requests like the raw disk path.
  *
  * This used to assume "at most one native sector is ever needed per call,
  * because ext2 block sizes (1024/2048/4096B) are always ≤ native block size"
@@ -150,16 +160,24 @@ static int gpt_part_read_impl(blkdev_t *dev, uint64_t lba, uint32_t count, void 
     uint32_t native_bs = p->parent->block_size;
     if (native_bs == 512)
         return p->parent->read(p->parent, lba + p->lba_offset, count, buf);
-    if (native_bs == 0 || native_bs > sizeof(s_part_bounce))
+    if (native_bs != 4096 || lba > UINT64_MAX/512)
         return -1;
 
-    /* 512B → native translation, one native sector at a time. */
+    /* The registered partition size is in logical sectors. */
     uint64_t byte_start = lba * 512ULL;
     uint64_t remaining  = (uint64_t)count * 512ULL;
+    if (remaining > UINT64_MAX-byte_start) return -1;
     uint8_t *out        = (uint8_t *)buf;
     while (remaining) {
         uint64_t nat_lba = byte_start / native_bs;
         uint32_t sub_off = (uint32_t)(byte_start % native_bs);
+        if (!sub_off && remaining>=native_bs) {
+            uint32_t blocks=remaining>65536 ? 65536/native_bs : remaining/native_bs;
+            if (p->parent->read(p->parent,p->lba_offset+nat_lba,blocks,out)) return -1;
+            uint32_t bytes=blocks*native_bs;
+            out+=bytes; byte_start+=bytes; remaining-=bytes;
+            continue;
+        }
         uint32_t chunk   = native_bs - sub_off;      /* to end of this sector */
         if ((uint64_t)chunk > remaining)
             chunk = (uint32_t)remaining;
@@ -181,21 +199,27 @@ static int gpt_part_write_impl(blkdev_t *dev, uint64_t lba, uint32_t count,
     uint32_t native_bs = p->parent->block_size;
     if (native_bs == 512)
         return p->parent->write(p->parent, lba + p->lba_offset, count, buf);
-    if (native_bs == 0 || native_bs > sizeof(s_part_bounce))
+    if (native_bs != 4096 || lba > UINT64_MAX/512)
         return -1;
 
     uint64_t byte_start = lba * 512ULL;
     uint64_t remaining  = (uint64_t)count * 512ULL;
+    if (remaining > UINT64_MAX-byte_start) return -1;
     const uint8_t *in   = (const uint8_t *)buf;
     while (remaining) {
         uint64_t nat_lba = byte_start / native_bs;
         uint32_t sub_off = (uint32_t)(byte_start % native_bs);
+        if (!sub_off && remaining>=native_bs) {
+            uint32_t blocks=remaining>65536 ? 65536/native_bs : remaining/native_bs;
+            if (p->parent->write(p->parent,p->lba_offset+nat_lba,blocks,in)) return -1;
+            uint32_t bytes=blocks*native_bs;
+            in+=bytes; byte_start+=bytes; remaining-=bytes;
+            continue;
+        }
         uint32_t chunk   = native_bs - sub_off;
         if ((uint64_t)chunk > remaining)
             chunk = (uint32_t)remaining;
-        /* Read-modify-write: load the native sector, patch our bytes, write
-         * back. A full-sector chunk still round-trips through the bounce
-         * buffer — simpler, and this is already the slow compat path. */
+        /* Only the partial first and last sectors need read-modify-write. */
         if (p->parent->read(p->parent, p->lba_offset + nat_lba, 1,
                             s_part_bounce) < 0)
             return -1;
@@ -267,7 +291,8 @@ static int gpt_scan_impl(const char *devname)
     static uint8_t s_entries[128 * 128];    /* full partition array (16 KB!) */
 
     blkdev_t *dev = blkdev_get(devname);
-    if (!dev) return 0;  /* absent hardware — silent, same as nvme_init */
+    if (!dev || dev->parent || !dev->read || dev->block_count < 3 ||
+        (dev->block_size != 512 && dev->block_size != 4096)) return 0;
 
     /* ── Read + validate primary GPT header (LBA 1) ── */
     if (dev->read(dev, 1, 1, s_sector) < 0) {
@@ -293,7 +318,8 @@ static int gpt_scan_impl(const char *devname)
      * Must check here: if num_partition_entries > 128, the 4-chunk loop
      * would cover more than 16 KB, overflowing s_entries[].
      * We only support the standard 128-entry × 128-byte layout. */
-    if (hdr.num_partition_entries > 128 || hdr.partition_entry_size != 128) {
+    if (!hdr.num_partition_entries || hdr.num_partition_entries > 128 ||
+        hdr.partition_entry_size != 128) {
         printk("[GPT] WARN: unsupported GPT layout on %s\n", devname);
         return 0;
     }
@@ -305,7 +331,13 @@ static int gpt_scan_impl(const char *devname)
      * array is read correctly on fallback. */
     uint32_t bs = dev->block_size;
     if (bs == 0) return 0;
-    uint32_t entry_lbas = (128u * 128u + bs - 1u) / bs;
+    uint32_t entry_lbas = (hdr.num_partition_entries * 128u + bs - 1u) / bs;
+    if (dev->block_count < 2 * entry_lbas + 3 ||
+        hdr.first_usable_lba < 2 + entry_lbas ||
+        (hdr.my_lba == 1 ? hdr.partition_entry_lba != 2 :
+         hdr.partition_entry_lba != dev->block_count-1-entry_lbas) ||
+        hdr.last_usable_lba >= dev->block_count - 1 - entry_lbas ||
+        hdr.last_usable_lba < hdr.first_usable_lba) return 0;
     /* partition_entry_lba is on-disk data too — bound the whole array read to
      * the device before issuing it. */
     if (dev->block_count &&
@@ -325,49 +357,51 @@ static int gpt_scan_impl(const char *devname)
     /* ── Validate partition array CRC ──────────────────────────────────────
      * GPT spec: CRC covers num_partition_entries * partition_entry_size bytes,
      * not the full s_entries[] buffer. The guard above ensured entry_size == 128
-     * and num_entries <= 128, so the byte count is safe. We read all 32 sectors
-     * (128 × 128 bytes) but only feed the header-declared length to CRC. */
+     * and num_entries <= 128, so the byte count is safe. */
     if (crc32_compute(s_entries, hdr.num_partition_entries * 128) !=
         hdr.partition_array_crc32) {
         printk("[GPT] WARN: partition array CRC mismatch on %s\n", devname);
         return 0;
     }
 
-    /* ── Register valid partition entries as child blkdevs ── */
-    int part_num = 1;  /* starts at 1 → first name is "nvme0p1" */
+    /* Claims are independent only for disjoint partitions. Check the whole
+     * map first, including entries we won't expose and entries after holes. */
+    const gpt_entry_t *entries = (const gpt_entry_t *)s_entries;
+    const uint8_t unused[16] = {0};
+    for (unsigned i = 0; i < hdr.num_partition_entries; i++) {
+        const gpt_entry_t *e = &entries[i];
+        if (!__builtin_memcmp(e->type_guid, unused, 16)) continue;
+        if (e->start_lba < hdr.first_usable_lba || e->end_lba > hdr.last_usable_lba ||
+            e->start_lba > e->end_lba ||
+            e->end_lba - e->start_lba >= UINT64_MAX / (bs / 512)) return 0;
+        for (unsigned j = 0; j < i; j++)
+            if (__builtin_memcmp(entries[j].type_guid, unused, 16) &&
+                entries[j].start_lba <= e->end_lba && e->start_lba <= entries[j].end_lba)
+                return 0;
+    }
+    int count = 0;
+    unsigned roots = 0;
+    /* A removed USB drive can retire its registry entries from interrupt
+     * context. Reuse the backing slots only here, under the GPT lock. */
+    for (int j = 0; j < GPT_MAX_PARTS; j++)
+        if (s_registered[j] && blkdev_get(s_devs[j].name) != &s_devs[j])
+            s_registered[j] = 0;
+    /* Preserve the p1 boot, recovery and installer ABI, even on a disk
+     * full of data partitions. dN is the actual one-based GPT slot. */
+    for (int pass = 0; pass < 2; pass++)
+    for (unsigned i = 0; i < hdr.num_partition_entries; i++) {
+        const gpt_entry_t *e = &entries[i];
 
-    for (int i = 0; i < 128 && part_num <= GPT_MAX_PARTS; i++) {
-        const gpt_entry_t *e =
-            (const gpt_entry_t *)(s_entries + (uint32_t)i * 128);
-
-        /* Skip empty entries (type_guid all-zeros) */
-        int used = 0;
-        for (int j = 0; j < 16; j++) { if (e->type_guid[j]) { used = 1; break; } }
-        if (!used) continue;
-        /* Strict less-than: single-sector partitions unsupported (simplification) */
         if (e->start_lba >= e->end_lba) continue;
 
-        /* Bound the entry to the device and to the header's usable range.
-         * start_lba/end_lba come straight off the disk image with no check at
-         * all: an out-of-range pair set lba_offset past the end of the device
-         * (every later partition I/O then targeted attacker-chosen absolute
-         * sectors), and `end - start + 1` could wrap to a tiny block_count,
-         * defeating the range check in gpt_part_read/write that is supposed to
-         * confine a partition to its own extent. NVMe rejects the resulting
-         * out-of-range requests in nvme_io_validate, but virtio-blk and AHCI
-         * have no LBA range check, so they would forward them to hardware. */
-        if (dev->block_count &&
-            (e->start_lba >= dev->block_count || e->end_lba >= dev->block_count))
-            continue;
-        if (e->start_lba < hdr.first_usable_lba || e->end_lba > hdr.last_usable_lba)
-            continue;
-
-        /* Only register Aegis-typed partitions (8-byte prefix match) */
+        /* First register boot candidates, then data-only partitions. */
         int aegis = 1;
         for (int j = 0; j < 8; j++) {
             if (e->type_guid[j] != k_aegis_guid_prefix[j]) { aegis = 0; break; }
         }
-        if (!aegis) continue;
+        if (aegis != (pass == 0)) continue;
+        if (!aegis && __builtin_memcmp(e->type_guid, linux_data, 16) &&
+            __builtin_memcmp(e->type_guid, basic_data, 16)) continue;
 
         int idx;
         for (idx = 0; idx < GPT_MAX_PARTS && s_registered[idx]; idx++) { }
@@ -384,29 +418,33 @@ static int gpt_scan_impl(const char *devname)
         s_devs[idx].block_size  = 512;
         s_devs[idx].lba_offset  = 0;
         s_devs[idx].read        = gpt_part_read;
-        s_devs[idx].write       = gpt_part_write;
+        s_devs[idx].write       = dev->write && !(e->attributes & (1ULL << 60))
+                               ? gpt_part_write : NULL;
+        s_devs[idx].start       = e->start_lba;
+        s_devs[idx].system      = aegis;
+        s_devs[idx].parent      = dev;
         s_devs[idx].priv        = &s_parts[idx];
 
-        /* Build name manually — kernel has no snprintf.
-         * Copy up to 13 chars of devname, append 'p', append ASCII digit,
-         * null-terminate. Supports part_num 1–7 (single digit). */
+        unsigned part_num = aegis ? ++roots : i + 1;
         int ni = 0;
-        for (; devname[ni] != '\0' && ni < 13; ni++)
+        for (; devname[ni] != '\0' && ni < 11; ni++)
             s_devs[idx].name[ni] = devname[ni];
-        s_devs[idx].name[ni++] = 'p';
-        s_devs[idx].name[ni++] = '0' + (char)part_num;
+        if (devname[ni]) return count;
+        s_devs[idx].name[ni++] = aegis ? 'p' : 'd';
+        if (part_num >= 100) s_devs[idx].name[ni++] = '0' + part_num / 100;
+        if (part_num >= 10) s_devs[idx].name[ni++] = '0' + part_num / 10 % 10;
+        s_devs[idx].name[ni++] = '0' + part_num % 10;
         s_devs[idx].name[ni]   = '\0';
 
         if (blkdev_register(&s_devs[idx]) < 0) {
             printk("[GPT] WARN: blkdev table full, %u partition(s) registered\n",
-                   (unsigned)(part_num - 1));
+                   (unsigned)count);
             break;
         }
         s_registered[idx] = 1;
-        part_num++;
+        count++;
     }
 
-    int count = part_num - 1;
     if (count == 0) {
         printk("[GPT] WARN: no valid GPT on %s\n", devname);
         return 0;

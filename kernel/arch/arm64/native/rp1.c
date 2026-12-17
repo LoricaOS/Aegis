@@ -250,13 +250,19 @@ gem_mdio_wait(void)
             break;
 }
 
-/* gem_mdio_read/write — Clause-22 MDIO via the GEM MAN register. */
-static uint16_t
-gem_mdio_read(uint8_t phy, uint8_t reg)
+/* Clause-22 MDIO via the GEM MAN register. Only boot may wait for it. */
+static void
+gem_mdio_start_read(uint8_t phy, uint8_t reg)
 {
     rp1_w(RP1_ETH_BASE + GEM_MAN,
           (1u << 30) | (2u << 28) | ((phy & 0x1Fu) << 23) |
           ((reg & 0x1Fu) << 18) | (2u << 16));       /* SOF=01, OP=10(read) */
+}
+
+static uint16_t
+gem_mdio_read(uint8_t phy, uint8_t reg)
+{
+    gem_mdio_start_read(phy, reg);
     gem_mdio_wait();
     return (uint16_t)(rp1_r(RP1_ETH_BASE + GEM_MAN) & 0xFFFFu);
 }
@@ -370,8 +376,20 @@ gem_send(netdev_t *dev, const void *pkt, uint16_t len)
     return 0;
 }
 
-/* gem_setup — allocate persistent RX/TX rings, program the GEM, register a
- * netdev. Called once after the PHY link is up. */
+/* The final boot read and all subsequent reads target BMSR. Consume the
+ * completed value and start the next sample without spinning in the ISR.
+ * The PHY latches loss low until read, including a quick unplug/replug. */
+static int gem_link_state(netdev_t *dev)
+{
+    if (!(rp1_r(RP1_ETH_BASE + GEM_NSR) & (1u << 2))) return dev->link;
+    uint16_t bmsr = (uint16_t)rp1_r(RP1_ETH_BASE + GEM_MAN);
+    gem_mdio_start_read(ETH_PHY_ADDR, 1);
+    if (!bmsr || bmsr == UINT16_MAX) return NET_LINK_UNKNOWN;
+    return bmsr & (1u << 2) ? NET_LINK_UP : NET_LINK_DOWN;
+}
+
+/* Register the adapter independently of cable presence so a later link-up
+ * can start DHCP without a reboot. */
 static void
 gem_setup(void)
 {
@@ -428,8 +446,12 @@ gem_setup(void)
     s_gem.dev.mtu  = 1500;
     s_gem.dev.send = gem_send;
     s_gem.dev.poll = gem_poll;
-    netdev_register(&s_gem.dev);
-    printk("[RP1] eth0: up, MAC %x:%x:%x:%x:%x:%x — registered as netdev\n",
+    s_gem.dev.link_state = gem_link_state;
+    if (netdev_register(&s_gem.dev) != 0) {
+        printk("[RP1] eth: netdev registration failed\n");
+        return;
+    }
+    printk("[RP1] eth0: MAC %x:%x:%x:%x:%x:%x — registered as netdev\n",
            s_gem.dev.mac[0], s_gem.dev.mac[1], s_gem.dev.mac[2],
            s_gem.dev.mac[3], s_gem.dev.mac[4], s_gem.dev.mac[5]);
 }
@@ -456,7 +478,7 @@ rp1_eth_probe(void)
     uint16_t bmsr = gem_mdio_read(ETH_PHY_ADDR, 1);
     pr_dbg("[RP1] eth: PHY@%u id=0x%x%x BMSR=0x%x link=%u autoneg_done=%u\n",
            ETH_PHY_ADDR, id1, id2, bmsr, (bmsr >> 2) & 1u, (bmsr >> 5) & 1u);
-    if (bmsr & (1u << 2))              /* link up → bring up the netdev */
+    if (bmsr && bmsr != UINT16_MAX)
         gem_setup();
 }
 

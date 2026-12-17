@@ -82,6 +82,7 @@ typedef struct {
     /* options */
     uint8_t       reuseaddr;
     uint8_t       broadcast;
+    uint8_t       bound_if; /* one-based IPv4 UDP interface, zero for wildcard */
     /* SO_RCVTIMEO / SO_SNDTIMEO: timeout in PIT ticks (0 = no timeout) */
     uint32_t      rcvtimeo_ticks;
     uint32_t      sndtimeo_ticks;
@@ -94,6 +95,9 @@ typedef struct {
      * sock_wake() is now a thin wrapper around it. */
     waitq_t       poll_waiters;
 } sock_t;
+
+/* Pin an IPv4 datagram socket to a NIC before binding a port. */
+int udp_bind_device(sock_t *sock, uint8_t index);
 
 /* Expose the socket-table lock for short atomic multi-field updates by
  * callers outside socket.c (sys_accept's queue pop). Keep sections tiny. */

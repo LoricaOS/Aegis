@@ -36,17 +36,20 @@ uint16_t net_checksum_finish(uint32_t sum)
 
 /* ---- IP configuration -------------------------------------------------- */
 
-static ip4_addr_t s_my_ip;
-static ip4_addr_t s_netmask;
-static ip4_addr_t s_gateway;
 static spinlock_t ip_lock = SPINLOCK_INIT;
 
-void net_set_config(ip4_addr_t ip, ip4_addr_t mask, ip4_addr_t gw)
+void net_set_config(netdev_t *dev, ip4_addr_t ip, ip4_addr_t mask, ip4_addr_t gw,
+                    uint32_t metric)
 {
+    if (!dev) return;
     irqflags_t fl = spin_lock_irqsave(&ip_lock);
-    s_my_ip   = ip;
-    s_netmask = mask;
-    s_gateway = gw;
+    int changed = dev->ip != ip || dev->mask != mask || dev->gateway != gw;
+    dev->ip = ip;
+    dev->mask = mask;
+    dev->gateway = gw;
+    dev->metric = metric;
+    spin_unlock_irqrestore(&ip_lock, fl);
+    if (changed) arp_clear_device(dev);
 
     /* Print human-readable form: derive prefix length from mask. */
     uint32_t m  = ntohl(mask);
@@ -55,19 +58,66 @@ void net_set_config(ip4_addr_t ip, ip4_addr_t mask, ip4_addr_t gw)
 
     uint32_t a = ntohl(ip);
     uint32_t g = ntohl(gw);
-    printk("[NET] configured: %u.%u.%u.%u/%u gw %u.%u.%u.%u\n",
+    printk("[NET] configured: %u.%u.%u.%u/%u gw %u.%u.%u.%u dev %s\n",
            (a>>24)&0xff, (a>>16)&0xff, (a>>8)&0xff, a&0xff, pl,
-           (g>>24)&0xff, (g>>16)&0xff, (g>>8)&0xff, g&0xff);
+           (g>>24)&0xff, (g>>16)&0xff, (g>>8)&0xff, g&0xff, dev->name);
+}
+
+void net_get_config(netdev_t *dev, ip4_addr_t *ip, ip4_addr_t *mask,
+                    ip4_addr_t *gw, uint32_t *metric)
+{
+    irqflags_t fl = spin_lock_irqsave(&ip_lock);
+    if (ip) *ip = dev ? dev->ip : 0;
+    if (mask) *mask = dev ? dev->mask : 0;
+    if (gw) *gw = dev ? dev->gateway : 0;
+    if (metric) *metric = dev ? dev->metric : 0;
     spin_unlock_irqrestore(&ip_lock, fl);
 }
 
-void net_get_config(ip4_addr_t *ip, ip4_addr_t *mask, ip4_addr_t *gw)
+/* Local address > longest connected prefix > default gateway. Equal
+ * prefixes use the lowest metric, then registration order. For status
+ * (dst == 0) prefer an actual default, then a configured local network,
+ * then a carrier without an address, then any registered adapter. */
+netdev_t *ip_route(ip4_addr_t dst, ip4_addr_t source, ip4_addr_t *selected_ip)
 {
+    netdev_t *devices[NETDEV_MAX], *best = NULL;
+    unsigned count = netdev_list(devices);
+    int loop = (ntohl(dst) >> 24) == 127;
+    if (selected_ip) *selected_ip = loop ? dst : 0;
+    if (loop) {
+        if (source && source != dst && selected_ip) *selected_ip = 0;
+        return !source || source == dst ? (count ? devices[0] : NULL) : NULL;
+    }
     irqflags_t fl = spin_lock_irqsave(&ip_lock);
-    if (ip)   *ip   = s_my_ip;
-    if (mask) *mask = s_netmask;
-    if (gw)   *gw   = s_gateway;
+    enum { OFFLINE, UNASSIGNED, LOCAL_ONLY, DEFAULT_ROUTE, CONNECTED, SELF };
+    int rank = -1;
+    uint32_t longest = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        netdev_t *dev = devices[i];
+        if (source && source != dev->ip) continue;
+        int down = netdev_down(dev);
+        int score;
+        if (dst && dst == dev->ip) score = SELF;
+        else if (down || !dev->ip) {
+            if (dst) continue;
+            score = down ? OFFLINE : UNASSIGNED;
+        } else if (!dst || dst == UINT32_MAX)
+            score = dev->gateway ? DEFAULT_ROUTE : LOCAL_ONLY;
+        else if (dev->mask && !((dst ^ dev->ip) & dev->mask))
+            score = CONNECTED;
+        else if (dev->gateway) score = DEFAULT_ROUTE;
+        else continue;
+        uint32_t prefix = score == CONNECTED ? ntohl(dev->mask) : 0;
+        if (!best || score > rank || (score == rank && (prefix > longest ||
+            (prefix == longest && dev->metric < best->metric)))) {
+            best = dev;
+            rank = score;
+            longest = prefix;
+        }
+    }
+    if (selected_ip && best) *selected_ip = best->ip;
     spin_unlock_irqrestore(&ip_lock, fl);
+    return best;
 }
 
 /* ---- static config from the kernel cmdline ----------------------------- */
@@ -121,7 +171,7 @@ void net_config_from_cmdline(void)
     if (ipp_quad(&p, &gw)) return;
 
     uint32_t mask = prefix ? (uint32_t)(0xFFFFFFFFu << (32u - prefix)) : 0u;
-    net_set_config(htonl(ip), htonl(mask), htonl(gw));
+    net_set_config(netdev_get("eth0"), htonl(ip), htonl(mask), htonl(gw), 100);
 }
 
 /* ---- IP send ----------------------------------------------------------- */
@@ -144,7 +194,7 @@ static uint8_t  s_lo_ring[LO_RING_SIZE][LO_PKT_MAX];
 static uint16_t s_lo_len[LO_RING_SIZE];
 static uint32_t s_lo_head;   /* next write slot */
 static uint32_t s_lo_tail;   /* next read slot */
-static netdev_t *s_lo_dev;   /* device context for ip_rx callback */
+static netdev_t *s_lo_dev[LO_RING_SIZE];
 
 /* Single-flight guard for the drain below. netdev_poll_all is serialised by
  * netdev_lock; loopback never was, and poll sources run on EVERY core (the
@@ -172,7 +222,7 @@ void ip_loopback_poll(void)
            __atomic_load_n(&s_lo_head, __ATOMIC_ACQUIRE)) {
         uint32_t tail = __atomic_load_n(&s_lo_tail, __ATOMIC_RELAXED);
         uint32_t idx  = tail & (LO_RING_SIZE - 1);
-        ip_rx(s_lo_dev, (void *)0, s_lo_ring[idx], s_lo_len[idx]);
+        ip_rx(s_lo_dev[idx], (void *)0, s_lo_ring[idx], s_lo_len[idx]);
         __atomic_store_n(&s_lo_tail, tail + 1, __ATOMIC_RELEASE);
     }
 
@@ -182,19 +232,31 @@ void ip_loopback_poll(void)
 int ip_send(netdev_t *dev, ip4_addr_t dst_ip, uint8_t proto,
             const void *payload, uint16_t len)
 {
+    return ip_send_from(dev, 0, dst_ip, proto, payload, len);
+}
+
+int ip_send_from(netdev_t *dev, ip4_addr_t source, ip4_addr_t dst_ip, uint8_t proto,
+                 const void *payload, uint16_t len)
+{
     if (len > 1480)  return -1; /* EMSGSIZE — no fragmentation in v1 */
     irqflags_t ip_fl = spin_lock_irqsave(&ip_lock);
 
     /* Loopback: if destination is ourselves or 127.0.0.0/8, queue the
      * packet for deferred delivery instead of sending it to the NIC.
      * Loopback works without a NIC (dev may be NULL). */
-    if ((s_my_ip != 0 && dst_ip == s_my_ip) ||
-        (ntohl(dst_ip) >> 24) == 127) {
-        if (s_lo_head - s_lo_tail >= LO_RING_SIZE) {
+    int loop = (ntohl(dst_ip) >> 24) == 127;
+    ip4_addr_t my_ip = dev ? dev->ip : 0;
+    if (source && !loop && source != my_ip) {
+        spin_unlock_irqrestore(&ip_lock, ip_fl);
+        return -1; /* never move a live connection to another address */
+    }
+    if ((my_ip && dst_ip == my_ip) || loop) {
+        uint32_t head = __atomic_load_n(&s_lo_head, __ATOMIC_RELAXED);
+        if (head - __atomic_load_n(&s_lo_tail, __ATOMIC_ACQUIRE) >= LO_RING_SIZE) {
             spin_unlock_irqrestore(&ip_lock, ip_fl);
             return -1;  /* loopback queue full — drop */
         }
-        uint32_t idx = s_lo_head & (LO_RING_SIZE - 1);
+        uint32_t idx = head & (LO_RING_SIZE - 1);
         uint16_t total = (uint16_t)(sizeof(ip_hdr_t) + len);
         ip_hdr_t *hdr  = (ip_hdr_t *)s_lo_ring[idx];
         hdr->ver_ihl    = 0x45;
@@ -205,19 +267,19 @@ int ip_send(netdev_t *dev, ip4_addr_t dst_ip, uint8_t proto,
         hdr->ttl        = 64;
         hdr->proto      = proto;
         hdr->checksum   = 0;
-        hdr->src        = s_my_ip ? s_my_ip : dst_ip;
+        hdr->src        = dst_ip;
         hdr->dst        = dst_ip;
         hdr->checksum   = net_checksum_finish(net_checksum(hdr, sizeof(ip_hdr_t)));
         kmemcpy(s_lo_ring[idx] + sizeof(ip_hdr_t), payload, len);
         s_lo_len[idx] = total;
-        s_lo_dev = dev;
-        s_lo_head++;
+        s_lo_dev[idx] = dev;
+        __atomic_store_n(&s_lo_head, head + 1, __ATOMIC_RELEASE);
         spin_unlock_irqrestore(&ip_lock, ip_fl);
         return 0;
     }
 
     /* Non-loopback path requires a real NIC. */
-    if (!dev) {
+    if (!dev || netdev_down(dev) || (!my_ip && dst_ip != UINT32_MAX)) {
         spin_unlock_irqrestore(&ip_lock, ip_fl);
         return -1;
     }
@@ -238,16 +300,15 @@ int ip_send(netdev_t *dev, ip4_addr_t dst_ip, uint8_t proto,
     hdr->ttl        = 64;
     hdr->proto      = proto;
     hdr->checksum   = 0;
-    hdr->src        = s_my_ip;  /* may be 0.0.0.0 during DHCP bootstrap */
+    hdr->src        = my_ip;  /* may be 0.0.0.0 during DHCP bootstrap */
     hdr->dst        = dst_ip;
     hdr->checksum   = net_checksum_finish(net_checksum(hdr, sizeof(ip_hdr_t)));
 
     kmemcpy(local_pkt + sizeof(ip_hdr_t), payload, len);
 
     /* Snapshot the config we need after the unlock. */
-    ip4_addr_t my_ip   = s_my_ip;
-    ip4_addr_t netmask = s_netmask;
-    ip4_addr_t gateway = s_gateway;
+    ip4_addr_t netmask = dev->mask;
+    ip4_addr_t gateway = dev->gateway;
     spin_unlock_irqrestore(&ip_lock, ip_fl);
 
     /* Determine next-hop MAC (outside ip_lock). */
@@ -259,13 +320,16 @@ int ip_send(netdev_t *dev, ip4_addr_t dst_ip, uint8_t proto,
     } else {
         /* Same subnet? */
         ip4_addr_t via;
-        if (my_ip == 0 || (dst_ip & netmask) == (my_ip & netmask))
+        if (netmask && (dst_ip & netmask) == (my_ip & netmask))
             via = dst_ip;
         else
             via = gateway;
 
-        if (arp_resolve(dev, via, &next_hop_mac) != 0)
-            return -1; /* ARP timeout */
+        if (!via || arp_resolve(dev, via, &next_hop_mac) != 0) return -1;
+        ip_fl = spin_lock_irqsave(&ip_lock);
+        int stale = my_ip != dev->ip || netmask != dev->mask || gateway != dev->gateway;
+        spin_unlock_irqrestore(&ip_lock, ip_fl);
+        if (stale || netdev_down(dev)) return -1;
     }
 
     return eth_send(dev, &next_hop_mac, ETHERTYPE_IP, local_pkt, total);
@@ -305,11 +369,11 @@ static void icmp_rx(netdev_t *dev, ip4_addr_t src_ip, ip4_addr_t dst_ip,
          * addressed to the subnet broadcast with the victim as source, becomes
          * a reply from every machine that answers — here with a fully
          * attacker-chosen 1472-byte payload. Only reply to echoes addressed to
-         * us specifically. (s_my_ip == 0 during DHCP bootstrap: reply to
+         * us specifically. (Unconfigured during DHCP bootstrap: reply to
          * nothing rather than to everything.) */
         {
             ip4_addr_t me;
-            net_get_config(&me, (ip4_addr_t *)0, (ip4_addr_t *)0);
+            net_get_config(dev, &me, NULL, NULL, NULL);
             if (me == 0 || dst_ip != me)
                 return;
         }
@@ -356,7 +420,7 @@ void ip_rx(netdev_t *dev, const void *frame,
 
     /* Snapshot address config once for source/destination classification. */
     ip4_addr_t my_ip, netmask;
-    net_get_config(&my_ip, &netmask, (ip4_addr_t *)0);
+    net_get_config(dev, &my_ip, &netmask, NULL, NULL);
 
     /* rpfilter (anti-spoof) — applies ONLY to wire-received packets. Loopback
      * is delivered via ip_loopback_poll with frame == NULL (and legitimately

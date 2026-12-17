@@ -9,6 +9,9 @@
 #include "epoll.h"
 #include "arch.h"
 #include "netdev.h"
+#ifdef __x86_64__
+#include "iwl_ax200.h"
+#endif
 #include "eth.h"
 #include "udp.h"
 #include "tcp.h"
@@ -48,6 +51,7 @@ scm_fd_passable(const vfs_file_t *f)
 #define SOL_SOCKET     1
 #define SO_REUSEADDR   2
 #define SO_BROADCAST   6
+#define SO_BINDTODEVICE 25
 #define SO_PEERCRED    17
 #define SO_RCVTIMEO    20
 #define SO_SNDTIMEO    21
@@ -347,7 +351,7 @@ sys_listen(uint64_t fd, uint64_t backlog)
     if (s->type != SOCK_TYPE_STREAM) return SYS_ERR(EOPNOTSUPP);
     if (s->state < SOCK_BOUND) return SYS_ERR(EINVAL);  /* EINVAL: must bind first */
 
-    if (tcp_listen(s->local_port, sid) != 0) return SYS_ERR(EADDRINUSE);
+    if (tcp_listen(s->local_port, sid, s->local_ip) != 0) return SYS_ERR(EADDRINUSE);
     s->state = SOCK_LISTENING;
     return 0;
 }
@@ -524,28 +528,47 @@ sys_connect(uint64_t fd, uint64_t addr, uint64_t addrlen)
         return SYS_ERR(EFAULT);
     if (sa.sin_family != AF_INET) return SYS_ERR(EINVAL);
 
-    s->remote_ip   = sa.sin_addr;
-    s->remote_port = ntohs(sa.sin_port);
-
     if (s->type == SOCK_TYPE_DGRAM) {
         /* UDP connect: just set remote addr. No handshake. */
+        s->remote_ip = sa.sin_addr;
+        s->remote_port = ntohs(sa.sin_port);
         s->state = SOCK_CONNECTED;
         return 0;
     }
 
-    /* TCP: a second connect() on an already-established socket is EISCONN, and
-     * on an in-flight one is EALREADY — matches Linux and stops a re-SYN that
-     * would clobber tcp_conn_id. */
-    if (s->state == SOCK_CONNECTED) return SYS_ERR(EISCONN);
-    if (s->state == SOCK_CONNECTING) return SYS_ERR(EALREADY);
+    /* Claim the socket before dropping the lock for TCP/ARP. An immediate
+     * SYN-ACK (e.g. VirtIO MSI-X) or refusal can wake pollers before
+     * tcp_connect returns. Publish the connection id directly into the pinned
+     * socket before TX and never overwrite RX's result on return. */
+    irqflags_t fl = sock_lock_acquire();
+    sock_state_t prev = s->state;
+    if (prev == SOCK_CONNECTED || prev == SOCK_CONNECTING) {
+        sock_lock_release(fl);
+        return prev == SOCK_CONNECTED ? SYS_ERR(EISCONN) : SYS_ERR(EALREADY);
+    }
+    ip4_addr_t prev_ip = s->remote_ip;
+    uint16_t prev_port = s->remote_port;
+    uint32_t prev_id = s->tcp_conn_id;
+    s->remote_ip = sa.sin_addr;
+    s->remote_port = ntohs(sa.sin_port);
+    s->tcp_conn_id = SOCK_NONE;
+    s->state = SOCK_CONNECTING;
+    sock_lock_release(fl);
 
-    /* TCP: initiate SYN. */
-    uint32_t conn_id;
-    int r = tcp_connect(sid, sa.sin_addr, ntohs(sa.sin_port), &conn_id);
-    if (r < 0)
+    int r = tcp_connect(sid, s->local_ip, sa.sin_addr, ntohs(sa.sin_port), &s->tcp_conn_id);
+    if (r < 0) {
+        /* No connection was published and no SYN was sent. Allow retry from
+         * the original state unless a concurrent shutdown intervened. */
+        fl = sock_lock_acquire();
+        if (s->state == SOCK_CONNECTING) {
+            s->remote_ip = prev_ip;
+            s->remote_port = prev_port;
+            s->tcp_conn_id = prev_id;
+            s->state = prev;
+        }
+        sock_lock_release(fl);
         return (uint64_t)(int64_t)r;
-    s->tcp_conn_id = conn_id;
-    s->state       = SOCK_CONNECTING;
+    }
 
     /* Nonblocking connect: return EINPROGRESS immediately. The handshake
      * completes asynchronously (tcp_rx → sock_wake). The app then polls for
@@ -725,16 +748,17 @@ sys_sendto(uint64_t fd, uint64_t buf, uint64_t len,
     if (copy_from_user(udpbuf, (const void *)(uintptr_t)buf, (uint32_t)len) != 0)
         return SYS_ERR(EFAULT);
 
-    netdev_t *dev = netdev_get("eth0");
-    if (!dev) return SYS_ERR(ENETDOWN);
-
     /* Implicit ephemeral source-port bind so the reply can be demuxed back to
      * this socket (see udp_ensure_local_port).  Without it an unbound socket
      * sends with source port 0 and never receives a response. */
     if (udp_ensure_local_port(s, sid) != 0)
         return SYS_ERR(EADDRINUSE);  /* EADDRINUSE — no free ephemeral port */
 
-    int r = udp_send(dev, s->local_port, dst_ip, dst_port, udpbuf, (uint16_t)len);
+    unsigned index = __atomic_load_n(&s->bound_if, __ATOMIC_ACQUIRE);
+    ip4_addr_t source = s->local_ip;
+    netdev_t *dev = index ? netdev_by_index(index) : ip_route(dst_ip, source, &source);
+    if (!dev) return SYS_ERR(EHOSTUNREACH);
+    int r = udp_send(dev, source, s->local_port, dst_ip, dst_port, udpbuf, (uint16_t)len);
     return r < 0 ? SYS_ERR(ENETDOWN) : len;
 }
 
@@ -1474,6 +1498,24 @@ sys_setsockopt(uint64_t fd, uint64_t level, uint64_t optname,
     uint64_t err = get_proc_sock(fd, &pin, &s, &sid);
     if (err) return err;
 
+    if (level == SOL_SOCKET && optname == SO_BINDTODEVICE) {
+        /* Needed for independent DHCP broadcasts on overlapping LANs.
+         * Only network management may pin reception to a device. */
+        if (cap_check(current_proc()->caps, CAP_TABLE_SIZE,
+                      CAP_KIND_NET_ADMIN, CAP_RIGHTS_WRITE) != 0)
+            return SYS_ERR(ENOCAP);
+        if (s->domain != AF_INET || s->type != SOCK_TYPE_DGRAM)
+            return SYS_ERR(EOPNOTSUPP);
+        char name[16] = {0};
+        if (optlen >= sizeof(name)) return SYS_ERR(EINVAL);
+        if (!user_ptr_readable(optval, optlen) ||
+            copy_from_user(name, (const void *)(uintptr_t)optval, optlen) != 0)
+            return SYS_ERR(EFAULT);
+        netdev_t *dev = netdev_get(name);
+        if (!dev) return SYS_ERR(ENODEV);
+        return udp_bind_device(s, dev->index) ? SYS_ERR(EINVAL) : 0;
+    }
+
     int val;
     COPY_FROM_USER(&val, optval);
 
@@ -1647,50 +1689,92 @@ sys_getsockopt(uint64_t fd, uint64_t level, uint64_t optname,
 
 typedef struct {
     uint8_t  mac[6];
-    uint8_t  pad[2];
+    /* Formerly zero padding. Never move the IPv4 fields or grow op=1. */
+    uint8_t  link;
+    uint8_t  generation;
     uint32_t ip;
     uint32_t mask;
     uint32_t gateway;
 } netcfg_info_t;
+_Static_assert(sizeof(netcfg_info_t) == 20 && __builtin_offsetof(netcfg_info_t, ip) == 8,
+               "sys_netcfg(1) ABI");
 
-/* WiFi control surface — implemented in kernel/drivers/iwl_ax200.c. The struct
- * mirrors wifi_net_pub_t there and in lumen-netman; keep the three in sync. */
+/* 6: snapshot by one-based index (0: preferred); 7: guarded write;
+ * 8: route lookup. Legacy op 0/1 remain paired on eth0. */
 typedef struct {
-    char    ssid[33];
-    uint8_t channel;
-    uint8_t sec;         /* 0 = open, 1 = secured */
-    uint8_t connected;   /* 1 = currently associated */
-    uint8_t pad;
-} wifi_net_pub_t;
-extern int iwl_wifi_present(void);
-extern int iwl_wifi_list(wifi_net_pub_t *out, int max);
-extern int iwl_wifi_connect(const char *ssid,const char *pass,uint8_t pass_len);
-extern int iwl_wifi_rescan(void);
+    netcfg_info_t info;
+    uint32_t metric;
+    uint8_t index, wireless, preferred, reserved;
+} netcfg_adapter_t;
+_Static_assert(sizeof(netcfg_adapter_t) == 28, "sys_netcfg(6/7) ABI");
 
 uint64_t
 sys_netcfg(uint64_t op, uint64_t arg1, uint64_t arg2, uint64_t arg3)
 {
     aegis_process_t *proc = current_proc();
 
+    if (op == 6 || op == 8) {
+        if (cap_check(proc->caps, CAP_TABLE_SIZE,
+                      CAP_KIND_NET_SOCKET, CAP_RIGHTS_READ) != 0)
+            return SYS_ERR(ENOCAP);
+        if (op == 8) {
+            if (!arg1 || arg1 > UINT32_MAX) return SYS_ERR(EINVAL);
+            netdev_t *route = ip_route((uint32_t)arg1, 0, NULL);
+            return route ? route->index : SYS_ERR(EHOSTUNREACH);
+        }
+        if (arg2 > NETDEV_MAX || arg3 != sizeof(netcfg_adapter_t))
+            return SYS_ERR(EINVAL);
+        netdev_t *dev = arg2 ? netdev_by_index(arg2) : ip_route(0, 0, NULL);
+        if (!dev) return SYS_ERR(ENODEV);
+        netcfg_adapter_t row = {0};
+        row.index = dev->index;
+        row.wireless = dev->wireless;
+        __builtin_memcpy(row.info.mac, dev->mac, sizeof(row.info.mac));
+        netdev_link_snapshot(dev, &row.info.link, &row.info.generation);
+        net_get_config(dev, &row.info.ip, &row.info.mask, &row.info.gateway, &row.metric);
+        row.preferred = dev == ip_route(0, 0, NULL);
+        COPY_TO_USER(arg1, &row);
+        return 0;
+    }
+    if (op == 7) {
+        if (cap_check(proc->caps, CAP_TABLE_SIZE,
+                      CAP_KIND_NET_ADMIN, CAP_RIGHTS_WRITE) != 0)
+            return SYS_ERR(ENOCAP);
+        netcfg_adapter_t row;
+        if (arg2 || arg3 != sizeof(row)) return SYS_ERR(EINVAL);
+        COPY_FROM_USER(&row, arg1);
+        if (!row.index || row.index > NETDEV_MAX || row.reserved ||
+            !row.metric || row.metric > 65535) return SYS_ERR(EINVAL);
+        netdev_t *dev = netdev_by_index(row.index);
+        if (!dev || __builtin_memcmp(dev->mac, row.info.mac, 6)) return SYS_ERR(ENODEV);
+        if (row.info.ip) {
+            uint8_t link, generation;
+            netdev_link_snapshot(dev, &link, &generation);
+            if (link == NET_LINK_DOWN || generation != row.info.generation)
+                return SYS_ERR(EAGAIN);
+            uint32_t hosts = ~ntohl(row.info.mask);
+            if (!row.info.mask || (hosts & (hosts + 1)) ||
+                (row.info.gateway && (row.info.gateway == row.info.ip ||
+                 ((row.info.gateway ^ row.info.ip) & row.info.mask)))) return SYS_ERR(EINVAL);
+        } else if (row.info.mask || row.info.gateway) return SYS_ERR(EINVAL);
+        net_set_config(dev, row.info.ip, row.info.mask, row.info.gateway, row.metric);
+        return 0;
+    }
     if (op == 0) {
         /* op=0 (set IP/mask/gw) is privileged — requires NET_ADMIN. */
         if (cap_check(proc->caps, CAP_TABLE_SIZE,
                       CAP_KIND_NET_ADMIN, CAP_RIGHTS_WRITE) != 0)
             return SYS_ERR(ENOCAP);
         /* Set IP/mask/gw */
-        net_set_config((ip4_addr_t)arg1, (ip4_addr_t)arg2, (ip4_addr_t)arg3);
+        netdev_t *dev = netdev_get("eth0");
+        if (!dev) return SYS_ERR(ENODEV);
+        net_set_config(dev, (ip4_addr_t)arg1, (ip4_addr_t)arg2, (ip4_addr_t)arg3, 100);
 
-        /* Proactively resolve gateway ARP so it's cached before any TCP
-         * connections arrive.  Without this, the first inbound TCP SYN
-         * triggers arp_resolve from the PIT ISR (via tcp_rx → ip_send),
-         * which would deadlock if ARP isn't cached.  Safe to call here:
-         * syscall context, interrupts enabled, no spinlocks held. */
+        /* Preserve synchronous gateway warm-up only for legacy clients.
+         * Indexed clients must not block other adapters on a silent gateway. */
         if (arg3 != 0) {
-            netdev_t *dev = netdev_get("eth0");
-            if (dev) {
-                mac_addr_t gw_mac;
-                arp_resolve(dev, (ip4_addr_t)arg3, &gw_mac);
-            }
+            mac_addr_t gw_mac;
+            arp_resolve(dev, (ip4_addr_t)arg3, &gw_mac);
         }
         return 0;
     }
@@ -1709,8 +1793,9 @@ sys_netcfg(uint64_t op, uint64_t arg1, uint64_t arg2, uint64_t arg3)
         __builtin_memset(&info, 0, sizeof(info));
         uint32_t i;
         for (i = 0; i < 6; i++) info.mac[i] = dev->mac[i];
+        netdev_link_snapshot(dev, &info.link, &info.generation);
         ip4_addr_t ip, mask, gw;
-        net_get_config(&ip, &mask, &gw);
+        net_get_config(dev, &ip, &mask, &gw, NULL);
         info.ip      = ip;
         info.mask    = mask;
         info.gateway = gw;
@@ -1748,13 +1833,28 @@ sys_netcfg(uint64_t op, uint64_t arg1, uint64_t arg2, uint64_t arg3)
             return SYS_ERR(ENOCAP);
         if (!iwl_wifi_present()) return SYS_ERR(ENODEV);
         int n = iwl_wifi_rescan();
+        if (n == -5) return SYS_ERR(EBUSY);
         return n < 0 ? SYS_ERR(EIO) : (uint64_t)n;
+    }
+    if (op == 5) {
+        /* Disconnect a radio, not the global IPv4 configuration: a wired
+         * adapter can be primary. Userland reconciles the active profile. */
+        if (cap_check(proc->caps, CAP_TABLE_SIZE,
+                      CAP_KIND_NET_ADMIN, CAP_RIGHTS_WRITE) != 0)
+            return SYS_ERR(ENOCAP);
+        if (!iwl_wifi_present()) return SYS_ERR(ENODEV);
+        if (arg1 > UINT8_MAX) return SYS_ERR(EINVAL);
+        int rc = iwl_wifi_disconnect((uint8_t)arg1);
+        if (rc == -1) return SYS_ERR(ENODEV);
+        if (rc == -5) return SYS_ERR(EBUSY);
+        if (rc == -6) return SYS_ERR(ENOTCONN);
+        return rc == 0 ? 0 : SYS_ERR(EIO);
     }
     if (op == 3) {
         /* op=3: arg1 points to {ssid[33], passphrase[64]}. Credentials never
          * leave this call and the driver wipes its temporary copy. Active control that
          * changes the host's network association -> NET_ADMIN (same class as
-         * op=0), intentionally not held by the plain netman GUI. */
+         * op=0 and op=5), not part of the read-only status policy. */
         if (cap_check(proc->caps, CAP_TABLE_SIZE,
                       CAP_KIND_NET_ADMIN, CAP_RIGHTS_WRITE) != 0)
             return SYS_ERR(ENOCAP);
@@ -1766,12 +1866,17 @@ sys_netcfg(uint64_t op, uint64_t arg1, uint64_t arg2, uint64_t arg3)
          * fallback would over-read). */
         if(!user_ptr_valid(arg1,sizeof(req)))return SYS_ERR(EFAULT);
         __builtin_memset(&req,0,sizeof(req));
-        if(copy_from_user(&req,(const void *)(uintptr_t)arg1,sizeof(req))!=0)
-            return SYS_ERR(EFAULT);
-        req.ssid[32]=0;req.pass[63]=0;uint8_t plen=0;
-        while(plen<63&&req.pass[plen])plen++;
-        int rc=iwl_wifi_connect(req.ssid,req.pass,plen);
-        __builtin_memset(&req,0,sizeof(req));
+        int rc = -4;
+        int fault = copy_from_user(&req,(const void *)(uintptr_t)arg1,sizeof(req)) != 0;
+        if (!fault && !req.ssid[32] && !req.pass[63]) {
+            uint8_t plen=0;
+            while (plen<63 && req.pass[plen]) ++plen;
+            rc=iwl_wifi_connect(req.ssid,req.pass,plen);
+        }
+        /* Also wipe a partial copy. An ordinary final memset can be elided. */
+        volatile char *secret=req.pass;
+        for (unsigned i=0;i<sizeof req.pass;++i) secret[i]=0;
+        if (fault) return SYS_ERR(EFAULT);
         return rc==0?0:SYS_ERR(rc==-4?EINVAL:rc==-5?EBUSY:EIO);
     }
 #endif /* __x86_64__ */

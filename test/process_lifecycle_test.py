@@ -17,7 +17,7 @@ root = Path(__file__).resolve().parents[1]
 def function(path, name):
     source = (root / path).read_text()
     match = re.search(
-        r"\n(?:static\s+)?(?:int|void|uint64_t)\s+" + name + r"\s*\(", source
+        r"\n(?:static\s+)?(?:int|void|uint32_t|uint64_t)\s+" + name + r"\s*\(", source
     )
     assert match, name
     start = source.index("{", match.start())
@@ -36,7 +36,10 @@ source = r'''
 #include <stdio.h>
 #include <string.h>
 #include "kernel/include/aegis_errno.h"
+#include "kernel/include/login_scope.h"
+#include "kernel/cap/cap.c"
 #include "kernel/signal/signal.h"
+void serial_write_string(const char *s) { (void)s; }
 #define TASK_RUNNING 0
 #define TASK_BLOCKED 1
 #define TASK_ZOMBIE 2
@@ -44,9 +47,9 @@ source = r'''
 #define WNOHANG 1
 #define WUNTRACED 2
 typedef int irqflags_t;
-typedef struct aegis_task {
-    struct aegis_task *next;
-    struct aegis_task *next_run, *prev_run;
+typedef struct aegis_task_t {
+    struct aegis_task_t *next;
+    struct aegis_task_t *next_run, *prev_run;
     int is_user, state, on_cpu, wake_pending;
     int sched_rq_cpu, sched_queued, is_idle;
     int16_t last_cpu;
@@ -58,6 +61,8 @@ typedef struct aegis_task {
 typedef struct {
     aegis_task_t task;
     uint32_t pid, tgid, ppid, pgid, stop_signum, term_signal;
+    uint32_t login_scope, login_stop;
+    cap_slot_t caps[CAP_TABLE_SIZE];
     uint64_t exit_status, pml4_phys;
     uint64_t pending_signals, signal_mask;
     k_sigaction_t sigactions[64];
@@ -103,6 +108,9 @@ static void sched_block_locked(irqflags_t flags) {
 static void arch_pause(void) { assert(0 && "fixture still on CPU"); }
 static void fd_table_unref(void *table) { (void)table; assert(0); }
 static void printk(const char *fmt, ...) { (void)fmt; assert(0); }
+static void kva_free_stack(void *ptr, uint64_t pages) {
+    (void)ptr; assert(!sched_lock && pages == 4);
+}
 static void kva_free_pages(void *ptr, uint64_t pages) {
     assert(!sched_lock);
     if (pages == 2) {
@@ -114,9 +122,25 @@ static void vma_free(aegis_process_t *p) { (void)p; assert(!sched_lock); }
 static void vmm_free_user_pml4(uint64_t p) {
     (void)p; assert(!sched_lock); freed_pml4++;
 }
+typedef void syscall_frame_t;
+static int sc_is_err(uint64_t ret) { return ret >= (uint64_t)-4095; }
+static int pid_lock;
+static uint32_t s_next_pid = 1;
+static uint64_t fork_result = 20;
+static uint64_t fork_process(syscall_frame_t *f, uint64_t a, uint64_t b,
+                             uint64_t c, uint32_t id) {
+    assert(!sched_lock && !f && a == AEGIS_SCOPE_FORK && !b && !c && id);
+    return fork_result; /* Deliberately reuse a numeric PID in the scope test. */
+}
 '''
+source += function("kernel/proc/proc.c", "proc_alloc_pid")
+source += function("kernel/signal/signal.c", "signal_enqueue_locked")
 source += function("kernel/signal/signal.c", "signal_send_pid_locked")
+source += function("kernel/signal/signal.c", "signal_default_ignored")
+source += function("kernel/signal/signal.c", "signal_deliverable")
 source += function("kernel/signal/signal.c", "signal_check_pending")
+source += function("kernel/signal/signal.c", "signal_fatal_pending")
+source += function(process, "sys_login_scope")
 source += function(scheduler, "sched_add")
 source += function(scheduler, "sched_wake_child_waiters_locked")
 source += function(scheduler, "notify_parent_locked")
@@ -165,8 +189,94 @@ static void other_waiter_reaps(void) {
     current = saved;
 }
 static void child_handler(int sig) { (void)sig; }
+static void check_login_scope(void) {
+    reset();
+    tasks[0].pid = tasks[0].tgid = 1;
+    assert(sys_login_scope(0, AEGIS_SCOPE_FORK, 0) == SYS_ERR(EPERM));
+    cap_grant(tasks[0].caps, CAP_TABLE_SIZE, CAP_KIND_PROC_READ, CAP_RIGHTS_READ);
+    assert(sys_login_scope(0, AEGIS_SCOPE_FORK, 0) == SYS_ERR(EPERM));
+    cap_grant(tasks[0].caps, CAP_TABLE_SIZE, CAP_KIND_PROC_READ, CAP_RIGHTS_WRITE);
+    assert(sys_login_scope(0, AEGIS_SCOPE_KILL, 0) == SYS_ERR(EINVAL));
+    assert(sys_login_scope(0, AEGIS_SCOPE_FORK, 1) == SYS_ERR(EINVAL));
+    assert(sys_login_scope(0, 99, 0) == SYS_ERR(EINVAL));
+    uint64_t a = sys_login_scope(0, AEGIS_SCOPE_FORK, 0);
+    uint64_t b = sys_login_scope(0, AEGIS_SCOPE_FORK, 0);
+    assert((uint32_t)a == 20 && (uint32_t)b == 20);
+    a >>= 32; b >>= 32;
+    assert(a && b > a);
+    assert(sys_login_scope(0, AEGIS_SCOPE_KILL, a + (1ULL << 32)) == SYS_ERR(EINVAL));
+    add(1, 20, 20, 1, TASK_ZOMBIE)->login_scope = a;
+    add(2, 21, 21, 20, TASK_STOPPED)->login_scope = a;
+    add(3, 22, 22, 1, TASK_BLOCKED)->login_scope = b;
+    add(4, 23, 23, 1, TASK_RUNNING); /* boot service */
+    current = &tasks[1].task;
+    irqflags_t fl = spin_lock_irqsave(&sched_lock);
+    assert(reparent_children_locked(&tasks[1]));
+    spin_unlock_irqrestore(&sched_lock, fl);
+    current = &tasks[0].task;
+    assert(tasks[2].ppid == 1 && tasks[2].login_scope == a);
+    assert(sys_login_scope(0, AEGIS_SCOPE_TERM, a) == 2);
+    assert(!tasks[1].pending_signals && tasks[2].task.state == TASK_STOPPED);
+    assert(sys_login_scope(0, AEGIS_SCOPE_KILL, a) == 2);
+    assert(tasks[2].task.state == TASK_RUNNING && wakes == 1);
+    assert(!tasks[3].pending_signals && !tasks[4].pending_signals);
+    assert(wait_for(20, 0, WNOHANG) == 20);
+    assert(sys_login_scope(0, AEGIS_SCOPE_TERM, a) == 1);
+    assert(tasks[2].login_stop == SIGKILL);
+    current = &tasks[2].task;
+    assert(sys_login_scope(0, AEGIS_SCOPE_MEMBER, 0) == 1);
+    assert(sys_login_scope(0, AEGIS_SCOPE_KILL, b) == SYS_ERR(EPERM));
+    /* An in-flight creation that publishes after the kill scan must
+     * join the same closing scope, even after its creator was adopted. */
+    tasks[5].pid = tasks[5].tgid = 24; tasks[5].ppid = 21;
+    tasks[5].task.is_user = 1; tasks[5].task.stack_pages = 4;
+    sched_add(&tasks[5].task);
+    assert(tasks[5].login_scope == a && tasks[5].login_stop == SIGKILL);
+    assert(tasks[5].pending_signals == (1ULL << SIGKILL));
+    tasks[2].pending_signals |= 1ULL << SIGINT;
+    tasks[2].signal_mask = UINT64_MAX;
+    assert(signal_deliverable(&tasks[2]) == (1ULL << SIGKILL));
+    assert(wait_for(24, 0, 0) == SYS_ERR(EINTR) && !blocked);
+    current = &tasks[4].task;
+    cap_grant(tasks[4].caps, CAP_TABLE_SIZE, CAP_KIND_PROC_READ, CAP_RIGHTS_WRITE);
+    assert(sys_login_scope(0, AEGIS_SCOPE_KILL, b) == SYS_ERR(EPERM));
+    current = &tasks[0].task;
+    assert(sys_login_scope(0, AEGIS_SCOPE_KILL, a) == 2);
+    tasks[5].task.state = tasks[2].task.state = TASK_ZOMBIE;
+    tasks[5].ppid = 1;
+    assert(sys_login_scope(0, AEGIS_SCOPE_KILL, a) == 2);
+    assert(wait_for(21, 0, 0) == 21 && wait_for(24, 0, 0) == 24);
+    assert(sys_login_scope(0, AEGIS_SCOPE_KILL, a) == 0);
+    assert(!tasks[3].pending_signals && !tasks[4].pending_signals);
+    puts("login scope: authority, adoption, publication race, stop, final reap passed");
+}
+static void check_pid_boundary(void) {
+    reset();
+    assert(proc_alloc_pid() == 1 && !pid_lock);
+    tasks[0].pid = tasks[0].tgid = 1;
+    cap_grant(tasks[0].caps, CAP_TABLE_SIZE, CAP_KIND_PROC_READ, CAP_RIGHTS_WRITE);
+    s_next_pid = INT32_MAX - 1;
+    assert(proc_alloc_pid() == INT32_MAX - 1);
+    fork_result = proc_alloc_pid();
+    assert(fork_result == INT32_MAX && !pid_lock);
+    uint64_t packed = sys_login_scope(0, AEGIS_SCOPE_FORK, 0);
+    assert((int64_t)packed > 0 && (uint32_t)(packed >> 32) > 0);
+    int32_t pid = (int32_t)(uint32_t)packed;
+    assert(pid == INT32_MAX);
+    add(1, pid, pid, 1, TASK_ZOMBIE)->login_scope = packed >> 32;
+    assert(!proc_alloc_pid() && !pid_lock);
+    fork_result = SYS_ERR(ENOSPC);
+    assert(sys_login_scope(0, AEGIS_SCOPE_FORK, 0) == SYS_ERR(ENOSPC));
+    assert(wait_for(pid, 0, 0) == INT32_MAX);
+    assert(wait_for(pid, 0, WNOHANG) == SYS_ERR(ECHILD));
+    assert(sys_login_scope(0, AEGIS_SCOPE_TERM, packed >> 32) == 0);
+    assert(!proc_alloc_pid() && !pid_lock && s_next_pid == (uint32_t)INT32_MAX + 1);
+    puts("PID boundary: signed scope result, exact wait and sticky exhaustion passed");
+}
 int main(void) {
     uint32_t status = 0;
+    check_login_scope();
+    check_pid_boundary();
     reset();
     assert(wait_for(-1, 0, 0) == SYS_ERR(ECHILD));
     assert(wait_for(-1, 0, WNOHANG) == SYS_ERR(ECHILD));
@@ -343,6 +453,20 @@ int main(void) {
     tasks[0].sigactions[SIGCHLD].sa_handler = SIG_IGN;
     assert(!signal_check_pending());
 
+    /* A resize must not interrupt readline unless a handler is installed.
+     * A simultaneous actionable signal must still wake the reader. */
+    reset();
+    tasks[0].pending_signals = 1ULL << SIGWINCH;
+    assert(!signal_check_pending());
+    tasks[0].sigactions[SIGWINCH].sa_handler = child_handler;
+    assert(signal_check_pending());
+    tasks[0].signal_mask = 1ULL << SIGWINCH;
+    assert(!signal_check_pending());
+    tasks[0].signal_mask = 0;
+    tasks[0].sigactions[SIGWINCH].sa_handler = SIG_DFL;
+    tasks[0].pending_signals |= 1ULL << SIGINT;
+    assert(signal_check_pending());
+
     /* All-stopped process: keep SIGCHLD pending until continued, never wake
      * it. All-zombie process: no recipient and no queued signal at all. */
     reset();
@@ -360,7 +484,7 @@ int main(void) {
     notify_parent_locked(10);
     spin_unlock_irqrestore(&sched_lock, fl);
     assert(!tasks[0].pending_signals && !tasks[1].pending_signals && !wakes);
-    puts("process lifecycle: production wait/reparent/wakeup and SIGCHLD regressions passed");
+    puts("process lifecycle: wait/reparent/wakeup, SIGCHLD and SIGWINCH regressions passed");
 }
 '''
 
@@ -375,12 +499,20 @@ with tempfile.TemporaryDirectory(prefix="aegis-process-test-") as tmp:
     subprocess.run([str(binary)], check=True, timeout=10)
 
 clone = function(process, "sys_clone")
-fork = function(process, "sys_fork")
+fork = function(process, "fork_process")
 spawn = function("kernel/syscall/sys_exec.c", "sys_spawn")
+for create in (clone, fork):
+    assert create.index("pid = proc_alloc_pid();") < create.index("if (!pid)") \
+        < create.index("return SYS_ERR(ENOSPC);") < create.index("kva_alloc_pages(")
+assert spawn.index("child->pid = proc_alloc_pid();") < spawn.index("if (!child->pid)") \
+    < spawn.index("result = SYS_ERR(ENOSPC);") < spawn.index("kva_alloc_stack(")
+assert "goto fail_child;" in spawn[spawn.index("if (!child->pid)"):spawn.index("kva_alloc_stack(")]
+assert "if (proc->pid != 1)" in function("kernel/proc/proc.c", "proc_spawn")
 assert "child->ppid      = (cl & CLONE_THREAD) ? parent->ppid : parent->tgid;" in clone
 assert "child->ppid            = parent->tgid;" in fork
 assert "child->ppid            = parent->tgid;" in spawn
 for create in (clone, fork, spawn):
+    assert create.count("proc_alloc_pid()") == 1
     assert create.index("uint32_t child_pid = child->pid;") < create.index("sched_add(")
     assert "return (uint64_t)child_pid;" in create
 assert "proc_find_by_pid_locked(child_pid)" in clone

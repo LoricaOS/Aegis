@@ -136,7 +136,7 @@ sockets += r"""
 #define SCM_RIGHTS 1
 #define BLOCK_EINTR -1
 #define SCOPED_FD_PIN(name) int name=0
-#define wait_event_interruptible(q,cond,rc) do { (void)(q); (void)(cond); (rc)=BLOCK_EINTR; } while(0)
+#define wait_event_interruptible(q,cond,rc) do { (void)(q); (rc)=(cond) ? 0 : BLOCK_EINTR; } while(0)
 #define wait_event_timeout(q,cond,deadline,rc) do { (void)(deadline); wait_event_interruptible(q,cond,rc); } while(0)
 static fd_table_t table;
 static aegis_process_t process = {.fd_table=&table};
@@ -195,8 +195,21 @@ int unix_sock_wait_recv(uint32_t id, int nb) {
     (void)id; (void)nb; return remaining || s_unix[0].passed_fd_count ? 1 : 0;
 }
 int unix_sock_connect(uint32_t id, const char *path) { (void)id; (void)path; connects++; return 0; }
-static int tcp_connect(uint32_t sid, ip4_addr_t ip, uint16_t port, uint32_t *out) {
-    (void)sid; (void)ip; (void)port; *out=1; connects++; return 0;
+static int connect_error;
+static sock_state_t early_reply;
+static int tcp_connect(uint32_t sid, ip4_addr_t source, ip4_addr_t ip, uint16_t port, uint32_t *out) {
+    (void)sid; (void)ip; (void)port; assert(source==sock.local_ip);
+    assert(!held); /* ARP may block; RX may need the socket lock */
+    connects++;
+    if (connect_error) return connect_error;
+    *out=1;
+    if (early_reply) {
+        /* MSI-X can deliver the SYN-ACK or refusal before SYN TX returns.
+         * The woken poller must already be able to use this connection. */
+        assert(sock.state==SOCK_CONNECTING && sock.tcp_conn_id==1);
+        sock.state=early_reply;
+    }
+    return 0;
 }
 static uint16_t htons(uint16_t x) { return __builtin_bswap16(x); }
 static uint16_t ntohs(uint16_t x) { return htons(x); }
@@ -227,6 +240,33 @@ static void reset(void) {
     sock.udp_rx=queue; sock.domain=AF_INET; sock.type=SOCK_TYPE_DGRAM; sock.nonblocking=1;
     bad_write=bad_read=fault_ptr=input_fault_ptr=UINT64_MAX; fault_left=0;
     is_unix=remaining=read_calls=pins=connects=closes=last_force_nb=0; copy_hook=NULL;
+    connect_error=0; early_reply=SOCK_FREE;
+}
+static void test_tcp_connect(void) {
+    k_sockaddr_in_t sa={.sin_family=AF_INET,.sin_port=htons(80),.sin_addr=1};
+    for (int nb=0;nb<=1;nb++) {
+        for (int refused=0;refused<=1;refused++) {
+            reset(); sock.type=SOCK_TYPE_STREAM; sock.nonblocking=nb;
+            sock.state=SOCK_CREATED; sock.tcp_conn_id=SOCK_NONE;
+            early_reply=refused ? SOCK_CLOSED : SOCK_CONNECTED;
+            uint64_t r=sys_connect(0,(uintptr_t)&sa,sizeof(sa));
+            assert(r==(nb ? SYS_ERR(EINPROGRESS) : refused ? SYS_ERR(ECONNREFUSED) : 0));
+            assert(sock.state==early_reply && sock.tcp_conn_id==1 && !held && !pins);
+        }
+    }
+    reset(); sock.type=SOCK_TYPE_STREAM; sock.state=SOCK_BOUND; sock.tcp_conn_id=SOCK_NONE;
+    connect_error=-ENOMEM;
+    assert(sys_connect(0,(uintptr_t)&sa,sizeof(sa))==SYS_ERR(ENOMEM));
+    assert(sock.state==SOCK_BOUND && sock.tcp_conn_id==SOCK_NONE);
+    assert(!sock.remote_ip && !sock.remote_port);
+    connect_error=0; /* retry; RX has not yet run */
+    assert(sys_connect(0,(uintptr_t)&sa,sizeof(sa))==SYS_ERR(EINPROGRESS));
+    assert(sock.state==SOCK_CONNECTING && sock.tcp_conn_id==1);
+    sa.sin_addr=2;
+    assert(sys_connect(0,(uintptr_t)&sa,sizeof(sa))==SYS_ERR(EALREADY));
+    sock.state=SOCK_CONNECTED;
+    assert(sys_connect(0,(uintptr_t)&sa,sizeof(sa))==SYS_ERR(EISCONN));
+    assert(sock.remote_ip==1 && connects==2 && !held && !pins);
 }
 static void packet(void) {
     sock.udp_rx_tail=1; queue[0].in_use=1; queue[0].len=4;
@@ -248,6 +288,7 @@ int main(void) {
     char buf[5000]={0}, control[128]={0};
     uint64_t b=(uintptr_t)buf, c=(uintptr_t)control;
     uint32_t alen; k_sockaddr_in_t addr;
+    test_tcp_connect();
     for (int domain=AF_INET; domain<=AF_INET6; domain+=AF_INET6-AF_INET) {
         reset(); sock.domain=domain;
         k_sockaddr_in6_t sa={.sin6_family=AF_INET6,.sin6_port=123};
@@ -561,4 +602,4 @@ run(real)
 # Every direct copy in this owned syscall TU must consume its residual.
 for call in re.findall(r"(?m)^\s*copy_(?:to|from)_user\s*\([^;]*;", src):
     assert re.search(r"!=\s*0", call), call
-print("socket uaccess permission, residual, queue preflight and SCM_RIGHTS tests: PASS")
+print("socket uaccess, early TCP connect completion, queue preflight and SCM_RIGHTS tests: PASS")

@@ -35,10 +35,16 @@ typedef struct __attribute__((packed)) {
 /* net_set_config: store static IP configuration.
  * All addresses in network byte order.
  * Prints: [NET] configured: A.B.C.D/prefix gw W.X.Y.Z */
-void net_set_config(ip4_addr_t ip, ip4_addr_t mask, ip4_addr_t gw);
+void net_set_config(netdev_t *dev, ip4_addr_t ip, ip4_addr_t mask, ip4_addr_t gw,
+                    uint32_t metric);
 
 /* net_get_config: retrieve current IP configuration (may be 0.0.0.0). */
-void net_get_config(ip4_addr_t *ip, ip4_addr_t *mask, ip4_addr_t *gw);
+void net_get_config(netdev_t *dev, ip4_addr_t *ip, ip4_addr_t *mask,
+                    ip4_addr_t *gw, uint32_t *metric);
+
+/* Lookup for a new flow, never under tcp_lock or in RX context. Destination
+ * zero requests the preferred interface for status and DNS publication. */
+netdev_t *ip_route(ip4_addr_t dst, ip4_addr_t source, ip4_addr_t *selected_ip);
 
 /* net_config_from_cmdline: apply a static address from the kernel cmdline token
  * ip=<A.B.C.D>/<prefix>,<gateway>. No-op if absent/malformed. */
@@ -50,6 +56,8 @@ void net_config_from_cmdline(void);
  * Returns 0 on success, -1 on ARP timeout or EMSGSIZE. */
 int ip_send(netdev_t *dev, ip4_addr_t dst_ip, uint8_t proto,
             const void *payload, uint16_t len);
+int ip_send_from(netdev_t *dev, ip4_addr_t source, ip4_addr_t dst_ip, uint8_t proto,
+                 const void *payload, uint16_t len);
 
 /* ip_rx: called by eth_rx for ethertype 0x0800.
  * frame: full Ethernet frame (for src MAC extraction for gratuitous ARP).
@@ -58,13 +66,7 @@ int ip_send(netdev_t *dev, ip4_addr_t dst_ip, uint8_t proto,
 void ip_rx(netdev_t *dev, const void *frame,
            const void *ip_payload, uint16_t ip_payload_len);
 
-/* net_init: called from main.c after virtio_net_init().
- * If no netdev is registered: returns immediately (no printk — make test safe).
- * If a netdev is registered:
- *   1. Sets static IP 10.0.2.15/24, gw 10.0.2.2 (QEMU SLIRP).
- *   2. Sends ICMP echo request to 10.0.2.2.
- *   3. Polls for ICMP echo reply (up to 1000 ticks).
- *   4. Prints [NET] ICMP: echo reply from 10.0.2.2 on success. */
+/* Initialize the protocol stack after device discovery. */
 void net_init(void);
 
 /* ip_loopback_poll — drain the loopback queue. Called from the PIT handler

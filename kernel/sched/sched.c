@@ -624,20 +624,11 @@ sched_spawn_task_locked(void (*fn)(void))
     if (!task)
         return NULL;
 
-    /* Allocate stack: STACK_PAGES usable pages plus one unmapped guard page
-     * at the bottom.  Stack grows downward; the guard page causes a #PF on
-     * overflow instead of silently corrupting adjacent KVA allocations.
-     * The guard VA is permanently abandoned (bump allocator does not rewind). */
-    uint8_t *stack_region = kva_alloc_pages(STACK_PAGES + 1);
-    if (!stack_region) {
+    uint8_t *stack = kva_alloc_stack(STACK_PAGES);
+    if (!stack) {
         kva_free_pages(task, 1);
         return NULL;
     }
-    uint64_t guard_phys   = kva_page_phys(stack_region);
-    vmm_unmap_page((uint64_t)(uintptr_t)stack_region);
-    pmm_free_page(guard_phys);
-    /* Usable stack starts one page above the (now-unmapped) guard page. */
-    uint8_t *stack = stack_region + 4096UL;
 
     /* Set up the stack to look like ctx_switch already ran.
      * The frame layout must match the push/pop order in ctx_switch.asm/S. */
@@ -798,6 +789,15 @@ sched_add(aegis_task_t *task)
     if (cur && cur->is_user && task->is_user) {
         aegis_process_t *child = (aegis_process_t *)task;
         aegis_process_t *creator = (aegis_process_t *)cur;
+        /* All creation routes publish here. Either the scope scan sees
+         * this child or the child observes the stop while still private.
+         * Only the supervisor's special fork seeds a scope from outside. */
+        if (creator->login_scope) {
+            child->login_scope = creator->login_scope;
+            child->login_stop = creator->login_stop;
+            if (child->login_stop)
+                signal_enqueue_locked(task, child->login_stop);
+        }
         /* Reparenting may have changed the creator's parent while clone
          * allocated the unpublished thread. Refresh under the same lock as
          * adoption, so a new sibling cannot retain an already-dead parent. */
@@ -992,7 +992,7 @@ sched_exit(void)
     pc->prev_dying_tcb = NULL;
     arch_irq_restore(dfl);
     if (dying_tcb) {
-        kva_free_pages(dying_stack, dying_stack_pages);
+        kva_free_stack(dying_stack, dying_stack_pages);
         kva_free_pages(dying_tcb, dying_tcb_pages);
     }
 
@@ -1369,6 +1369,12 @@ sched_stop(aegis_task_t *task)
 {
     irqflags_t fl = spin_lock_irqsave(&sched_lock);
 
+    /* A kill between selecting the stop and taking sched_lock must not
+     * leave this task asleep after the last wake. */
+    if (task->is_user && (((aegis_process_t *)task)->pending_signals & (1ULL << SIGKILL))) {
+        spin_unlock_irqrestore(&sched_lock, fl);
+        return;
+    }
     aegis_task_t *cur = sched_current();
     if (task != cur) {
         /* Stopping a different task: flip state and remove from run list. */

@@ -15,18 +15,16 @@
 /*
  * ext2_fd_priv_t — per-open-file state for ext2 fds.
  *
- * We need a struct rather than a raw inode pointer because:
- *   - ops->write(priv, buf, len) does not receive the current offset.
- *   - We must track write_offset ourselves so sequential writes work.
- *   - sys_read passes f->offset (maintained by sys_read), so reads are
- *     offset-driven from the fd; we just forward to ext2_read().
- *   - sys_write does NOT maintain f->offset, so write position is private.
+ * Syscalls use explicit 64-bit positions. Keep a cursor for offset-less
+ * in-kernel writes and a byte-position hint for sequential readdir.
  *
- * Allocated from s_ext2_pool[] (32 slots); freed on close.
+ * Allocated from s_ext2_pool[]; freed on close.
  */
 typedef struct {
     uint32_t   ino;           /* ext2 inode number */
-    uint32_t   write_offset;  /* current sequential write position */
+    uint64_t   write_offset;  /* current sequential write position */
+    uint64_t   next_entry;
+    uint32_t   dir_pos;
     /* Slot-claim flag. Only ever moved 0->1 by an atomic CAS in
      * ext2_pool_alloc (a plain test-then-set let two CPUs claim the same
      * slot), and 1->0 by the last ext2_pool_free. */

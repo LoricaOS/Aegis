@@ -4,7 +4,8 @@
 #include <stdint.h>
 
 /* gpt_scan — scan the GPT on blkdev `devname` and register each valid
- * partition as a child blkdev named "<devname>p<N>" (e.g. "nvme0p1").
+ * supported partition. Aegis partitions retain pN boot names in Aegis
+ * order; Linux filesystem and basic-data volumes use dN by GPT slot.
  *
  * Returns 0 silently when no blkdev named devname exists (consistent
  * with nvme_init, pcie_init, xhci_init behavior on absent hardware).

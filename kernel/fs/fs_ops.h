@@ -33,7 +33,7 @@ typedef struct fs_ops {
     int      (*mount)(const char *devname);
     int      (*sync)(void);
     int      (*statfs)(uint64_t *total_kb, uint64_t *free_kb);
-    void     (*mark_clean)(void);
+    int      (*mark_clean)(void);
     const char *(*devname)(void);
 
     /* the backend's global lock, exposed so a caller can hold it across a
@@ -72,7 +72,7 @@ typedef struct fs_ops {
     int      (*read)(uint32_t ino, void *buf, uint64_t off, uint32_t len);
     int      (*read_validated)(uint32_t ino, void *buf, uint64_t off, uint32_t len,
                                uint32_t expect_gen);
-    int      (*write)(uint32_t ino, const void *buf, uint32_t off, uint32_t len);
+    int      (*write)(uint32_t ino, const void *buf, uint64_t off, uint32_t len);
     int      (*readdir)(uint32_t dir_ino, uint64_t index, char *name_out,
                         uint8_t *type_out);
     int64_t  (*file_size)(uint32_t ino);  /* bytes, or negative on error */

@@ -257,7 +257,7 @@ mmap_free_insert(aegis_process_t *proc, uint64_t base, uint64_t len)
 /*
  * sys_mmap — syscall 9
  *
- * Supports MAP_ANONYMOUS | MAP_PRIVATE, MAP_FIXED, and file-backed private mappings.
+ * Supports private and shared anonymous mappings, MAP_FIXED and file mappings.
  *
  * MAP_FIXED (addr != 0, MAP_FIXED set): map at exact address; silently unmap
  * existing pages first.  addr must be page-aligned, below 0x800000000000.
@@ -312,6 +312,9 @@ sys_mmap_impl(uint64_t arg1, uint64_t arg2, uint64_t arg3,
     /* Mapping file bytes is a read, including private writable copies and
      * lazy mappings whose first read happens after the fd is closed. */
     if (file_backed) {
+        /* No mapping until a secondary volume can remain pinned through
+         * VMA teardown and carry its own access policy through mprotect. */
+        if (backing->kflags & VFS_KF_NOEXEC) return SYS_ERR(EACCES);
         if (cap_check(proc->caps, CAP_TABLE_SIZE,
                       CAP_KIND_VFS_READ, CAP_RIGHTS_READ) != 0)
             return SYS_ERR(ENOCAP);
@@ -373,6 +376,7 @@ sys_mmap_impl(uint64_t arg1, uint64_t arg2, uint64_t arg3,
         }
     }
     uint8_t vma_type = lazy_file ? VMA_FILE
+                     : (is_shared && !file_backed) ? VMA_SHARED_ANON
                      : (is_shared && file_backed)
                        ? ((backing->flags & VFS_O_ACCMODE) == VFS_O_RDWR
                           ? VMA_SHARED : VMA_SHARED_RO)
@@ -641,17 +645,25 @@ sys_mmap_impl(uint64_t arg1, uint64_t arg2, uint64_t arg3,
      * leave pages not-present; mm_populate_fault() fills each on first touch
      * (the #PF handler and uaccess populate paths). This is the big win:
      * Ladybird churns ~12 GB of anon mmap, almost all untouched/reserved, so
-     * eager alloc+zero of every page dominated startup. Non-ext2 / MAP_SHARED
-     * file mappings stay eager (handled in the loop below). */
+     * eager alloc+zero of every page dominated startup.
+     *
+     * Shared anonymous pages need backing BEFORE fork, even if neither
+     * process has touched them. The allocation's initial PMM ref belongs to
+     * this mapping; both fork paths already pin SHARED_OWNED on inheritance.
+     * Unlike memfd there is no extra file ref or fd write ceiling. */
+    if (vma_type == VMA_SHARED_ANON)
+        map_flags = (prot ? map_flags : 0) | VMM_FLAG_SHARED_OWNED;
     uint64_t va;
-    if (file_backed)
+    if (file_backed || vma_type == VMA_SHARED_ANON)
     for (va = base; va < base + len; va += 4096UL) {
         uint64_t phys = pmm_alloc_page();
-        if (!phys) {
+        if (phys) vmm_zero_page(phys);
+        if (!phys || vmm_try_install_user_pte(proc->pml4_phys, va, phys, map_flags) != 0) {
+            if (phys) pmm_free_page(phys);
             /* OOM: unmap already-mapped pages, drop the reservation, -ENOMEM */
             uint64_t v2;
             for (v2 = base; v2 < va; v2 += 4096UL) {
-                uint64_t p = vmm_phys_of_user(proc->pml4_phys, v2);
+                uint64_t p = vmm_phys_of_user_raw(proc->pml4_phys, v2);
                 if (p) {
                     vmm_unmap_user_page(proc->pml4_phys, v2);
                     pmm_free_page(p);
@@ -660,8 +672,6 @@ sys_mmap_impl(uint64_t arg1, uint64_t arg2, uint64_t arg3,
             if (reserved) vma_remove(proc, base, len);
             return SYS_ERR(ENOMEM);  /* -ENOMEM */
         }
-        vmm_zero_page(phys);
-        vmm_map_user_page(proc->pml4_phys, va, phys, map_flags);
     }
 
     /* File-backed: copy file content into the mapped pages */
@@ -701,10 +711,10 @@ sys_mmap_impl(uint64_t arg1, uint64_t arg2, uint64_t arg3,
      * the table with the correct prot/type, and mmap_base was already advanced
      * under the lock; lazy-anon thus completes with zero further work.) */
     if (!reserved &&
-        vma_insert(proc, base, len, (uint32_t)(prot & 0x07), VMA_MMAP) != 0) {
+        vma_insert(proc, base, len, (uint32_t)(prot & 0x07), vma_type) != 0) {
         uint64_t v2;
         for (v2 = base; v2 < base + len; v2 += 4096UL) {
-            uint64_t p = vmm_phys_of_user(proc->pml4_phys, v2);
+            uint64_t p = vmm_phys_of_user_raw(proc->pml4_phys, v2);
             if (p) {
                 vmm_unmap_user_page(proc->pml4_phys, v2);
                 pmm_free_page(p);

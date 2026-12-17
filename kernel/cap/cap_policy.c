@@ -88,6 +88,7 @@ cap_name_to_kind(const char *name)
         { "IPC_BIND",       CAP_KIND_IPC_BIND },
         { "AUDIO_CONTROL",  CAP_KIND_AUDIO_CONTROL },
         { "TIME",           CAP_KIND_TIME },
+        { "VOLUME",         CAP_KIND_VOLUME },
     };
     /* T4 cap-enum guard: the table must name every cap kind 1..CAP_KIND_MAX
      * (CAP_KIND_NULL=0 is excluded — it is the empty-slot sentinel, not a

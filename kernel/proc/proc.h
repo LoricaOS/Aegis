@@ -97,6 +97,11 @@ typedef struct aegis_process {
     uint32_t      gid;          /* group ID; 0 = root */
     uint32_t      pgid;         /* process group ID; init = own pid      */
     uint32_t      sid;          /* session ID; == pid for session leaders */
+    /* Independent of POSIX sessions, credentials and parentage. Set at
+     * publication, never cleared by exec or adoption. sched_lock protects
+     * the stop transition and publication of racing children. */
+    uint32_t      login_scope;  /* zero for init, boot services and their children */
+    uint32_t      login_stop;   /* 0 -> SIGTERM -> SIGKILL, or directly to SIGKILL */
     uint32_t      umask;        /* file creation mask; init = 022        */
     uint32_t      stop_signum;  /* signal that caused TASK_STOPPED; 0 = not stopped */
     uint32_t      term_signal;  /* signal that terminated the process; 0 = normal exit */
@@ -122,7 +127,8 @@ current_proc(void)
     return (aegis_process_t *)sched_current();
 }
 
-/* Allocate and return the next unique process ID (monotonically increasing). */
+/* Reserve the next boot-unique PID in [1, INT32_MAX], or 0 on permanent
+ * exhaustion. Never publish 0. A failed creation may consume its PID. */
 uint32_t proc_alloc_pid(void);
 
 /* Load elf_data into a new user process and add it to the scheduler run queue.

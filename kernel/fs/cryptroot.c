@@ -3,7 +3,9 @@
 #include "blkdev.h"
 #include "kbd.h"
 #include "arch.h"
+#include "kva.h"
 #include "printk.h"
+#include <stddef.h>
 #include <stdint.h>
 
 #define HEADER_SECTORS 8u
@@ -11,7 +13,6 @@
 #define PBKDF2_MAX 2000000u
 static const uint8_t magic[8]={'L','O','R','I','C','R','Y','1'};
 
-typedef struct { blkdev_t *parent; cryptroot_xts_ctx_t xts; } crypt_priv_t;
 static crypt_priv_t priv;
 static blkdev_t cryptdev;
 
@@ -43,13 +44,50 @@ static int crypt_read(blkdev_t *d,uint64_t lba,uint32_t count,void *buf)
 
 static int crypt_write(blkdev_t *d,uint64_t lba,uint32_t count,const void *buf)
 {
-    crypt_priv_t *p=d->priv;uint8_t tmp[512];const uint8_t *b=buf;
+    crypt_priv_t *p=d->priv;
+    const uint8_t *b=buf;
     if (lba>d->block_count || count>d->block_count-lba) return -1;
-    for(uint32_t i=0;i<count;i++){
-        __builtin_memcpy(tmp,b+512u*i,512);cryptroot_xts(&p->xts,tmp,512,lba+i,1);
-        if(p->parent->write(p->parent,lba+HEADER_SECTORS+i,1,tmp)<0){__builtin_memset(tmp,0,512);return -1;}
+    /* Keep XTS data units at 512 B, but don't force a 4Kn parent to
+     * read/modify/write a whole native sector for each one. The caller's
+     * buffer must stay plaintext. Fall back before dispatch, never after
+     * a failed write. Keep the large buffer off the kernel stack. */
+    uint8_t single[512];
+    unsigned pages=count>=128 ? 16 : (count+7)/8;
+    uint8_t *batch=count>=8 ? kva_alloc_pages(pages) : NULL;
+    uint8_t *out=batch ? batch : single;
+    unsigned limit=batch ? 8*pages : 1;
+    int rc=0;
+    while (count) {
+        unsigned n=count<limit ? count : limit;
+        __builtin_memcpy(out,b,n*512);
+        for (unsigned i=0;i<n;i++) cryptroot_xts(&p->xts,out+512*i,512,lba+i,1);
+        if (p->parent->write(p->parent,lba+HEADER_SECTORS,n,out)) { rc=-1; break; }
+        lba+=n;
+        b+=512*n;
+        count-=n;
     }
-    __builtin_memset(tmp,0,512);return 0;
+    if (batch) kva_free_pages(batch,pages);
+    return rc;
+}
+
+int cryptroot_view(blkdev_t *parent, const uint8_t key[64], blkdev_t *view,
+                   crypt_priv_t *state)
+{
+    uint8_t header[512],check[32];
+    if (parent->block_size!=512 || parent->block_count<=HEADER_SECTORS ||
+        !parent->read || parent->read(parent,0,1,header) ||
+        __builtin_memcmp(header,magic,8) || le32(header+8)!=1 ||
+        le32(header+12)!=HEADER_SECTORS) return -1;
+    cryptroot_verifier(key,check);
+    int ok=ct_equal(check,header+36,32);
+    __builtin_memset(check,0,sizeof(check));
+    if (!ok) return -1;
+    state->parent=parent;
+    cryptroot_xts_init(&state->xts,key);
+    *view=(blkdev_t){.name="cryptroot", .block_count=parent->block_count-HEADER_SECTORS,
+        .block_size=512, .read=crypt_read, .write=parent->write ? crypt_write : 0,
+        .parent=parent, .priv=state, .system=1};
+    return 0;
 }
 
 const char *cryptroot_open(const char *devname)
@@ -65,9 +103,9 @@ const char *cryptroot_open(const char *devname)
         printk("Unlock LoricaOS root: ");uint32_t n=password_read(pw);
         cryptroot_pbkdf2(pw,n,header+20,rounds,key);cryptroot_verifier(key,check);__builtin_memset(pw,0,sizeof(pw));
         if(ct_equal(check,header+36,32)){
-            priv.parent=parent;cryptroot_xts_init(&priv.xts,key);__builtin_memset(key,0,sizeof(key));__builtin_memset(check,0,sizeof(check));
-            __builtin_memset(&cryptdev,0,sizeof(cryptdev));__builtin_memcpy(cryptdev.name,"cryptroot",10);
-            cryptdev.block_count=parent->block_count-HEADER_SECTORS;cryptdev.block_size=512;cryptdev.read=crypt_read;cryptdev.write=crypt_write;cryptdev.priv=&priv;
+            int rc=cryptroot_view(parent,key,&cryptdev,&priv);
+            __builtin_memset(key,0,sizeof(key));__builtin_memset(check,0,sizeof(check));
+            if(rc){printk_set_quiet(quiet);return 0;}
             if(blkdev_register(&cryptdev)<0){printk("[CRYPT] FAIL: block device table full\n");printk_set_quiet(quiet);return 0;}
             printk("[CRYPT] OK: encrypted root unlocked\n");printk_set_quiet(quiet);return cryptdev.name;
         }

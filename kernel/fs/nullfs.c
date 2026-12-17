@@ -17,7 +17,7 @@ static const vfs_ops_t nf_file_ops = {0};
 static int      nf_mount(const char *d)                    { (void)d; return -1; }
 static int      nf_sync(void)                              { return 0; }
 static int      nf_statfs(uint64_t *t, uint64_t *f)        { if (t) *t = 0; if (f) *f = 0; return 0; }
-static void     nf_mark_clean(void)                        { }
+static int      nf_mark_clean(void)                        { return 0; }
 static const char *nf_devname(void)                        { return "none"; }
 static irqflags_t nf_lock(void)                            { return 0; }
 static void     nf_unlock(irqflags_t fl)                   { (void)fl; }
@@ -45,7 +45,7 @@ static int      nf_read_inode(uint32_t i, ext2_inode_t *o) { (void)i; (void)o; r
 static int      nf_write_inode(uint32_t i, const ext2_inode_t *o){ (void)i; (void)o; return -EPERM; }
 static int      nf_read(uint32_t i, void *b, uint64_t off, uint32_t n){ (void)i; (void)b; (void)off; (void)n; return -ENOENT; }
 static int      nf_read_val(uint32_t i, void *b, uint64_t off, uint32_t n, uint32_t g){ (void)i; (void)b; (void)off; (void)n; (void)g; return -ENOENT; }
-static int      nf_write(uint32_t i, const void *b, uint32_t off, uint32_t n){ (void)i; (void)b; (void)off; (void)n; return -EPERM; }
+static int      nf_write(uint32_t i, const void *b, uint64_t off, uint32_t n){ (void)i; (void)b; (void)off; (void)n; return -EPERM; }
 static int      nf_readdir(uint32_t d, uint64_t idx, char *nm, uint8_t *ty){ (void)d; (void)idx; (void)nm; (void)ty; return -ENOENT; }
 static int64_t  nf_file_size(uint32_t i)                   { (void)i; return -ENOENT; }
 static int      nf_truncate(uint32_t i)                    { (void)i; return -EPERM; }

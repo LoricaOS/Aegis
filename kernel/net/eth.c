@@ -32,6 +32,7 @@ _eth_memcpy(void *dst, const void *src, uint32_t n)
 #define ARP_REFRESH_TICKS  6000u   /* 60 s at the 100 Hz PIT */
 
 typedef struct {
+    netdev_t  *dev;
     ip4_addr_t ip;
     mac_addr_t mac;
     uint32_t   last_used; /* arch_get_ticks() timestamp of last use (LRU clock) */
@@ -53,18 +54,33 @@ static spinlock_t arp_table_lock = SPINLOCK_INIT;
 static uint8_t s_tx_buf[1514];
 static spinlock_t arp_lock = SPINLOCK_INIT;
 
+void arp_clear(void)
+{
+    irqflags_t fl = spin_lock_irqsave(&arp_table_lock);
+    _eth_memset(s_arp_table, 0, sizeof(s_arp_table));
+    spin_unlock_irqrestore(&arp_table_lock, fl);
+}
+
 void eth_init(void)
 {
-    _eth_memset(s_arp_table, 0, sizeof(s_arp_table));
+    arp_clear();
+}
+
+void arp_clear_device(netdev_t *dev)
+{
+    irqflags_t fl = spin_lock_irqsave(&arp_table_lock);
+    for (int i = 0; i < ARP_TABLE_SIZE; ++i)
+        if (s_arp_table[i].dev == dev) s_arp_table[i].valid = 0;
+    spin_unlock_irqrestore(&arp_table_lock, fl);
 }
 
 /* ---- ARP helpers ------------------------------------------------------- */
 
-static arp_entry_t *arp_find(ip4_addr_t ip)
+static arp_entry_t *arp_find(netdev_t *dev, ip4_addr_t ip)
 {
     int i;
     for (i = 0; i < ARP_TABLE_SIZE; i++) {
-        if (s_arp_table[i].valid && s_arp_table[i].ip == ip)
+        if (s_arp_table[i].valid && s_arp_table[i].dev == dev && s_arp_table[i].ip == ip)
             return &s_arp_table[i];
     }
     return NULL;
@@ -103,11 +119,12 @@ static int arp_alloc_slot(void)
 /* S5: Insert a pending (unresolved) ARP entry so that arp_rx_pkt only
  * updates entries we actually requested.  If an entry already exists for
  * this IP, leave it alone. */
-static void arp_insert_pending(ip4_addr_t ip)
+static void arp_insert_pending(netdev_t *dev, ip4_addr_t ip)
 {
     int idx;
-    if (arp_find(ip)) return;                /* already tracked — don't disturb */
+    if (arp_find(dev, ip)) return;
     idx = arp_alloc_slot();
+    s_arp_table[idx].dev       = dev;
     s_arp_table[idx].ip        = ip;
     _eth_memset(&s_arp_table[idx].mac, 0, sizeof(mac_addr_t));
     s_arp_table[idx].last_used = (uint32_t)arch_get_ticks();
@@ -122,11 +139,7 @@ static void arp_send_request(netdev_t *dev, ip4_addr_t target_ip)
     arp_pkt_t   pkt;
     mac_addr_t  bcast;
 
-    /* S5: Create a pending entry before sending the request so that
-     * arp_rx_pkt will only update entries we actually requested. */
-    arp_insert_pending(target_ip);
-
-    net_get_config(&my_ip, NULL, NULL);  /* only need local IP; mask/gw unused here */
+    net_get_config(dev, &my_ip, NULL, NULL, NULL);
     /* dev->mac is uint8_t[6]; copy into mac_addr_t (same layout). */
     _eth_memcpy(my_mac.b, dev->mac, 6);
 
@@ -152,7 +165,7 @@ static void arp_send_reply(netdev_t *dev, const mac_addr_t *dst_mac,
     mac_addr_t my_mac;
     arp_pkt_t  pkt;
 
-    net_get_config(&my_ip, NULL, NULL);
+    net_get_config(dev, &my_ip, NULL, NULL, NULL);
     _eth_memcpy(my_mac.b, dev->mac, 6);
 
     pkt.htype = htons(1);
@@ -186,7 +199,7 @@ static void arp_rx_pkt(netdev_t *dev, const arp_pkt_t *pkt)
          * to (outbound still works because the gateway learns our MAC from
          * our request frames). */
         ip4_addr_t my_ip;
-        net_get_config(&my_ip, NULL, NULL);
+        net_get_config(dev, &my_ip, NULL, NULL, NULL);
         if (my_ip != 0 && pkt->tpa == my_ip) {
             /* Cache the requester (RFC 826: the target learns the sender's
              * hardware address). This lets us answer the follow-up traffic
@@ -195,8 +208,8 @@ static void arp_rx_pkt(netdev_t *dev, const arp_pkt_t *pkt)
              * storm on the very first inbound exchange. */
             arp_entry_t *e;
             irqflags_t afl = spin_lock_irqsave(&arp_table_lock);
-            arp_insert_pending(pkt->spa);
-            e = arp_find(pkt->spa);
+            arp_insert_pending(dev, pkt->spa);
+            e = arp_find(dev, pkt->spa);
             if (e) { e->mac = pkt->sha; e->last_used = (uint32_t)arch_get_ticks(); e->resolved = 1; }
             spin_unlock_irqrestore(&arp_table_lock, afl);
             arp_send_reply(dev, &pkt->sha, pkt->spa);   /* TX outside the lock */
@@ -210,7 +223,7 @@ static void arp_rx_pkt(netdev_t *dev, const arp_pkt_t *pkt)
      * Reject unsolicited ARP replies to prevent cache poisoning. */
     {
         irqflags_t afl = spin_lock_irqsave(&arp_table_lock);
-        arp_entry_t *e = arp_find(pkt->spa);
+        arp_entry_t *e = arp_find(dev, pkt->spa);
         if (!e) {        /* no pending entry — unsolicited reply, drop */
             spin_unlock_irqrestore(&arp_table_lock, afl);
             return;
@@ -241,7 +254,7 @@ void eth_rx(netdev_t *dev, const void *frame, uint16_t len)
         arp_rx_pkt(dev, (const arp_pkt_t *)payload);
     } else if (et == ETHERTYPE_IP) {
         ip_rx(dev, frame, payload, payload_len);
-    } else if (et == ETHERTYPE_IPV6) {
+    } else if (et == ETHERTYPE_IPV6 && dev->index == 1) {
         ipv6_rx(dev, frame, payload, payload_len);
     }
     /* Other ethertypes: drop silently */
@@ -278,33 +291,32 @@ int eth_send(netdev_t *dev, const mac_addr_t *dst_mac,
 /* ---- arp_resolve ------------------------------------------------------- */
 
 /* Non-zero while in PIT-ISR / poll context (set for the whole tick by
- * poll_sources_run). When set, arp_resolve must NOT block: blocking re-enables
- * interrupts and drives dev->poll() from inside the ISR, which re-enters
- * netdev_lock/tcp_lock on the same CPU. */
+ * poll_sources_run). Never re-enable interrupts while holding the RX locks. */
 extern volatile int g_in_isr_poll;
 
 int arp_resolve(netdev_t *dev, ip4_addr_t ip, mac_addr_t *mac_out)
 {
     /* Snapshot under the table lock; any send happens after the unlock. */
     irqflags_t rfl = spin_lock_irqsave(&arp_table_lock);
-    arp_entry_t *e = arp_find(ip);
+    arp_entry_t *e = arp_find(dev, ip);
     if (e && e->resolved) {
         uint32_t now = (uint32_t)arch_get_ticks();
         /* Stale (gateway/peer MAC may have changed): kick a background refresh
          * but keep using the cached MAC so traffic never stalls on it. Updating
          * last_used here also rate-limits the refresh to once per window. Skip
          * from the ISR RX path, which must not send. */
-        if (!__atomic_load_n(&g_in_isr_poll, __ATOMIC_SEQ_CST) &&
-            (uint32_t)(now - e->last_used) > ARP_REFRESH_TICKS)
-            arp_send_request(dev, ip);
+        int refresh = !__atomic_load_n(&g_in_isr_poll, __ATOMIC_SEQ_CST) &&
+                      (uint32_t)(now - e->last_used) > ARP_REFRESH_TICKS;
         e->last_used = now;
         *mac_out = e->mac;
         spin_unlock_irqrestore(&arp_table_lock, rfl);
+        if (refresh) arp_send_request(dev, ip);
         return 0;
     }
 
-    /* Drop the table lock BEFORE transmitting — arp_send_request goes through
-     * the netdev TX path and must not run in a spinlocked section. */
+    /* Serialize pending entries with both RX and carrier-change eviction.
+     * Do not hold the table lock across a trip through the TX path. */
+    arp_insert_pending(dev, ip);
     spin_unlock_irqrestore(&arp_table_lock, rfl);
 
     /* Send ARP request regardless of context. */
@@ -332,29 +344,24 @@ int arp_resolve(netdev_t *dev, ip4_addr_t ip, mac_addr_t *mac_out)
      * yields to QEMU so SLIRP can generate the ARP reply.  The PIT ISR
      * calls netdev_poll_all() which delivers pending RX frames.
      *
-     * Bound: each iteration parks in arch_wait_for_irq() until the next
-     * interrupt (dominated by the 100 Hz PIT, ~10 ms) and then polls the NIC,
-     * so 500 iterations is roughly a 5 s ceiling on how long a single
-     * connect()/send() blocks waiting for an unreachable peer to answer ARP.
-     * That is deliberately longer than TCP's own SYN retransmit RTO chain
-     * (1+2+4 s = 7 s before RST) yet short enough not to wedge a syscall
-     * indefinitely if the host is simply gone.  We are in syscall/task
-     * context here (the g_in_isr_poll ISR path returned above), so printk
-     * is safe — emit one WARN on expiry so a silent ARP failure (peer/gateway
-     * not answering) is diagnosable instead of surfacing only as a vague
-     * downstream connect timeout. */
+     * Do not drain the ring directly here. This caller may run on an AP
+     * while the BSP is already processing the same completion. The timer
+     * and MSI-X handlers own RX. At most 500 wakes (~5 s at 100 Hz). */
     {
         uint32_t n;
         for (n = 0; n < 500u; n++) {
             arch_wait_for_irq();
-            if (dev->poll)
-                dev->poll(dev);
             /* Copy the MAC out under the table lock: the RX path that fills
              * this entry runs from the ISR and writes mac field-by-field, so
              * an unlocked read here can see a half-updated address. */
             irqflags_t wfl = spin_lock_irqsave(&arp_table_lock);
-            e = arp_find(ip);
-            if (e && e->resolved) {
+            e = arp_find(dev, ip);
+            if (!e) { /* carrier changed or pending entry was evicted */
+                spin_unlock_irqrestore(&arp_table_lock, wfl);
+                arch_enable_irq();
+                return -1;
+            }
+            if (e->resolved) {
                 *mac_out = e->mac;
                 spin_unlock_irqrestore(&arp_table_lock, wfl);
                 arch_enable_irq();

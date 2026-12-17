@@ -12,6 +12,7 @@
  */
 
 #include "../kernel/cap/cap.h"
+#include "../kernel/include/login_scope.h"
 
 #ifdef __aarch64__
 /* aarch64: nr in x8, args x0-x5, svc #0, ret in x0. */
@@ -59,6 +60,7 @@ static long sys3(long n, long a, long b, long c) { return sys6(n, a, b, c, 0, 0,
 #define SYS_admin_session 517
 #define SYS_admin_session_active 519
 #define SYS_admin_self   AEGIS_SYS_ADMIN_SELF
+#define SYS_spawn        514
 
 /* Colliding syscalls: the x86 number would be MIS-translated on aarch64, so
  * use each arch's real Linux number (aarch64's are translated to the x86
@@ -99,6 +101,10 @@ static long sys3(long n, long a, long b, long c) { return sys6(n, a, b, c, 0, 0,
 #define SYS_ppoll        73    /* aarch64 has no poll(2); dispatch maps 73→271 */
 #define SYS_getdents64   61
 #define SYS_read         63
+#define SYS_lseek        62
+#define SYS_pread64      67
+#define SYS_pwrite64     68
+#define SYS_fsync        82
 #define SYS_exit_group   94
 #define SYS_recvfrom     207
 #define SYS_getrandom    278
@@ -126,6 +132,10 @@ static long sys3(long n, long a, long b, long c) { return sys6(n, a, b, c, 0, 0,
 #define SYS_sched_yield  24
 #define SYS_tgkill       234
 #define SYS_stat         4
+#define SYS_lseek        8
+#define SYS_pread64      17
+#define SYS_pwrite64     18
+#define SYS_fsync        74
 #define SYS_lstat        6
 #define SYS_close        3
 #define SYS_openat       257
@@ -223,6 +233,7 @@ static long k_stat_blocks(const void *st)
 #define SIGCHLD 17
 #define SIGUSR1 10
 #define SIGUSR2 12
+#define SIGWINCH 28
 #define SA_ONSTACK 0x08000000UL
 #define PROT_RW        0x3        /* PROT_READ | PROT_WRITE */
 #define MAP_ANON_PRIV  0x22       /* MAP_PRIVATE | MAP_ANONYMOUS */
@@ -354,6 +365,51 @@ static void lifecycle_child(int mode, int fd)
 {
     g_tg_rfd = fd;
     g_lifecycle_mode = mode;
+    if (mode == 4) {
+        /* Fresh exec, then spawn into a new POSIX session. Leave both
+         * children for init to adopt, one with a blocked worker. */
+        if (sys3(AEGIS_SYS_LOGIN_SCOPE, AEGIS_SCOPE_MEMBER, 0, 0) != 1)
+            sys3(SYS_exit, 98, 0, 0);
+        long stack = sys6(SYS_mmap, 0, 65536, PROT_RW, MAP_ANON_PRIV, -1, 0);
+        if (stack <= 0) sys3(SYS_exit, 98, 0, 0);
+        long borrowed = k_clone(0x100 | 0x4000 | SIGCHLD, stack + 32768, 0, 0, 0);
+        if (!borrowed) {
+            int scoped = sys3(AEGIS_SYS_LOGIN_SCOPE, AEGIS_SCOPE_MEMBER, 0, 0) == 1;
+            sys3(SYS_exit, scoped && empty_child_authority() ? 0 : 98, 0, 0);
+        }
+        int st = -1;
+        if (borrowed < 0 || sys3(SYS_wait4, borrowed, (long)&st, 0) != borrowed || st)
+            sys3(SYS_exit, 98, 0, 0);
+        char *args[] = { "/bin/vigil", "lifecycle", "5", "1", 0 };
+        long spawned = sys6(SYS_spawn, (long)args[0], (long)args, 0, fd, 0, 0);
+        if (spawned <= 0) sys3(SYS_exit, 97, 0, 0);
+        long child = k_clone(SIGCHLD, 0, 0, 0, 0);
+        if (child != 0) sys3(SYS_exit, child > 0 ? 0 : 96, 0, 0);
+        if (!empty_child_authority()) sys3(SYS_exit, 95, 0, 0);
+        exec_lifecycle(6, fd);
+    }
+    if (mode == 5 || mode == 6) {
+        /* A real wait status must show KILL, not a cooperative exit. */
+        struct ksigaction term = { (void (*)(int))1, 0, 0, 0 };
+        if (mode == 5) {
+            term.sa_handler = sig_handler;
+            term.sa_restorer = sig_restorer;
+        }
+        if (sys3(AEGIS_SYS_LOGIN_SCOPE, AEGIS_SCOPE_MEMBER, 0, 0) != 1 ||
+            sys6(SYS_rt_sigaction, 15, (long)&term, 0, 8, 0, 0))
+            sys3(SYS_exit, 94, 0, 0);
+        if (mode == 5) {
+            if (sys3(SYS_write, fd, (long)"s", 1) != 1) sys3(SYS_exit, 93, 0, 0);
+            while (g_sig_got != 15) sys3(SYS_sched_yield, 0, 0, 0);
+            /* TERM has definitely reached this member. New work must be
+             * refused before even validating spawn's invalid path. */
+            if (k_clone(SIGCHLD, 0, 0, 0, 0) != -1 ||
+                sys3(SYS_spawn, 0, 0, 0) != -1 ||
+                sys3(SYS_write, fd, (long)"c", 1) != 1)
+                sys3(SYS_exit, 93, 0, 0);
+            for (;;) sys3(SYS_sched_yield, 0, 0, 0);
+        }
+    }
     int count = mode == 3 ? 3 : 1;
     for (int j = 0; j < count; j++) {
         long stk = sys6(SYS_mmap, 0, 65536, PROT_RW, MAP_ANON_PRIV, -1, 0);
@@ -363,6 +419,15 @@ static void lifecycle_child(int mode, int fd)
         if (t < 0) { sys3(SYS_exit_group, 98, 0, 0); for (;;) { } }
         if (t == 0) {
             if (g_lifecycle_mode == 2) sys3(SYS_exit_group, 88, 0, 0);
+            if (g_lifecycle_mode == 6) {
+                if (sys3(AEGIS_SYS_LOGIN_SCOPE, AEGIS_SCOPE_MEMBER, 0, 0) != 1 ||
+                    sys3(SYS_write, g_tg_rfd, (long)"t", 1) != 1)
+                    sys3(SYS_exit_group, 92, 0, 0);
+                for (;;) {
+                    long ts[2] = { 60, 0 };
+                    sys6(SYS_clock_nanosleep, 1, 0, (long)ts, 0, 0, 0);
+                }
+            }
             for (;;) {
                 char b;
                 if (g_lifecycle_mode == 1) {
@@ -373,6 +438,7 @@ static void lifecycle_child(int mode, int fd)
             }
         }
     }
+    if (mode == 6) for (;;) sys3(SYS_sched_yield, 0, 0, 0);
     if (mode == 2) {
         char b;
         for (;;) sys3(SYS_read, g_tg_rfd, (long)&b, 1);
@@ -383,6 +449,61 @@ static void lifecycle_child(int mode, int fd)
     }
     sys3(SYS_exit_group, mode == 1 ? 77 : 0, 0, 0);
     for (;;) { }
+}
+
+/* Two simultaneous logins and one ordinary boot service, all uid 0.
+ * Synchronize with pipes, not a guess at how long adoption takes. */
+static int login_scopes(void)
+{
+    int ready[2], release[2], status;
+    if (sys3(SYS_pipe2, (long)ready, 0, 0) || sys3(SYS_pipe2, (long)release, 0, 0))
+        return 0;
+    if (sys3(AEGIS_SYS_LOGIN_SCOPE, AEGIS_SCOPE_MEMBER, 0, 0) != 0 ||
+        sys3(AEGIS_SYS_LOGIN_SCOPE, AEGIS_SCOPE_KILL, 0, 0) != -22 ||
+        sys3(AEGIS_SYS_LOGIN_SCOPE, AEGIS_SCOPE_FORK, 1, 0) != -22) return 0;
+    long a = sys3(AEGIS_SYS_LOGIN_SCOPE, AEGIS_SCOPE_FORK, 0, 0);
+    if (!a) {
+        if (!empty_child_authority() ||
+            sys3(AEGIS_SYS_LOGIN_SCOPE, AEGIS_SCOPE_FORK, 0, 0) != -1 ||
+            sys3(AEGIS_SYS_LOGIN_SCOPE, AEGIS_SCOPE_KILL, 1, 0) != -1)
+            sys3(SYS_exit, 91, 0, 0);
+        exec_lifecycle(4, ready[1]);
+    }
+    if (a <= 0 || sys3(SYS_wait4, (unsigned)a, (long)&status, 0) != (unsigned)a ||
+        status != 0) return 0;
+    sys3(SYS_close, ready[1], 0, 0);
+    char x, y;
+    if (sys3(SYS_read, ready[0], (long)&x, 1) != 1 ||
+        sys3(SYS_read, ready[0], (long)&y, 1) != 1 ||
+        !((x == 's' && y == 't') || (x == 't' && y == 's'))) return 0;
+    long controls[2];
+    for (int i = 0; i < 2; i++) {
+        long c = i ? k_clone(SIGCHLD, 0, 0, 0, 0) :
+                     sys3(AEGIS_SYS_LOGIN_SCOPE, AEGIS_SCOPE_FORK, 0, 0);
+        if (!c) {
+            if (sys3(AEGIS_SYS_LOGIN_SCOPE, AEGIS_SCOPE_MEMBER, 0, 0) != !i)
+                sys3(SYS_exit, 90, 0, 0);
+            exec_lifecycle(7, release[0]);
+        }
+        if (c < 0) return 0;
+        controls[i] = c;
+    }
+    long id = a >> 32;
+    if (!id || (controls[0] >> 32) <= id ||
+        sys3(AEGIS_SYS_LOGIN_SCOPE, AEGIS_SCOPE_TERM, id, 0) != 3 ||
+        sys3(SYS_read, ready[0], (long)&x, 1) != 1 || x != 'c' ||
+        sys3(AEGIS_SYS_LOGIN_SCOPE, AEGIS_SCOPE_KILL, id, 0) != 3) return 0;
+    sys3(SYS_close, ready[0], 0, 0);
+    for (int i = 0; i < 2; i++)
+        if (sys3(SYS_wait4, -1, (long)&status, 0) <= 0 || status != 9) return 0;
+    if (sys3(AEGIS_SYS_LOGIN_SCOPE, AEGIS_SCOPE_KILL, id, 0) != 0 ||
+        sys3(SYS_write, release[1], (long)"xx", 2) != 2) return 0;
+    for (int i = 0; i < 2; i++)
+        if (sys3(SYS_wait4, (unsigned)controls[i], (long)&status, 0) !=
+            (unsigned)controls[i] || status != (42 << 8)) return 0;
+    sys3(SYS_close, release[0], 0, 0);
+    sys3(SYS_close, release[1], 0, 0);
+    return sys3(AEGIS_SYS_LOGIN_SCOPE, AEGIS_SCOPE_TERM, controls[0] >> 32, 0) == 0;
 }
 
 /* Capture argv before a C prologue changes the initial ABI stack. */
@@ -397,12 +518,16 @@ __attribute__((used)) static void test_main(const unsigned long *stack)
     if (stack[0] == 4) {
         const char *arg = (const char *)stack[2];
         const char *m = (const char *)stack[3], *f = (const char *)stack[4];
-        if (arg[0] == 'l' && m[0] >= '1' && m[0] <= '3' && !m[1]) {
+        if (arg[0] == 'l' && m[0] >= '1' && m[0] <= '7' && !m[1]) {
             int fd = 0;
             for (unsigned i = 0; i < 10 && f[i]; i++) {
                 if (f[i] < '0' || f[i] > '9' || fd > 1000000)
                     sys3(SYS_exit, 98, 0, 0);
                 fd = fd * 10 + f[i] - '0';
+            }
+            if (m[0] == '7') {
+                char b;
+                sys3(SYS_exit, sys3(SYS_read, fd, (long)&b, 1) == 1 && b == 'x' ? 42 : 89, 0, 0);
             }
             lifecycle_child(m[0] - '0', fd);
         }
@@ -555,6 +680,38 @@ __attribute__((used)) static void test_main(const unsigned long *stack)
         if (pid > 0 && sys6(SYS_wait4, pid, (long)&st, 0, 0, 0, 0) == pid && st == 0) {
             pass++; out("[KTEST] PASS independent child empty and admin-drop cannot regrant\n");
         } else out("[KTEST] FAIL independent child authority\n");
+    }
+
+    /* The second page is untouched until the child writes it. A shared
+     * PROT_NONE reservation must also survive fork and a later upgrade. */
+    total++;
+    {
+        int ok = 1;
+        for (int mode = 0; mode < 3 && ok; ++mode) {
+            int shared = mode != 0;
+            long addr = sys6(SYS_mmap, 0, 8192, mode == 2 ? 0 : PROT_RW,
+                             shared ? 0x21 : MAP_ANON_PRIV, -1, 0);
+            if (addr <= 0) { ok = 0; break; }
+            volatile unsigned *p = (volatile unsigned *)addr;
+            if (mode != 2) p[0] = 17;
+            long pid = k_clone(SIGCHLD, 0, 0, 0, 0);
+            if (pid == 0) {
+                if (mode == 2 && sys3(SYS_mprotect, addr, 8192, PROT_RW))
+                    sys3(SYS_exit, 98, 0, 0);
+                if (p[0] != (mode == 2 ? 0u : 17u) || p[1024] != 0)
+                    sys3(SYS_exit, 99, 0, 0);
+                p[0] = 111;
+                p[1024] = 222;
+                sys3(SYS_exit, 0, 0, 0);
+            }
+            int status = -1;
+            ok = pid > 0 && sys6(SYS_wait4, pid, (long)&status, 0, 0, 0, 0) == pid && !status;
+            if (mode == 2) ok &= sys3(SYS_mprotect, addr, 8192, PROT_RW) == 0;
+            if (ok) ok = p[0] == (shared ? 111u : 17u) && p[1024] == (shared ? 222u : 0u);
+            ok &= sys3(SYS_munmap, addr, 8192, 0) == 0;
+        }
+        if (ok) { pass++; out("[KTEST] PASS anonymous shared/private fork and protection\n"); }
+        else out("[KTEST] FAIL anonymous shared/private fork and protection\n");
     }
 
     /* mprotect must preserve private fork isolation across a read-only
@@ -723,6 +880,22 @@ __attribute__((used)) static void test_main(const unsigned long *stack)
         sys3(SYS_kill, mypid, SIGUSR1, 0);
         if (g_sig_got == SIGUSR1) { pass++; out("[KTEST] PASS signal+sigreturn\n"); }
         else out("[KTEST] FAIL signal\n");
+    }
+
+    /* A terminal resize must be harmless by default, but still reach a
+     * program that opts in. Use self-delivery: tty group sends skip PID 1. */
+    total++;
+    {
+        long pid = sys3(SYS_getpid, 0, 0, 0);
+        struct ksigaction act = { sig_handler, 0, sig_restorer, 0 };
+        struct ksigaction dfl = { 0 };
+        g_sig_got = 0;
+        int ok = sys3(SYS_kill, pid, SIGWINCH, 0) == 0 && g_sig_got == 0;
+        ok &= sys6(SYS_rt_sigaction, SIGWINCH, (long)&act, 0, 8, 0, 0) == 0;
+        ok &= sys3(SYS_kill, pid, SIGWINCH, 0) == 0 && g_sig_got == SIGWINCH;
+        ok &= sys6(SYS_rt_sigaction, SIGWINCH, (long)&dfl, 0, 8, 0, 0) == 0;
+        if (ok) { pass++; out("[KTEST] PASS SIGWINCH default and handler\n"); }
+        else out("[KTEST] FAIL SIGWINCH default or handler\n");
     }
 
     /* 7b. sigaltstack + SA_ONSTACK. Install an alternate signal stack, register
@@ -1181,6 +1354,39 @@ __attribute__((used)) static void test_main(const unsigned long *stack)
         if (ok) { pass++; out("[KTEST] PASS ext2 block accounting\n"); }
         else out("[KTEST] FAIL ext2 block accounting\n");
 
+        /* Cross 4 GiB and land in a different triple-indirect branch at
+         * 1 TiB. No large image required: only the touched blocks exist. */
+        const long high = 1L << 40;
+        const char *large = "/kt-sparse";
+        static char sample[8] __attribute__((aligned(4096)));
+        bfd = sys6(SYS_openat, AT_FDCWD, (long)large, 0x242, 0600, 0, 0);
+        ok = bfd >= 0;
+        if (ok) {
+            ok &= sys3(SYS_write, bfd, (long)"L", 1) == 1;
+            ok &= sys3(SYS_lseek, bfd, high, 0) == high;
+            ok &= sys3(SYS_write, bfd, (long)"H", 1) == 1;
+            ok &= sys6(SYS_pwrite64, bfd, (long)"xy", 2, (1L << 32)-1, 0, 0) == 2;
+            ok &= sys3(SYS_lseek, bfd, 0, 1) == high + 1;
+            ok &= sys3(SYS_lseek, bfd, -2, 2) == high - 1;
+            ok &= sys3(SYS_read, bfd, (long)sample, 2) == 2 && !sample[0] && sample[1] == 'H';
+            ok &= sys3(SYS_write, bfd, (long)"!", 1) == 1;
+            ok &= sys3(SYS_fsync, bfd, 0, 0) == 0;
+            ok &= sys3(SYS_close, bfd, 0, 0) == 0;
+            bfd = sys6(SYS_openat, AT_FDCWD, (long)large, 0x402, 0, 0, 0);
+            ok &= bfd >= 0 && sys3(SYS_write, bfd, (long)"+", 1) == 1;
+            ok &= sys3(SYS_lseek, bfd, 0, 2) == high + 3;
+            ok &= sys6(SYS_pread64, bfd, (long)sample, 3, high, 0, 0) == 3;
+            ok &= sample[0] == 'H' && sample[1] == '!' && sample[2] == '+';
+            ok &= sys6(SYS_pread64, bfd, (long)sample, 2, (1L << 32)-1, 0, 0) == 2;
+            ok &= sample[0] == 'x' && sample[1] == 'y';
+            ok &= sys6(SYS_pread64, bfd, (long)sample, 1, 0, 0, 0) == 1 && sample[0] == 'L';
+            ok &= sys3(SYS_close, bfd, 0, 0) == 0;
+            ok &= k_unlink(large) == 0;
+        }
+        total++;
+        if (ok) { pass++; out("[KTEST] PASS ext2 sparse 64-bit I/O\n"); }
+        else out("[KTEST] FAIL ext2 sparse 64-bit I/O\n");
+
         /* A directory fd is a real inode-relative root. Once confined its
          * rights only shrink and neither .. nor writes can escape that root. */
         ok = 1;
@@ -1463,6 +1669,11 @@ __attribute__((used)) static void test_main(const unsigned long *stack)
         if (ok) { pass++; out("[KTEST] PASS thread-zombie reap (slots returned)\n"); }
         else out("[KTEST] FAIL thread-zombie reap\n");
     }
+
+    total++;
+    if (login_scopes()) {
+        pass++; out("[KTEST] PASS login scope adoption, escalation and isolation\n");
+    } else out("[KTEST] FAIL login scope adoption, escalation and isolation\n");
 
     /* ── Hostile-syscall robustness battery ────────────────────────────────
      * Hammer the syscall boundary with pointers no libc ever passes — kernel

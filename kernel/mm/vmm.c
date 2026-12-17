@@ -676,6 +676,13 @@ int
 vmm_try_map_user_page(uint64_t pml4_phys, uint64_t virt,
                       uint64_t phys, uint64_t flags)
 {
+    return vmm_try_install_user_pte(pml4_phys, virt, phys, flags | VMM_FLAG_PRESENT);
+}
+
+int
+vmm_try_install_user_pte(uint64_t pml4_phys, uint64_t virt,
+                         uint64_t phys, uint64_t flags)
+{
     if ((virt & ~VMM_PAGE_MASK) || (phys & ~VMM_PAGE_MASK)) {
         printk("[VMM] FAIL: vmm_try_map_user_page misaligned\n");
         panic_halt("[VMM] FAIL: vmm_try_map_user_page misaligned");
@@ -696,9 +703,9 @@ vmm_try_map_user_page(uint64_t pml4_phys, uint64_t virt,
     if (pt_phys == 0)   { spin_unlock_irqrestore(&vmm_window_lock, fl); return -1; }
 
     uint64_t *pt = vmm_window_map(pt_phys);
-    int already = (pt[pt_idx] & VMM_FLAG_PRESENT) ? 1 : 0;
+    int already = (pt[pt_idx] & VMM_FLAG_PRESENT) || ARCH_PTE_ADDR(pt[pt_idx]);
     if (!already)
-        pt[pt_idx] = phys | arch_pte_from_flags(flags | VMM_FLAG_PRESENT);
+        pt[pt_idx] = phys | arch_pte_from_flags(flags);
     vmm_window_unmap();
 
     spin_unlock_irqrestore(&vmm_window_lock, fl);
