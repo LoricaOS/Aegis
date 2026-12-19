@@ -254,6 +254,23 @@ static volatile int g_vm_control;
 static unsigned slen(const char *s) { unsigned n = 0; while (s[n]) n++; return n; }
 static void out(const char *s) { sys3(SYS_write, 2, (long)s, slen(s)); }
 
+/* Tiny signed-decimal printer for PoC diagnostics (no libc here). */
+static void out_num(const char *pre, long v)
+{
+    char b[24];
+    int n = 0;
+    unsigned long u = v < 0 ? (unsigned long)(-v) : (unsigned long)v;
+    if (v < 0) b[n++] = '-';
+    do { b[n++] = (char)('0' + u % 10); u /= 10; } while (u);
+    for (int i = (v < 0 ? 1 : 0), j = n - 1; i < j; i++, j--) {
+        char c = b[i]; b[i] = b[j]; b[j] = c;
+    }
+    b[n] = 0;
+    out(pre);
+    out(b);
+    out("\n");
+}
+
 static int empty_child_authority(void)
 {
     cap_slot_t caps[CAP_TABLE_SIZE];
@@ -1724,6 +1741,42 @@ __attribute__((used)) static void test_main(const unsigned long *stack)
         /* Reached here → the kernel survived every hostile probe. */
         pass++;
         out("[KTEST] PASS hostile-syscall battery (kernel survived)\n");
+    }
+
+    /* Per-parent fork cap — regression guard: a filler process must bind at
+     * its OWN per-parent budget (AEGIS_MAX_CHILDREN_PER_PROC), well below the
+     * global table, and the table must recover once its zombies are drained. */
+    total++;
+    {
+        int ok = 1;
+        long B = k_clone(SIGCHLD, 0, 0, 0, 0);
+        if (B == 0) {
+            int nB = 0;
+            for (;;) {
+                long c = k_clone(SIGCHLD, 0, 0, 0, 0);
+                if (c < 0) break;
+                if (c == 0) sys3(SYS_exit, 0, 0, 0);
+                nB++;
+                if (nB >= 250) break;
+            }
+            sys3(SYS_exit, nB, 0, 0);
+        }
+        int bst = 0;
+        if (B > 0) sys6(SYS_wait4, B, (long)&bst, 0, 0, 0, 0);
+        int heldB = (bst >> 8) & 0xff;
+        ok = (heldB > 0) && (heldB < 200);
+        for (;;) {
+            int st = 0;
+            if (sys6(SYS_wait4, -1, (long)&st, 1, 0, 0, 0) <= 0) break;
+        }
+        long P = k_clone(SIGCHLD, 0, 0, 0, 0);
+        if (P == 0) sys3(SYS_exit, 0, 0, 0);
+        if (P > 0) { int st = 0; sys6(SYS_wait4, P, (long)&st, 0, 0, 0, 0); }
+        ok = ok && (P > 0);
+        out_num("[ISOLATION] filler B held: ", (long)heldB);
+        out_num("[ISOLATION] recovery fork: ", P);
+        if (ok) { pass++; out("[KTEST] PASS per-parent fork cap (bounded fill + recovery)\n"); }
+        else    { out("[KTEST] FAIL per-parent fork cap\n"); }
     }
 
     if (pass == total) out("[KTEST] DONE all-pass\n");

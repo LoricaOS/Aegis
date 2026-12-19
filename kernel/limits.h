@@ -50,6 +50,16 @@
  * APPLIED 2026-06-15: 64 -> 256. */
 #define AEGIS_MAX_PROCESSES   256
 
+/* AEGIS_MAX_CHILDREN_PER_PROC — per-parent child cap: the root-cause fix for
+ * the fork-freeze availability bug. The global MAX_PROCESSES cap alone let ONE
+ * zero-cap process fill the entire table with its own fork-and-abandon zombies.
+ * Bounding any single process to half the table means freezing process creation
+ * system-wide now takes two coordinated processes, not one. Counts live AND
+ * zombie children (both hold a slot until reaped); a process's own threads are
+ * exempt (they share its tgid). Enforced in sys_fork/sys_clone, fail-closed
+ * EAGAIN. */
+#define AEGIS_MAX_CHILDREN_PER_PROC 128
+
 /* PROC_MAX_FDS (vfs.h): per-process fd table size. fd_table is kva-allocated
  * (NOT BSS); fd_table_alloc is size-agnostic. All fd use is linear scan / bounds
  * check (verified 2026-06-15: no fixed-width fd bitmap), so a bump is purely a
