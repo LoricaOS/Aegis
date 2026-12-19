@@ -61,6 +61,31 @@ void proc_inc_fork_count(void)
     __atomic_fetch_add(&s_fork_count, 1, __ATOMIC_RELAXED);
 }
 
+/* Count the caller's direct child processes — live AND zombie, since both hold
+ * a process-table slot until reaped. Threads drop out of the count by design:
+ * a CLONE_THREAD child shares its creator's tgid (and carries parent->ppid,
+ * not parent->tgid, as its ppid), so a group's own threads never match the
+ * ppid/tgid test. Backs the per-parent fork cap (AEGIS_MAX_CHILDREN_PER_PROC):
+ * one process cannot monopolize the global table with its own children.
+ * Caller must hold sched_lock — every ->next walk in this file does. Approximate
+ * by design: a concurrent fork can land between this walk and sched_add,
+ * overshooting by at most (#CPUs - 1), exactly like the s_fork_count check. */
+static uint32_t
+proc_child_count(aegis_process_t *parent)
+{
+    aegis_task_t *cur = &parent->task;
+    const uint32_t my_tgid = parent->tgid;
+    uint32_t n = 0;
+    for (aegis_task_t *t = cur->next; t != cur; t = t->next) {
+        if (!t->is_user)
+            continue;
+        aegis_process_t *p = (aegis_process_t *)t;
+        if (p->ppid == my_tgid && p->tgid != my_tgid)
+            n++;
+    }
+    return n;
+}
+
 /* ── Clone flags (Linux ABI) ──────────────────────────────────────────────── */
 #define CLONE_VM             0x00000100u
 #define CLONE_FS             0x00000200u
@@ -383,6 +408,17 @@ sys_clone(syscall_frame_t *frame, uint64_t flags, uint64_t child_stack,
     /* Process limit. */
     if (__atomic_load_n(&s_fork_count, __ATOMIC_RELAXED) >= MAX_PROCESSES)
         return (uint64_t)(int64_t)-11;  /* -EAGAIN */
+
+    /* Per-parent child cap (see sys_fork): on this CLONE_VM route only vfork
+     * makes a new process — threads (CLONE_THREAD) share the group's tgid and
+     * are exempt. Fail closed with EAGAIN. */
+    if (!(cl & CLONE_THREAD)) {
+        irqflags_t cfl = spin_lock_irqsave(&sched_lock);
+        uint32_t nkids = proc_child_count(parent);
+        spin_unlock_irqrestore(&sched_lock, cfl);
+        if (nkids >= AEGIS_MAX_CHILDREN_PER_PROC)
+            return (uint64_t)(int64_t)-11;  /* -EAGAIN */
+    }
 
     /* 1. Allocate child PCB. */
     aegis_process_t *child = kva_alloc_pages(2);
@@ -715,6 +751,19 @@ sys_fork(syscall_frame_t *frame, uint64_t u_rdi, uint64_t u_rsi, uint64_t u_rdx)
     /* S10: Prevent fork bombs — cap total process count. */
     if (__atomic_load_n(&s_fork_count, __ATOMIC_RELAXED) >= MAX_PROCESSES)
         return (uint64_t)(int64_t)-11;  /* -EAGAIN */
+
+    /* Per-parent child cap (root-cause fix for the availability chain's freeze
+     * leg): the global cap alone let one zero-cap process fill every table slot
+     * with its own fork-and-abandon zombies. Bound each parent to
+     * AEGIS_MAX_CHILDREN_PER_PROC so a system-wide freeze takes several
+     * coordinated processes, not one. Fail closed with EAGAIN. */
+    {
+        irqflags_t cfl = spin_lock_irqsave(&sched_lock);
+        uint32_t nkids = proc_child_count(parent);
+        spin_unlock_irqrestore(&sched_lock, cfl);
+        if (nkids >= AEGIS_MAX_CHILDREN_PER_PROC)
+            return (uint64_t)(int64_t)-11;  /* -EAGAIN */
+    }
 
     /* 1. Allocate child PCB */
     aegis_process_t *child = kva_alloc_pages(2);

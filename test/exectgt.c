@@ -48,12 +48,20 @@ static long sys3(long n, long a, long b, long c) { return sys6(n, a, b, c, 0, 0,
 #define SYS_clone        220
 #define SYS_wait4        260
 #define SYS_execve       221
+#define SYS_futex        98
+#define SYS_mmap         222
+#define SYS_exit_group   94
+#define SYS_sched_yield  124
 #else
 #define SYS_openat       257
 #define SYS_close        3
 #define SYS_clone        56
 #define SYS_wait4        61
 #define SYS_execve       59
+#define SYS_futex        202
+#define SYS_mmap         9
+#define SYS_exit_group   231
+#define SYS_sched_yield  24
 #endif
 #define AT_FDCWD         -100
 
@@ -120,6 +128,130 @@ static int policy_table(int confined)
     return seen == wanted;
 }
 
+/* Park mode (audit futex-F1 PoC, resized): clone threads until the process
+ * table stops us (EAGAIN) — each clone consumes a MAX_PROCESSES slot whether
+ * or not its FUTEX_WAIT park succeeds — and report the count. Demonstrates
+ * that at MAX_PROCESSES=256 the table binds before the 256-slot futex pool
+ * can be filled by a second address space. */
+static volatile int g_park_count;
+static int g_park_words[128];
+
+static void pout(const char *s)
+{
+    unsigned n = 0;
+    while (s[n]) n++;
+    sys3(SYS_write, 2, (long)s, n);
+}
+
+static void pout_long(const char *pre, long v)
+{
+    char b[24];
+    int n = 0;
+    unsigned long u = v < 0 ? (unsigned long)(-v) : (unsigned long)v;
+    if (v < 0) b[n++] = '-';
+    do { b[n++] = (char)('0' + u % 10); u /= 10; } while (u);
+    for (int i = (v < 0 ? 1 : 0), j = n - 1; i < j; i++, j--) {
+        char c = b[i]; b[i] = b[j]; b[j] = c;
+    }
+    b[n] = 0;
+    pout(pre);
+    pout(b);
+    pout("\n");
+}
+
+static void park_mode(int unused_fd)
+{
+    (void)unused_fd;
+    pout("[F1-POC] C2: park enter (clone until table stops us)\n");
+    int n = 0;
+    for (;;) {
+        long stk = sys6(SYS_mmap, 0, 65536, 3 /* PROT_RW */,
+                        0x22 /* MAP_PRIVATE|MAP_ANONYMOUS */, -1, 0);
+        if (stk <= 0) { pout_long("[F1-POC] C2: mmap stopped stk=", stk); break; }
+        long t = sys6(SYS_clone, 0x100 | 0x200 | 0x400 | 0x800 | 0x10000,
+                      (stk + 65536 - 4096) & ~15L, 0, 0, 0, 0);
+        if (t < 0) { pout_long("[F1-POC] C2: clone stopped t=", t); break; }
+        if (t == 0) {
+            /* Child: claim a word index; park while our quota allows. */
+            int idx = __atomic_fetch_add(&g_park_count, 1, __ATOMIC_RELAXED);
+            if (idx < 128)
+                sys6(SYS_futex, (long)&g_park_words[idx], 0, 0, 0, 0, 0);
+            sys3(SYS_exit, 0, 0, 0);
+            for (;;) { }
+        }
+        n++;
+    }
+    pout_long("[F1-POC] C2: cloned until stop: ", n);
+    sys3(SYS_exit, 0, 0, 0);
+    for (;;) { }
+}
+
+/* ── Mode S/s: clone×exit_group teardown-race PoC (audit fork/exec F1) ──
+ * A storm thread issues clones that park in sched_yield; mode S has the
+ * main thread exit_group(0) mid-storm, mode s waits for the storm to be
+ * fully published first (control — every clone visible to the final scan,
+ * every clone marked, expected zero bytes). Each clone, once its yield
+ * park ends, writes one 'S' byte to the pipe fd in argv[2] and exits.
+ * Teardown marks every visible same-tgid sibling SIGKILL and SIGKILL is
+ * delivered on the syscall RETURN path, so a marked clone dies at its
+ * next yield's return — before it can write. A 'S' byte therefore means
+ * "no teardown scan ever marked me": published after the final liveness
+ * scan, a survivor of exit_group's teardown. init reads the pipe only
+ * after its blocking wait4 returns (whole group reaped, leader-reap guard
+ * included), ordering every byte after the race. */
+#define STORM_CLONES 20
+#define STORM_YIELDS 10000
+
+static volatile int g_storm_issued;
+
+static void storm_child(int pipefd)
+{
+    for (int y = 0; y < STORM_YIELDS; y++)
+        sys6(SYS_sched_yield, 0, 0, 0, 0, 0, 0);
+    sys3(SYS_write, pipefd, (long)"S", 1);
+    sys3(SYS_exit, 0, 0, 0);
+    for (;;) { }
+}
+
+static void storm_mode(int pipefd, int ctl)
+{
+    long stk = sys6(SYS_mmap, 0, 65536, 3 /* PROT_RW */,
+                    0x22 /* MAP_PRIVATE|MAP_ANONYMOUS */, -1, 0);
+    if (stk <= 0) sys3(SYS_exit, 90, 0, 0);
+    long b = sys6(SYS_clone, 0x100 | 0x200 | 0x400 | 0x800 | 0x10000,
+                  (stk + 65536 - 4096) & ~15L, 0, 0, 0, 0);
+    if (b == 0) {
+        /* Storm thread B: issue clones, then park yielding (B is itself a
+         * visible sibling — marked and dead at its first yield return). */
+        for (int i = 0; i < STORM_CLONES; i++) {
+            long cs = sys6(SYS_mmap, 0, 65536, 3, 0x22, -1, 0);
+            if (cs <= 0) { pout("[F1-RACE] B: mmap fail\n"); break; }
+            long c = sys6(SYS_clone, 0x100 | 0x200 | 0x400 | 0x800 | 0x10000,
+                          (cs + 65536 - 4096) & ~15L, 0, 0, 0, 0);
+            if (c == 0) storm_child(pipefd);   /* child: park, write, exit */
+            __atomic_fetch_add(&g_storm_issued, 1, __ATOMIC_RELAXED);
+        }
+        pout("[F1-RACE] B: storm done\n");
+        for (;;) sys6(SYS_sched_yield, 0, 0, 0, 0, 0, 0);
+    }
+    if (ctl) {
+        /* Control: the whole storm is published before the release.
+         * Bounded wait — if B stalled (mmap/clone failure), proceed
+         * anyway rather than spin forever. */
+        for (int w = 0; w < 200000; w++) {
+            if (__atomic_load_n(&g_storm_issued, __ATOMIC_RELAXED) >= STORM_CLONES)
+                break;
+            sys6(SYS_sched_yield, 0, 0, 0, 0, 0, 0);
+        }
+    } else {
+        /* Race: brief ramp, then exit_group mid-storm. */
+        for (volatile long i = 0; i < 1500000L; i++) { }
+    }
+    pout("[F1-RACE] main: release\n");
+    sys6(SYS_exit_group, 0, 0, 0, 0, 0, 0);
+    for (;;) { }
+}
+
 /* Capture the ABI stack before a C prologue changes SP. */
 #ifdef __aarch64__
 __asm__(".global _start\n_start:\nmov x0, sp\nbl test_main\n1: b 1b\n");
@@ -132,6 +264,7 @@ __attribute__((used)) static void test_main(const unsigned long *stack)
     unsigned long argc = *stack++;
     if (!argc || argc > 64) finish(46);
     const char *mode = argc > 1 ? (const char *)stack[1] : "";
+    const char *arg2 = argc > 2 ? (const char *)stack[2] : 0;
     stack += argc + 1;
     unsigned envc = 0;
     while (*stack && envc < 32) { stack++; envc++; }
@@ -140,6 +273,22 @@ __attribute__((used)) static void test_main(const unsigned long *stack)
     int secure = -1;
     for (unsigned i = 0; i < 32 && stack[0]; i++, stack += 2)
         if (stack[0] == 23) secure = (int)stack[1];
+
+    /* Park mode: pure PoC fixture — skip the policy machinery entirely. */
+    if (mode[0] == 'P') {
+        int fd = 0;
+        for (const char *p = arg2; p && *p >= '0' && *p <= '9'; p++)
+            fd = fd * 10 + (*p - '0');
+        park_mode(fd);
+    }
+    /* Race-PoC modes (see storm_mode above): S = exit_group mid-storm,
+     * s = control with the storm fully published first. */
+    if (mode[0] == 'S' || mode[0] == 's') {
+        int fd = 0;
+        for (const char *p = arg2; p && *p >= '0' && *p <= '9'; p++)
+            fd = fd * 10 + (*p - '0');
+        storm_mode(fd, mode[0] == 's');
+    }
 
     /* f/F: fresh spawn then same-policy exec are unconfined, ALWAYS secure.
      * m/r/l: masked spawn, same-policy exec and unmasked spawn under a ceiling

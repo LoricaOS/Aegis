@@ -705,14 +705,18 @@ uint64_t pmm_alloc_contig_low(uint64_t n)
 /*
  * pmm_ref_page — increment refcount of an already-allocated page.
  *
- * Used by COW fork and memfd MAP_SHARED to share a page. Panics if the page is
- * not currently allocated. The per-frame refcount is uint16_t (max 65535):
- * under the kernel's hard caps (AEGIS_MAX_PROCESSES=256 × VMA_CAPACITY mappings
- * per address space) a single frame can be shared at most a few tens of
- * thousands of times, well below 65535, so the overflow guard is an unreachable
- * defensive check rather than a userspace-drivable DoS. (It was a uint8_t: a
- * fork-without-exec bomb to the 256-process cap drove the 255th ref into
- * panic_halt — CVE-class DoS from a baseline-cap process. See secfix M1.)
+ * Used by COW fork and memfd MAP_SHARED to share a page. Panics if the page
+ * is not currently allocated. The per-frame refcount is uint16_t (max 65535),
+ * fed by two paths with very different bounds:
+ *   - COW fork adds one ref per sharing process, so at most ~AEGIS_MAX_PROCESSES
+ *     (512) sharers — far below saturation.
+ *   - memfd MAP_SHARED is unbounded: vma_can_merge coalesces adjacent same-prot
+ *     VMA_SHARED entries, so ONE VMA can back an unbounded number of mmaps of
+ *     the same page (~65k mmaps = 256 MB of VA from any CAP_KIND_IPC holder).
+ * Saturation is therefore userspace-reachable and must be handled, not fatal:
+ * the guard returns -1 and every caller rolls back. (It used to panic_halt —
+ * the secfix M1 CVE-class DoS: a uint8_t counter overflowed at the 255th ref of
+ * a fork-without-exec bomb, and a GUI app's memfd mmaps halted the machine.)
  */
 int pmm_ref_page(uint64_t addr)
 {

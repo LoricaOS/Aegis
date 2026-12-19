@@ -47,8 +47,21 @@
  * ~2.9 KB of BSS (the PCB is inline, not just a pointer), so 64 -> 256 adds
  * ~0.55 MB BSS. This briefly overflowed the old 6 MB map; now that the BSS
  * ceiling is 8 MB (vmm maps pd_hi[0..3], window relocated to pd_hi[4]) it fits.
- * APPLIED 2026-06-15: 64 -> 256. */
-#define AEGIS_MAX_PROCESSES   256
+ * APPLIED 2026-06-15: 64 -> 256. 256 -> 512 (audit availability chain: 255
+ * fork-and-abandon zombies froze process-creation system-wide from zero caps;
+ * 512 doubles the bar, +~0.74 MB BSS, ~1.4 MB under the 8 MB ceiling). */
+#define AEGIS_MAX_PROCESSES   512
+
+/* AEGIS_MAX_CHILDREN_PER_PROC — per-parent child cap: the root-cause fix for
+ * the availability chain's process-table freeze. The global MAX_PROCESSES cap
+ * alone let ONE zero-cap process fill the entire table with its own
+ * fork-and-abandon zombies. Bounding any single process to a quarter of the
+ * table means freezing process creation system-wide now takes several
+ * coordinated processes (512/128 = 4), not one. Counts live AND zombie
+ * children (both hold a slot until reaped); a process's own threads are
+ * exempt (they share its tgid). Enforced in sys_fork/sys_clone, fail-closed
+ * EAGAIN. APPLIED 2026-06-15 (audit follow-up — the cap raise alone was tape). */
+#define AEGIS_MAX_CHILDREN_PER_PROC 128
 
 /* PROC_MAX_FDS (vfs.h): per-process fd table size. fd_table is kva-allocated
  * (NOT BSS); fd_table_alloc is size-agnostic. All fd use is linear scan / bounds
@@ -162,7 +175,8 @@
  *   - EXT2_FD_POOL (32), CACHE_SLOTS (16→64 is a cheap perf win but ext2 is the
  *     fragile subsystem — its own thread).
  *   - PTY_MAX_PAIRS (16), UDP_BINDINGS_MAX (16), MEMFD_MAX (48),
- *     EPOLL_MAX_INSTANCES (8), RAMFS_MAX_FILES (32), RAMFS_MAX_SIZE (4096/file).
+ *     RAMFS_MAX_FILES (32), RAMFS_MAX_SIZE (4096/file). (EPOLL_MAX_INSTANCES
+ *     moved off this list: 8 -> 64 APPLIED in the audit patch, see epoll.h.)
  *   - RAMFS_MAX_SIZE in particular breaks real /tmp use but bumping it changes
  *     the one-page-per-file invariant (ramfs.c) — a code change, not a #define.
  */

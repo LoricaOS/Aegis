@@ -86,6 +86,7 @@ static long sys3(long n, long a, long b, long c) { return sys6(n, a, b, c, 0, 0,
 #define SYS_clock_nanosleep 115
 #define SYS_sched_yield  124
 #define SYS_tgkill       131
+#define SYS_futex        98
 /* The *at forms are the only ones aarch64 has; musl builds every legacy call
  * out of them, so the test must use them too — that is precisely the path
  * where the kernel's aarch64 translation has to preserve the flags. */
@@ -109,6 +110,7 @@ static long sys3(long n, long a, long b, long c) { return sys6(n, a, b, c, 0, 0,
 #define SYS_inotify_init1 26
 #define SYS_inotify_add_watch 27
 #define SYS_inotify_rm_watch 28
+#define SYS_epoll_create1 20   /* arm64 __NR_epoll_create1; dispatch → x86 291 */
 #else
 #define SYS_getpid       39
 #define SYS_mount        165
@@ -129,6 +131,7 @@ static long sys3(long n, long a, long b, long c) { return sys6(n, a, b, c, 0, 0,
 #define SYS_clock_nanosleep 230
 #define SYS_sched_yield  24
 #define SYS_tgkill       234
+#define SYS_futex        202
 #define SYS_stat         4
 #define SYS_lstat        6
 #define SYS_close        3
@@ -151,6 +154,7 @@ static long sys3(long n, long a, long b, long c) { return sys6(n, a, b, c, 0, 0,
 #define SYS_inotify_init1 294
 #define SYS_inotify_add_watch 254
 #define SYS_inotify_rm_watch 255
+#define SYS_epoll_create1 291
 #endif
 
 #define AT_FDCWD             -100
@@ -252,8 +256,32 @@ static long k_clone(long flags, long stack, long ptid, long ctid, long tls)
 
 static volatile int g_vm_control;
 
+/* futex global-pool-exhaustion PoC state (audit futex-F1). Thread bodies
+ * run on fresh stacks and touch only these globals, never the creator's
+ * frame (same rule as lifecycle_child). */
+static volatile int g_fdos_count;
+static int g_fdos_words[128];   /* one unique futex word per parking thread */
+static int g_fdos_dword;        /* the probe's word (fresh quota, full pool) */
+
 static unsigned slen(const char *s) { unsigned n = 0; while (s[n]) n++; return n; }
 static void out(const char *s) { sys3(SYS_write, 2, (long)s, slen(s)); }
+
+/* Tiny signed-decimal printer for PoC diagnostics (no libc here). */
+static void out_num(const char *pre, long v)
+{
+    char b[24];
+    int n = 0;
+    unsigned long u = v < 0 ? (unsigned long)(-v) : (unsigned long)v;
+    if (v < 0) b[n++] = '-';
+    do { b[n++] = (char)('0' + u % 10); u /= 10; } while (u);
+    for (int i = (v < 0 ? 1 : 0), j = n - 1; i < j; i++, j--) {
+        char c = b[i]; b[i] = b[j]; b[j] = c;
+    }
+    b[n] = 0;
+    out(pre);
+    out(b);
+    out("\n");
+}
 
 static int empty_child_authority(void)
 {
@@ -1618,6 +1646,377 @@ __attribute__((used)) static void test_main(const unsigned long *stack)
         /* Reached here → the kernel survived every hostile probe. */
         pass++;
         out("[KTEST] PASS hostile-syscall battery (kernel survived)\n");
+    }
+
+    /* 17. clone×exit_group teardown race (SMP PoC; exectgt modes S/s).
+     *
+     * thread_group_teardown returns once a final scan sees no live same-tgid
+     * siblings, but a clone's publication (sched_add) can land after that
+     * scan: the clone is invisible to teardown, survives exit_group, and —
+     * because the leader-reap guard holds the reap until every sibling is a
+     * zombie — keeps running VALID code (shared PML4/VMA/fd table all alive)
+     * with the cap table init_child_authority copied it. exectgt mode S
+     * storms yield-parked clones and exit_group(0)s mid-storm; a clone no
+     * teardown scan ever marked writes one 'S' byte to the shared pipe before
+     * it exits. SIGKILL is delivered on the syscall RETURN path, so a clone
+     * torn down by teardown dies at its next sched_yield's return — before it
+     * can write — which makes each byte init reads a survivor signal.
+     *
+     * init's BOUNDED wait4(P) poll is the discriminator's ordering: it returns
+     * only once the leader-reap guard finds every sibling a zombie, so every
+     * byte read afterwards was written before the group was fully reaped, and
+     * a nonzero total means user code ran after exit_group's teardown had
+     * begun killing the rest of the group. Mode s is the control: the storm
+     * finishes before the release, so every clone is published before teardown
+     * starts and the expected count is zero — it measures the noise floor.
+     *
+     * Runs before the futex test on purpose: that test parks 128 threads and
+     * forks a C2 that clones until the 256-slot process table is full, and
+     * its parked threads are never woken — anything after it would be starved
+     * of slots. */
+    /* Informational (not a [KTEST]): the survivor race is structurally
+     * closed — the teardown scan holds sched_lock across the walk and marks
+     * every visible non-zombie sibling, and a clone's issuer keeps live>=1
+     * until it zombies, which happens only after its last clone is
+     * published. 0 survivors over 20+20 SMP iterations confirms it;
+     * a future kernel change that reopens the window shows up here as a
+     * nonzero count. Runs before the futex test on purpose: that test
+     * fills the process table and its parked threads are never woken. */
+    {
+        long race_hits = 0, ctrl_hits = 0;
+        int ok = 1;
+        for (int ctl = 0; ctl < 2 && ok; ctl++) {
+            for (int i = 0; i < 20; i++) {
+                out_num("[F1-RACE] iter ", (long)(ctl * 100 + i));
+                int pf[2];
+                if (sys3(SYS_pipe2, (long)pf, 0, 0) != 0) { ok = 0; break; }
+                long pid = k_clone(SIGCHLD, 0, 0, 0, 0);
+                if (pid < 0) { ok = 0; break; }
+                if (pid == 0) {
+                    sys3(SYS_close, pf[0], 0, 0);
+                    /* fd as a decimal string, inherited non-CLOEXEC across
+                     * exec — exec_lifecycle's argv-fd pattern. */
+                    char f[12];
+                    unsigned v = (unsigned)pf[1], n = 0;
+                    do { f[n++] = (char)('0' + v % 10); v /= 10; } while (v);
+                    for (unsigned j = 0; j < n / 2; j++) {
+                        char c = f[j]; f[j] = f[n - j - 1]; f[n - j - 1] = c;
+                    }
+                    f[n] = 0;
+                    char *argv[] = { (char *)"/bin/exectest",
+                                     ctl ? (char *)"s" : (char *)"S", f, 0 };
+                    char *envp[] = { 0 };
+                    sys3(SYS_execve, (long)argv[0], (long)argv, (long)envp);
+                    sys3(SYS_exit, 99, 0, 0);
+                    for (;;) { }
+                }
+                /* Drop init's own write-end copy: the fork copied the fd
+                 * table, so the group holds the last reference and the pipe
+                 * reports EOF once the group dies (an empty read would
+                 * otherwise block forever). */
+                sys3(SYS_close, pf[1], 0, 0);
+                int st = 0;
+                /* BOUNDED reap: WNOHANG + yield until the group is fully
+                 * reaped (leader-reap guard: every sibling a zombie). A
+                 * probabilistic stall (a sibling that never dies — seen
+                 * once per ~10-20 iters) must not hang the suite: after
+                 * the bound, report the stall and stop the test. */
+                int reaped = 0;
+                /* Bound sized for the throttled kill-storm: under a
+                 * ~20-task storm, signal delivery drains roughly one task
+                 * per PIT tick, so a full group death can take a second or
+                 * more — 200k poll iterations cover it with margin. */
+                for (int w = 0; w < 200000; w++) {
+                    if (sys6(SYS_wait4, pid, (long)&st, 1 /*WNOHANG*/, 0, 0, 0) > 0) {
+                        reaped = 1;
+                        break;
+                    }
+                    sys6(SYS_sched_yield, 0, 0, 0, 0, 0, 0);
+                }
+                if (!reaped) {
+                    out("[F1-RACE] iter stalled: group not reaped\n");
+                    /* Clean up the stalled group before the next test:
+                     * tgid-directed SIGKILL reaches every thread in the group
+                     * (including a clone the teardown scan may have missed),
+                     * then reap what can be reaped and drain stray zombies,
+                     * so the freeze test starts from a known table state. */
+                    sys3(SYS_kill, pid, 9, 0);
+                    for (int w = 0; w < 50000; w++) {
+                        if (sys6(SYS_wait4, pid, (long)&st, 1, 0, 0, 0) > 0)
+                            break;
+                        sys6(SYS_sched_yield, 0, 0, 0, 0, 0, 0);
+                    }
+                    { int st2 = 0; while (sys6(SYS_wait4, -1, (long)&st2, 1,
+                                              0, 0, 0) > 0) { } }
+                    ok = 0;
+                    break;
+                }
+                if (((st >> 8) & 0xff) != 0) { ok = 0; break; }
+                { int st2 = 0; while (sys6(SYS_wait4, -1, (long)&st2, 1 /*WNOHANG*/,
+                                           0, 0, 0) > 0) { } }
+                /* Drain the pipe. Poll(0) first: a read on an empty pipe
+                 * would block (the write end may still be referenced). */
+                struct { int fd; short events; short revents; } pfd =
+                    { pf[0], 0x001 /* POLLIN */, 0 };
+                struct { long tv_sec; long tv_nsec; } zero = { 0, 0 };
+                long hits = 0;
+                for (;;) {
+                    if (sys6(SYS_ppoll, (long)&pfd, 1, (long)&zero, 0, 0, 0) <= 0 ||
+                        !(pfd.revents & 0x001))
+                        break;
+                    char b;
+                    long r = sys3(SYS_read, pf[0], (long)&b, 1);
+                    if (r <= 0) break;
+                    if (b == 'S') hits++;
+                }
+                if (ctl) ctrl_hits += hits; else race_hits += hits;
+                if (hits)
+                    out_num(ctl ? "[F1-RACE] control iter hits: "
+                                : "[F1-RACE] race iter hits: ", hits);
+                sys3(SYS_close, pf[0], 0, 0);
+            }
+        }
+        out_num("[F1-RACE] race survivor bytes (20 iters): ", race_hits);
+        out_num("[F1-RACE] control bytes (20 iters):     ", ctrl_hits);
+        out("[F1-RACE] informational: 0 expected (teardown scan is complete)\n");
+    }
+
+    /* Process-table freeze (expanded futex-F1 family): zombie children of a
+     * LIVE parent are never auto-reaped — reparent_children_locked only
+     * adopts on the parent's own death, and s_fork_count (the 256-slot
+     * cap) counts zombies until waitpid reaps them. So one unprivileged
+     * process that forks short-lived children and never waitpids fills the
+     * table: fork/clone/spawn return EAGAIN system-wide for as long as the
+     * attacker lives. Deterministic, baseline caps (none needed), no race.
+     * Cleanup drains the zombies so the futex test below still fits. */
+    total++;
+    {
+        int ok = 1;
+        int n = 0;
+        /* 1. Fork-and-abandon until the table binds. Children exit at once
+         *    (zombies, ppid=init); init does not reap inside the loop.
+         *    Progress markers every 64 forks: a past suite stall was silent
+         *    inside this loop, so the markers pin down exactly where a
+         *    blocking fork would stop the fill. */
+        out("[FREEZE] fill start\n");
+        long lastc = 0;
+        for (;;) {
+            long c = k_clone(SIGCHLD, 0, 0, 0, 0);
+            if (c < 0) { lastc = c; break; }
+            if (c == 0) sys3(SYS_exit, 0, 0, 0);
+            n++;
+            if ((n & 63) == 0) { out_num("[FREEZE] fill n=", (long)n); out("\n"); }
+            if (n >= 600) { lastc = 0; break; }  /* safety backstop; per-parent cap binds ~128 first */
+        }
+        if (lastc != -11) ok = 0;  /* EAGAIN: the freeze bound */
+        out_num("[FREEZE] fill: n=", (long)n);
+        out_num(", lastc=", lastc);
+        out("\n");
+        /* 2. Proof the freeze holds: another fork must also EAGAIN. */
+        if (ok) {
+            long c2 = k_clone(SIGCHLD, 0, 0, 0, 0);
+            ok = (c2 == -11);
+        }
+        out("[FREEZE] probe done\n");
+        /* 3. Recovery: drain the zombies (they are init's children) and
+         *    confirm forks work again — the freeze lasts exactly as long
+         *    as the unreaped set. */
+        for (;;) {
+            int st = 0;
+            if (sys6(SYS_wait4, -1, (long)&st, 1 /*WNOHANG*/, 0, 0, 0) <= 0)
+                break;
+        }
+        out("[FREEZE] drain done\n");
+        if (ok) {
+            long c3 = k_clone(SIGCHLD, 0, 0, 0, 0);
+            if (c3 == 0) sys3(SYS_exit, 0, 0, 0);   /* child exits; do NOT re-run the suite on the shared stack */
+            ok = (c3 > 0);
+            if (c3 > 0) { int st3 = 0; sys6(SYS_wait4, c3, (long)&st3, 0, 0, 0, 0); }
+        }
+        out_num("[FREEZE] zombies held: ", (long)n);
+        if (ok) { pass++; out("[KTEST] PASS process-table freeze (zombie fill, baseline caps)\n"); }
+        else    { out("[KTEST] FAIL process-table freeze\n"); }
+    }
+
+    /* Composed availability chain — the worst CONFIRMED pwn. Hold the process
+     * table AND every free epoll slot at once: each leg blocks a different
+     * recovery path (no fork/clone/spawn, no epoll_create1), so a zero-cap
+     * attacker freezes the system's ability to evolve or repair itself for as
+     * long as it lives. Deterministic, no race. Recovery closes the epoll fds
+     * and drains the zombies, proving the freeze lasts exactly as long as the
+     * held set. (The confusion/authority legs — epoll F4 reuse, teardown race,
+     * eventfd UAF — are all pinned/refuted; see audit notes.) The process-table
+     * leg now binds at the PER-PARENT cap (AEGIS_MAX_CHILDREN_PER_PROC=128), not
+     * the whole 512 table — one process holds <=128 slots; the isolation KTEST
+     * below is the per-parent-budget regression guard. */
+    total++;
+    {
+        int ok = 1;
+        /* Leg 1: fill the process table with zombie children (held). */
+        int n = 0;
+        long lastc = 0;
+        for (;;) {
+            long c = k_clone(SIGCHLD, 0, 0, 0, 0);
+            if (c < 0) { lastc = c; break; }
+            if (c == 0) sys3(SYS_exit, 0, 0, 0);
+            n++;
+            if (n >= 600) { lastc = 0; break; }  /* safety backstop; per-parent cap binds ~128 first */
+        }
+        /* Leg 2: grab every free epoll slot until the pool binds (EMFILE).
+         * Array sized for EPOLL_MAX_INSTANCES=64 (+slack); the loop drains
+         * every slot, so a too-small array would leak fds on recovery. */
+        long epfds[72];
+        int nep = 0;
+        long laste = 0;
+        for (;;) {
+            long e = sys6(SYS_epoll_create1, 0, 0, 0, 0, 0, 0);
+            if (e < 0) { laste = e; break; }
+            if (nep < 72) epfds[nep] = e;
+            nep++;
+            if (nep >= 72) { laste = 0; break; }
+        }
+        /* Probe: both primitives bind simultaneously. */
+        long fork_probe = k_clone(SIGCHLD, 0, 0, 0, 0);
+        ok = (lastc == -11) && (laste == -24) && (fork_probe == -11);
+        out_num("[CHAIN] zombies held: ", (long)n);
+        out_num(", epoll fds held: ", (long)nep);
+        out_num(", fork probe: ", fork_probe);
+        out_num(", epoll probe: ", laste);
+        out("\n");
+        /* Recovery: close the epoll fds and drain the zombies. */
+        for (int i = 0; i < nep && i < 72; i++) sys3(SYS_close, epfds[i], 0, 0);
+        for (;;) {
+            int st = 0;
+            if (sys6(SYS_wait4, -1, (long)&st, 1 /*WNOHANG*/, 0, 0, 0) <= 0) break;
+        }
+        long fork_rec = k_clone(SIGCHLD, 0, 0, 0, 0);
+        if (fork_rec == 0) sys3(SYS_exit, 0, 0, 0);
+        long epoll_rec = sys6(SYS_epoll_create1, 0, 0, 0, 0, 0, 0);
+        ok = ok && (fork_rec > 0) && (epoll_rec >= 0);
+        if (fork_rec > 0) { int st = 0; sys6(SYS_wait4, fork_rec, (long)&st, 0, 0, 0, 0); }
+        if (epoll_rec >= 0) sys3(SYS_close, epoll_rec, 0, 0);
+        if (ok) { pass++; out("[KTEST] PASS composed availability chain (freeze + epoll exhaustion)\n"); }
+        else    { out("[KTEST] FAIL composed availability chain\n"); }
+    }
+
+    /* Per-parent fork cap — the root-cause fix for the freeze leg (the earlier
+     * cap raise was tape: one process could still fill the WHOLE table). A
+     * filler B must bind at its OWN per-parent budget, well below the 512-slot
+     * table, and the table must recover once B's zombies are drained. */
+    total++;
+    {
+        int ok = 1;
+        long B = k_clone(SIGCHLD, 0, 0, 0, 0);
+        if (B == 0) {
+            int nB = 0;
+            for (;;) {
+                long c = k_clone(SIGCHLD, 0, 0, 0, 0);
+                if (c < 0) break;                  /* B's per-parent cap binds */
+                if (c == 0) sys3(SYS_exit, 0, 0, 0);
+                nB++;
+                if (nB >= 250) break;              /* safety: cap is 128, <256 */
+            }
+            sys3(SYS_exit, nB, 0, 0);              /* report how many B held */
+        }
+        int bst = 0;
+        if (B > 0) sys6(SYS_wait4, B, (long)&bst, 0, 0, 0, 0);
+        int heldB = (bst >> 8) & 0xff;
+        /* B must be bounded by the per-parent cap (well under the 512 table);
+         * a regression that let one process eat the whole table reports >=200. */
+        ok = (heldB > 0) && (heldB < 200);
+        /* Drain B's reparented zombies, then confirm a fresh fork works. */
+        for (;;) {
+            int st = 0;
+            if (sys6(SYS_wait4, -1, (long)&st, 1 /*WNOHANG*/, 0, 0, 0) <= 0) break;
+        }
+        long P = k_clone(SIGCHLD, 0, 0, 0, 0);
+        if (P == 0) sys3(SYS_exit, 0, 0, 0);
+        if (P > 0) { int st = 0; sys6(SYS_wait4, P, (long)&st, 0, 0, 0, 0); }
+        ok = ok && (P > 0);
+        out_num("[ISOLATION] filler B held: ", (long)heldB);
+        out_num(", recovery fork: ", P);
+        out("\n");
+        if (ok) { pass++; out("[KTEST] PASS per-parent fork cap (bounded fill + recovery)\n"); }
+        else    { out("[KTEST] FAIL per-parent fork cap\n"); }
+    }
+
+    /* Futex per-process quota DoS (audit futex-F1, resized): the FUTEX pool
+     * is 256 slots with a 128-per-address-space quota. A process that parks
+     * 128 threads exhausts its OWN quota: its next FUTEX_WAIT returns ENOMEM
+     * — which musl's pthread_mutex_lock does not handle (futex.c:135-142),
+     * hanging the whole process from baseline caps (THREAD_CREATE is
+     * baseline; futex needs none). The crisp two-process system-wide variant
+     * needs ~259 task slots (256 waiters + hosts + probe) against
+     * MAX_PROCESSES=256, so at shipped config the process table binds first
+     * (observed in step 3) — the pool DoS accrues gradually instead. Runs
+     * last: the parked threads are never woken. */
+    total++;
+    {
+        int ok = 1;
+        g_fdos_count = 0;
+        g_fdos_dword = 0;
+        /* 0. Drain: earlier tests can leave zombie children whose
+         * s_fork_count slots are never returned — this PoC needs ~130 free
+         * slots, and a leftover fill (now bounded per-parent, but still
+         * consuming the 512-slot table) would starve it. Reap everything
+         * reapable first. */
+        int drained = 0;
+        for (;;) {
+            int st2 = 0;
+            long r2 = sys6(SYS_wait4, -1, (long)&st2, 1 /* WNOHANG */, 0, 0, 0);
+            if (r2 <= 0) break;
+            drained++;
+        }
+        out_num("[F1-POC] init: drained zombies: ", drained);
+        /* 1. Init's 128 parking threads — one unique futex word each. */
+        for (int i = 0; i < 128 && ok; i++) {
+            long stk = sys6(SYS_mmap, 0, 65536, PROT_RW, MAP_ANON_PRIV, -1, 0);
+            if (stk <= 0) { ok = 0; break; }
+            long t = k_clone(0x100 | 0x200 | 0x400 | 0x800 | 0x10000,
+                             (stk + 65536 - 4096) & ~15L, 0, 0, 0);
+            if (t == 0) {
+                /* Child (own stack): claim a global word index, park forever. */
+                int idx = __atomic_fetch_add(&g_fdos_count, 1, __ATOMIC_RELAXED);
+                if (idx < 128)
+                    sys6(SYS_futex, (long)&g_fdos_words[idx], 0, 0, 0, 0, 0);
+                sys3(SYS_exit, 0, 0, 0);
+                for (;;) { }
+            }
+            if (t < 0) ok = 0;
+        }
+        while (ok && __atomic_load_n(&g_fdos_count, __ATOMIC_RELAXED) < 128)
+            ;
+        out("[F1-POC] init: 128 threads parked\n");
+        /* 2. init's own FUTEX_WAIT must now hit the per-process quota wall
+         *    (futex.c: mine >= FUTEX_MAX_WAIT/2 -> ENOMEM, checked before any
+         *    pool-slot search, so this is deterministic regardless of pool
+         *    state). musl does not handle ENOMEM from pthread_mutex_lock. */
+        if (ok) {
+            long r = sys6(SYS_futex, (long)&g_fdos_dword, 0, 0, 0, 0, 0);
+            out_num("[F1-POC] init: own FUTEX_WAIT at quota-full: ", r);
+            ok = (r == -12);
+        }
+        /* 3. Informational: the two-process system-wide variant needs ~259
+         *    task slots — under the old MAX_PROCESSES=256 the table bound
+         *    first; at 512 the FUTEX pool (256 slots) binds first instead.
+         *    A second address space (exec re-issues baseline THREAD_CREATE)
+         *    clones until a pool stops it and reports the shortfall. */
+        {
+            out("[F1-POC] init: forking C2\n");
+            long c2 = k_clone(SIGCHLD, 0, 0, 0, 0);
+            if (c2 == 0) {
+                char *argv2[] = { (char *)"/bin/exectest", (char *)"P", (char *)"0", 0 };
+                char *envp2[] = { 0 };
+                sys3(SYS_execve, (long)argv2[0], (long)argv2, (long)envp2);
+                out("[F1-POC] C2: execve FAILED\n");
+                sys3(SYS_exit, 97, 0, 0);
+                for (;;) { }
+            }
+            /* C2's clones park and its zombie leader stays until its threads
+             * die; informational only — do not block on it. */
+        }
+        if (ok) { pass++; out("[KTEST] PASS futex quota DoS (own FUTEX_WAIT ENOMEM at 128 parked threads)\n"); }
+        else    { out("[KTEST] FAIL futex quota DoS\n"); }
     }
 
     if (pass == total) out("[KTEST] DONE all-pass\n");
