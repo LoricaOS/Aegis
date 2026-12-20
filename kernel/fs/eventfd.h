@@ -16,7 +16,7 @@
 typedef struct {
     uint64_t   count;
     uint32_t   flags;          /* EFD_SEMAPHORE (other bits ignored here) */
-    refcount_t refs;           /* open fd count; freed when it hits 0 */
+    refcount_t refs;           /* open fds + in-flight ops; freed at 0 */
     spinlock_t lock;
     waitq_t    read_waiters;   /* blocked readers and readiness pollers */
     waitq_t    write_waiters;  /* writer wait queue */
