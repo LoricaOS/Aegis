@@ -39,6 +39,15 @@ const vfs_ops_t g_eventfd_ops = {
  * read — drain the counter into the 8-byte buffer. buf is a KERNEL buffer
  * (sys_read's kbuf). Blocks while count==0 unless the fd is O_NONBLOCK
  * (per-task read_nonblock flag), in which case it returns -EAGAIN.
+ *
+ * The pin brackets the whole call, including the wait below. eventfd_t is
+ * kva_alloc_pages(1)/kva_free_pages(1) like pipe_t, and the blocking park
+ * links a stack entry into &e->read_waiters; a CLONE_FILES sibling closing
+ * the last fd would otherwise drop refs to 0 and free the page under the
+ * parked task — the waitq_remove on wake then writes through freed memory
+ * (ring-0 UAF from baseline caps). The refcount is an atomic inc/dec, so the
+ * lockless fast path is one fetch_add + one fetch_sub; the same pair
+ * brackets pipe_read_fn and the sock_vfs_read pin.
  */
 static int
 eventfd_read_fn(void *priv, void *buf, uint64_t off, uint64_t len)
@@ -48,18 +57,24 @@ eventfd_read_fn(void *priv, void *buf, uint64_t off, uint64_t len)
     if (len < 8)
         return -EINVAL;
 
+    /* Pin: one extra reference held for the whole call (the pipe_read_fn /
+     * sock_vfs_read pattern). eventfd_dup_fn is the refcount inc, so the pin
+     * rides the existing .dup machinery instead of touching refs directly;
+     * every exit below pairs with the matching eventfd_close_fn. */
+    eventfd_dup_fn(priv);
+
     for (;;) {
         irqflags_t fl = spin_lock_irqsave(&e->lock);
         if (e->count == 0) {
             spin_unlock_irqrestore(&e->lock, fl);
             if (sched_current()->read_nonblock)
-                return -EAGAIN;
+                return (eventfd_close_fn(priv), -EAGAIN);
             wait_event(&e->read_waiters, e->count > 0);
             /* Killed while parked: wait_event broke out without the condition
              * (see wait_event.h) — return so the kill is delivered instead of
-             * spinning in kernel mode. */
+             * spinning in kernel mode. The pin is still held, so e stays live. */
             if (signal_fatal_pending())
-                return -EINTR;
+                return (eventfd_close_fn(priv), -EINTR);
             continue;
         }
         uint64_t val;
@@ -75,7 +90,7 @@ eventfd_read_fn(void *priv, void *buf, uint64_t off, uint64_t len)
         __builtin_memcpy(buf, &val, 8);
         /* Draining freed counter space — wake writers + POLLOUT pollers. */
         waitq_wake_all(&e->write_waiters);
-        return 8;
+        return (eventfd_close_fn(priv), 8);
     }
 }
 
@@ -150,7 +165,13 @@ eventfd_close_fn(void *priv)
 static void
 eventfd_dup_fn(void *priv)
 {
-    refcount_inc(&((eventfd_t *)priv)->refs);
+    /* Plain inc under the object lock: every caller (fd_table_copy, fork,
+     * fd_table_pin, and the read pin above) holds a reference for the whole
+     * inc, so the object cannot be at zero — no refcount_inc_not_zero needed. */
+    eventfd_t *e = (eventfd_t *)priv;
+    irqflags_t fl = spin_lock_irqsave(&e->lock);
+    refcount_inc(&e->refs);
+    spin_unlock_irqrestore(&e->lock, fl);
 }
 
 static int
@@ -193,7 +214,13 @@ sys_eventfd2(uint64_t initval, uint64_t flags)
         .priv = e,
         .offset = 0,
         .size = 0,
-        .flags = (uint32_t)flags & (VFS_O_NONBLOCK | VFS_FD_CLOEXEC),
+        /* VFS_O_RDWR is part of the slot, not part of the eventfd flags: the
+         * object is read+write by construction, and without the ACCMODE bits
+         * sys_write's `(flags & VFS_O_ACCMODE) == VFS_O_RDONLY` guard (RDONLY
+         * is 0) rejected EVERY eventfd write with EBADF. Every other dual-mode
+         * object (memfd, sockets, pty) installs VFS_O_RDWR the same way. */
+        .flags = VFS_O_RDWR |
+                 ((uint32_t)flags & (VFS_O_NONBLOCK | VFS_FD_CLOEXEC)),
         .kflags = 0,
     };
     irqflags_t fl = spin_lock_irqsave(&proc->fd_table->lock);

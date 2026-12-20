@@ -111,6 +111,8 @@ static long sys3(long n, long a, long b, long c) { return sys6(n, a, b, c, 0, 0,
 #define SYS_inotify_init1 26
 #define SYS_inotify_add_watch 27
 #define SYS_inotify_rm_watch 28
+#define SYS_eventfd2     284   /* arm64 eventfd2; dispatch → x86 290 */
+#define SYS_dup          23    /* arm64 dup; dispatch → x86 32 */
 #else
 #define SYS_getpid       39
 #define SYS_mount        165
@@ -154,6 +156,8 @@ static long sys3(long n, long a, long b, long c) { return sys6(n, a, b, c, 0, 0,
 #define SYS_inotify_init1 294
 #define SYS_inotify_add_watch 254
 #define SYS_inotify_rm_watch 255
+#define SYS_eventfd2     290
+#define SYS_dup          32
 #endif
 
 #define AT_FDCWD             -100
@@ -250,6 +254,15 @@ static long k_clone(long flags, long stack, long ptid, long ctid, long tls)
 }
 
 static volatile int g_vm_control;
+
+/* eventfd close-under-parked-reader regression state. New-stack thread bodies
+ * touch only these globals, never the creator's frame. */
+static long      g_efd_uaf_fd;      /* the eventfd under test (shared) */
+static char      g_efd_uaf_buf[64]; /* scratch for the parked readers */
+static volatile long g_efd_uaf_parked;   /* bumped by each reader on entry */
+static volatile long g_efd_uaf_done;     /* bumped by each reader on exit */
+static volatile long g_efd_uaf_result;   /* last reader's read() result */
+static volatile long g_efd_uaf_wr;       /* parent: wake-write result */
 
 static unsigned slen(const char *s) { unsigned n = 0; while (s[n]) n++; return n; }
 static void out(const char *s) { sys3(SYS_write, 2, (long)s, slen(s)); }
@@ -1777,6 +1790,98 @@ __attribute__((used)) static void test_main(const unsigned long *stack)
         out_num("[ISOLATION] recovery fork: ", P);
         if (ok) { pass++; out("[KTEST] PASS per-parent fork cap (bounded fill + recovery)\n"); }
         else    { out("[KTEST] FAIL per-parent fork cap\n"); }
+    }
+
+    /* eventfd close-under-parked-reader UAF (audit follow-up). Two threads
+     * share one fd table (CLONE_FILES): the reader dup's its OWN slot onto the
+     * shared eventfd and parks in a blocking read() of the empty counter; the
+     * parent then closes its original slot under the parked reader. Without a
+     * reference held across the park (the pin inside eventfd_read_fn — the
+     * pipe_read_fn / sock_vfs_read pattern), a close that drops the last
+     * fd-side reference kva_free_pages's the page while the reader's
+     * kernel-stack waitq entry is still linked into &e->read_waiters, and the
+     * waitq_remove on wake writes through freed memory (ring 0 from baseline
+     * caps: THREAD_CREATE is baseline, no other cap needed). Regression shape:
+     * the reader's dup lands BEFORE it bumps "parked", so the parent's close
+     * can never race the reader's slot lookup; the parent then deposits the
+     * wake value through its own dup slot and asserts read==8, write==8, and
+     * that the kernel survived. A regression shows up as a panic/hang (the old
+     * behaviour deserved no clean FAIL). The test also pins the fd's access
+     * mode: without VFS_O_RDWR on the slot, sys_write's ACCMODE guard rejects
+     * EVERY eventfd write with EBADF (this test caught that one as a clean
+     * FAIL). */
+    total++;
+    {
+        int ok = 1;
+        long efd = sys3(SYS_eventfd2, 0, 0, 0);   /* blocking mode, count==0 */
+        if (efd < 0) ok = 0;
+        /* A second slot for the WAKE write: the fd table is shared, so the
+         * parent needs a live fd to deposit the wake value while the reader's
+         * slot is the one being closed — the fd-side counterpart of the
+         * object-side lifetime the read pin protects. */
+        long wakefd = sys3(SYS_dup, efd, 0, 0);
+        if (wakefd < 0) ok = 0;
+        if (ok) {
+            g_efd_uaf_fd     = efd;
+            g_efd_uaf_parked = 0;
+            g_efd_uaf_done   = 0;
+            g_efd_uaf_result = 0;
+            /* Reader: block on the empty eventfd until the signal lands. */
+            long stk = sys6(SYS_mmap, 0, 65536, PROT_RW, MAP_ANON_PRIV, -1, 0);
+            if (stk <= 0) ok = 0;
+            if (ok) {
+                long t = k_clone(0x100 /*VM*/ | 0x400 /*FILES*/ |
+                                 0x800 /*SIGHAND*/ | 0x10000 /*THREAD*/,
+                                 (stk + 65536 - 4096) & ~15L, 0, 0, 0);
+                if (t == 0) {
+                    /* Reader body (own stack): claim a slot FIRST, so the
+                     * parent's close of the original can never race the slot
+                     * lookup; then bump parked, block in read(), record the
+                     * result, drop the slot, bump done, exit. */
+                    long myfd = sys3(SYS_dup, g_efd_uaf_fd, 0, 0);
+                    if (myfd < 0) { sys3(SYS_exit, 98, 0, 0); for (;;) { } }
+                    __atomic_fetch_add(&g_efd_uaf_parked, 1, __ATOMIC_SEQ_CST);
+                    g_efd_uaf_result =
+                        sys6(SYS_read, myfd, (long)g_efd_uaf_buf, 8, 0, 0, 0);
+                    sys3(SYS_close, myfd, 0, 0);
+                    __atomic_fetch_add(&g_efd_uaf_done, 1, __ATOMIC_SEQ_CST);
+                    sys3(SYS_exit, 0, 0, 0);
+                    for (;;) { }
+                }
+                if (t < 0) ok = 0;
+            }
+            /* Let the reader reach its park (a bound, not a hang). */
+            {
+                long spins = 0;
+                while (ok && !__atomic_load_n(&g_efd_uaf_parked, __ATOMIC_SEQ_CST)) {
+                    if (++spins > 200000000L) { ok = 0; break; }
+                    sys3(SYS_sched_yield, 0, 0, 0);
+                }
+            }
+            /* Closer: drop the parent's original slot while the reader is
+             * parked. The reader's park — its kernel-stack waitq entry linked
+             * into &e->read_waiters — must survive this close; that lifetime
+             * is what the read_fn pin guarantees independently of any fd. */
+            sys3(SYS_close, efd, 0, 0);
+            /* Wake: deposit the signal the parked read is waiting for, through
+             * the dup slot. Returns 8 on the fixed kernel; a slot that lost
+             * its object would surface as EBADF here. */
+            unsigned long w = 1;
+            g_efd_uaf_wr = sys6(SYS_write, wakefd, (long)&w, 8, 0, 0, 0);
+            /* Drain: wait for the reader to unwind and exit. */
+            {
+                long spins = 0;
+                while (ok && !__atomic_load_n(&g_efd_uaf_done, __ATOMIC_SEQ_CST)) {
+                    if (++spins > 200000000L) { ok = 0; break; }  /* wedged */
+                }
+            }
+            ok = ok && (g_efd_uaf_wr == 8) && (g_efd_uaf_result == 8);
+            sys3(SYS_close, wakefd, 0, 0);
+        }
+        out_num("[EFD-UAF] wake-write result: ", g_efd_uaf_wr);
+        out_num("[EFD-UAF] read result: ", g_efd_uaf_result);
+        if (ok) { pass++; out("[KTEST] PASS eventfd close-under-parked-reader (pin held)\n"); }
+        else    { out("[KTEST] FAIL eventfd close-under-parked-reader\n"); }
     }
 
     if (pass == total) out("[KTEST] DONE all-pass\n");
