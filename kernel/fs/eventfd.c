@@ -77,6 +77,7 @@ eventfd_read_fn(void *priv, void *buf, uint64_t off, uint64_t len)
                 return (eventfd_close_fn(priv), -EINTR);
             continue;
         }
+        int was_full = e->count == EFD_VALMAX;
         uint64_t val;
         if (e->flags & EFD_SEMAPHORE) {
             val = 1;
@@ -88,8 +89,11 @@ eventfd_read_fn(void *priv, void *buf, uint64_t off, uint64_t len)
         spin_unlock_irqrestore(&e->lock, fl);
 
         __builtin_memcpy(buf, &val, 8);
-        /* Draining freed counter space — wake writers + POLLOUT pollers. */
+        /* Every read frees space for writers. A full counter becoming writable
+         * also wakes POLLOUT pollers on the shared readiness queue. */
         waitq_wake_all(&e->write_waiters);
+        if (was_full)
+            waitq_wake_all(&e->read_waiters);
         return (eventfd_close_fn(priv), 8);
     }
 }
@@ -149,8 +153,12 @@ eventfd_read_get_waitq_fn(void *priv)
 {
     /* One queue is enough for poll registration: any state change (a write
      * makes it readable, a read makes it writable) wakes read_waiters. Writers
-     * also wake read_waiters; readers wake write_waiters. sys_poll registers on
-     * this one; the producer paths wake both queues so nothing is missed. */
+     * also wake read_waiters; readers wake write_waiters — AND a read that
+     * drains a FULL counter also wakes read_waiters, because a POLLOUT poller
+     * is registered on this same queue and a draining read is exactly the
+     * transition that makes the fd writable (lost-wakeup: without that wake a
+     * blocking epoll_wait(-1) POLLOUT waiter never wakes — epoll registers the
+     * 100 Hz timer only when a deadline is set). */
     return &((eventfd_t *)priv)->read_waiters;
 }
 

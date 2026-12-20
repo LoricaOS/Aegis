@@ -8,7 +8,11 @@
 #include "../lib/refcount.h"
 #include <stdint.h>
 
-#define EPOLL_MAX_INSTANCES  8
+/* Audit availability chain: 8 global instances with no per-process accounting
+ * let one zero-cap process hold every slot (epoll_create1 -> EMFILE
+ * system-wide). 64 raises the bar; each instance is ~1 KB BSS (watches[64]),
+ * so 8 -> 64 is ~56 KB — negligible under the 8 MB ceiling. */
+#define EPOLL_MAX_INSTANCES  64
 #define EPOLL_MAX_WATCHES    64
 #define EPOLL_NONE           0xFFFFFFFFU
 

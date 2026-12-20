@@ -27,7 +27,7 @@ AUTOCONF_H   := $(BUILD)/generated/autoconf.h
 AUTOCONF_MK  := $(BUILD)/auto.conf
 export KCONFIG_CONFIG := .config
 # Don't drag in config generation for clean/menuconfig/defconfig goals.
-ifeq ($(filter clean distclean %config test-wpa2-crypto test-cryptroot-crypto,$(MAKECMDGOALS)),)
+ifeq ($(filter clean distclean %config test-wpa2-crypto test-cryptroot-crypto test-eventfd-poll,$(MAKECMDGOALS)),)
 -include $(AUTOCONF_MK)
 endif
 
@@ -632,6 +632,15 @@ $(BUILD)/cryptroot-crypto-test: test/cryptroot_crypto_test.c kernel/fs/cryptroot
 .PHONY: test-cryptroot-crypto
 test-cryptroot-crypto: $(BUILD)/cryptroot-crypto-test
 	$<
+
+.PHONY: test-eventfd-poll
+test-eventfd-poll:
+	@mkdir -p $(BUILD)
+	$(HOSTCC) -std=c11 -O2 -Wall -Wextra -Werror \
+	    -Ikernel/arch/x86_64 -Ikernel/core -Ikernel/mm -Ikernel/proc \
+	    -Ikernel/cap -Ikernel/sched -Ikernel/signal -Ikernel/fs \
+	    test/eventfd_poll_test.c -o $(BUILD)/eventfd-poll-test
+	$(BUILD)/eventfd-poll-test
 
 # Full userspace in a microVM: build the microvm tier (PVH, no PCI/ACPI,
 # virtio-mmio) and a test rootfs, then boot it in QEMU's `microvm` machine with
