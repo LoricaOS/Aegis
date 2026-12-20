@@ -47,8 +47,10 @@
  * ~2.9 KB of BSS (the PCB is inline, not just a pointer), so 64 -> 256 adds
  * ~0.55 MB BSS. This briefly overflowed the old 6 MB map; now that the BSS
  * ceiling is 8 MB (vmm maps pd_hi[0..3], window relocated to pd_hi[4]) it fits.
- * APPLIED 2026-06-15: 64 -> 256. */
-#define AEGIS_MAX_PROCESSES   256
+ * APPLIED 2026-06-15: 64 -> 256. 256 -> 512 (audit availability chain: 255
+ * fork-and-abandon zombies froze process-creation system-wide from zero caps;
+ * 512 doubles the bar, +~0.74 MB BSS, ~1.4 MB under the 8 MB ceiling). */
+#define AEGIS_MAX_PROCESSES   512
 
 /* AEGIS_MAX_CHILDREN_PER_PROC — per-parent child cap: the root-cause fix for
  * the fork-freeze availability bug. The global MAX_PROCESSES cap alone let ONE
@@ -57,7 +59,10 @@
  * system-wide now takes two coordinated processes, not one. Counts live AND
  * zombie children (both hold a slot until reaped); a process's own threads are
  * exempt (they share its tgid). Enforced in sys_fork/sys_clone, fail-closed
- * EAGAIN. */
+ * EAGAIN. APPLIED 2026-06-15 (audit follow-up — the cap raise alone was tape).
+ * With MAX_PROCESSES=512 one process holds <=128 slots, so freezing process
+ * creation system-wide takes several coordinated processes (512/128 = 4), not
+ * the two 256-slot slots allowed. */
 #define AEGIS_MAX_CHILDREN_PER_PROC 128
 
 /* PROC_MAX_FDS (vfs.h): per-process fd table size. fd_table is kva-allocated
