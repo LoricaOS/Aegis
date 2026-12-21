@@ -27,6 +27,7 @@
 #include "spinlock.h"
 #include "waitq.h"
 #include "wait_event.h"
+#include "../include/aegis_errno.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -457,14 +458,14 @@ hda_free_locked(void)
     return inflight < s_buf_bytes ? s_buf_bytes - inflight : 0;
 }
 
-/* wait_event condition (does its own locking). */
+/* A failed sink must wake blocked writers so they can return an error. */
 static int
-hda_has_space(void)
+hda_write_ready(void)
 {
     irqflags_t f = spin_lock_irqsave(&s_lock);
-    uint64_t free = hda_free_locked();
+    int ready = s_dead || hda_free_locked() > 0;
     spin_unlock_irqrestore(&s_lock, f);
-    return free > 0;
+    return ready;
 }
 
 /* Program the BDL over the WHOLE ring and run the stream continuously. LPIB is
@@ -504,14 +505,13 @@ hda_start_stream(void)
 
 /* Append PCM (48 kHz/16-bit/stereo) to the streaming ring. Blocks when the ring
  * is full until the DMA drains space (a track of any length streams through).
- * The first write of a session resets the ring; close() lets it drain. Returns
- * len on success; a partial/negative on EINTR. A sink that never drains (no
- * working hw) is detected once (s_dead) and thereafter consumes-and-drops so a
- * writer can never hang. Called from sys_write with a kernel staging buffer. */
+ * The first write of a session resets the ring and close() lets it drain.
+ * On interruption or a stalled sink, return the buffered prefix, or an errno
+ * if nothing was buffered. Called from sys_write with a kernel staging buffer. */
 int
 hda_audio_write(const void *buf, uint32_t len)
 {
-    if (!s_ready)
+    if (!s_ready || len == 0)
         return (int)len;
 
     irqflags_t f = spin_lock_irqsave(&s_lock);
@@ -520,29 +520,36 @@ hda_audio_write(const void *buf, uint32_t len)
         s_wpos = 0; s_ppos = 0; s_wrap_base = 0; s_last_lpib = 0;
         s_final = 0; s_closed = 0; s_dead = 0;
     }
-    int dead = s_dead;
     spin_unlock_irqrestore(&s_lock, f);
-    if (dead)
-        return (int)len;                   /* dead sink: drop fast, never block */
 
     const uint8_t *src = (const uint8_t *)buf;
     uint32_t done = 0;
     while (done < len) {
         f = spin_lock_irqsave(&s_lock);
+        if (s_dead) {
+            spin_unlock_irqrestore(&s_lock, f);
+            return done ? (int)done : -EIO;
+        }
         uint64_t free = hda_free_locked();
         if (free == 0) {
             if (!s_streaming) hda_start_stream();   /* nothing draining yet */
             spin_unlock_irqrestore(&s_lock, f);
             int rc;
             uint64_t deadline = arch_get_ticks() + 300;   /* 3 s anti-hang */
-            wait_event_timeout(&s_space_wq, hda_has_space(), deadline, rc);
-            if (rc == BLOCK_EINTR)                      /* EINTR (process killed) */
-                return done ? (int)done : -4;
-            if (rc == -110) {                  /* sink not draining → give up */
+            wait_event_timeout(&s_space_wq, hda_write_ready(), deadline, rc);
+            if (rc == BLOCK_EINTR)
+                return done ? (int)done : -EINTR;
+            if (rc == BLOCK_ETIMEDOUT) {
                 f = spin_lock_irqsave(&s_lock);
-                s_dead = 1;
+                /* The DMA may have freed space after the wait timed out. */
+                int stalled = !s_dead && hda_free_locked() == 0;
+                if (stalled)
+                    s_dead = 1;
                 spin_unlock_irqrestore(&s_lock, f);
-                return (int)len;
+                if (stalled) {
+                    waitq_wake_all(&s_space_wq);
+                    return done ? (int)done : -EIO;
+                }
             }
             continue;
         }

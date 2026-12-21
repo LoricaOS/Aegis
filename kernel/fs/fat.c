@@ -58,6 +58,7 @@ static uint32_t  s_total_clusters;
 static uint8_t   s_nfats;           /* number of FAT copies (write to all) */
 static uint32_t  s_fat_size;        /* sectors per FAT                     */
 static uint32_t  s_next_free;       /* allocation search hint              */
+static int64_t   s_free_clusters = -1; /* primary FAT count; -1 if unknown */
 
 /* FAT has one mounted volume and no cache-level locking, so serialize path
  * resolution and mutation with one recursive lock.  The recursion is needed
@@ -125,10 +126,16 @@ static int fat_normalize(const char *path, char out[512])
  * behind fat_cluster_ok(): every LBA here is derived from on-disk geometry or
  * cluster numbers, and neither the block layer nor the drivers below (virtio-blk
  * and AHCI have no LBA range check at all) will catch an out-of-range sector. */
+static int fat_read_lbas(uint32_t lba, uint32_t count, void *buf) {
+    if (!s_dev || s_dev->block_size != SECTOR) return -1;
+    if (s_dev->block_count &&
+        (lba >= s_dev->block_count || count > s_dev->block_count - lba))
+        return -1;
+    return s_dev->read(s_dev, s_dev->lba_offset + lba, count, buf);
+}
+
 static int fat_read_lba(uint32_t lba, void *buf) {
-    if (!s_dev) return -1;
-    if (s_dev->block_count && lba >= s_dev->block_count) return -1;
-    return s_dev->read(s_dev, s_dev->lba_offset + lba, 1, buf);
+    return fat_read_lbas(lba, 1, buf);
 }
 
 static uint32_t cluster_lba(uint32_t cl) {
@@ -351,6 +358,31 @@ static int resolve(const char *path, uint32_t *ino_out, fat_dirent_t *d_out,
 
 /* ---- fs_ops: superblock ---------------------------------------------- */
 
+/* Count once at mount so /proc/mounts never needs to scan under the FAT lock. */
+static int64_t fat_count_free_clusters(void) {
+    enum { ENTRIES_PER_SECTOR = SECTOR / sizeof(uint32_t) };
+    uint32_t entries[8 * ENTRIES_PER_SECTOR];
+    uint64_t end_cluster = (uint64_t)s_total_clusters + 2;
+    uint32_t sectors = (end_cluster + ENTRIES_PER_SECTOR - 1) / ENTRIES_PER_SECTOR;
+    if (sectors > s_fat_size) return -1;
+
+    int64_t free_clusters = 0;
+    uint64_t cluster = 2;
+    for (uint32_t rel = 0; rel < sectors;) {
+        uint32_t count = sectors - rel;
+        if (count > sizeof entries / SECTOR) count = sizeof entries / SECTOR;
+        if (fat_read_lbas(s_fat_lba + rel, count, entries) != 0) return -1;
+        uint64_t first = (uint64_t)rel * ENTRIES_PER_SECTOR;
+        rel += count;
+        uint64_t end = (uint64_t)rel * ENTRIES_PER_SECTOR;
+        if (end > end_cluster) end = end_cluster;
+        for (; cluster < end; cluster++)
+            if ((entries[cluster - first] & 0x0FFFFFFFu) == 0)
+                free_clusters++;
+    }
+    return free_clusters;
+}
+
 static int fat_mount(const char *devname) {
     if (s_dev) return -EBUSY;
     s_dev = blkdev_claim(devname);
@@ -405,6 +437,7 @@ static int fat_mount(const char *devname) {
     s_nfats = nfats;
     s_fat_size = fat_size;
     s_next_free = 2;
+    s_free_clusters = fat_count_free_clusters();
     printk("[FAT] OK: mounted %s, %u clusters, root@%u\n",
            devname, s_total_clusters, s_root_cluster);
 #ifdef CONFIG_KERNEL_TESTS
@@ -414,7 +447,20 @@ static int fat_mount(const char *devname) {
 }
 
 static int  fat_sync(void)                          { return 0; }
-static int  fat_statfs(uint64_t *t, uint64_t *f)    { if (t) *t = (uint64_t)s_total_clusters * s_spc / 2; if (f) *f = 0; return 0; }
+static int fat_statfs(uint64_t *total_kb, uint64_t *free_kb) {
+    irqflags_t fl = fat_lock_acquire();
+    int rc = 0;
+    if (!s_dev) {
+        rc = -ENODEV;
+    } else if (free_kb && s_free_clusters < 0) {
+        rc = -EIO;
+    } else {
+        if (total_kb) *total_kb = (uint64_t)s_total_clusters * s_spc / 2;
+        if (free_kb) *free_kb = (uint64_t)s_free_clusters * s_spc / 2;
+    }
+    fat_lock_release(fl);
+    return rc;
+}
 static int  fat_mark_clean(void)                    { return 0; }
 static const char *fat_devname(void)                { return s_dev ? s_dev->name : "none"; }
 static irqflags_t fat_lock(void)                    { return fat_lock_acquire(); }
@@ -627,14 +673,21 @@ static int fat_write_lba(uint32_t lba, const void *buf) {
 /* FAT[cl] = val in every FAT copy (preserving the top 4 reserved bits) */
 static int fat_set(uint32_t cl, uint32_t val) {
     uint32_t off = cl * 4, rel = off / SECTOR, eo = off % SECTOR;
+    uint32_t next = val & 0x0FFFFFFFu;
     uint8_t sec[SECTOR];
     for (uint8_t f = 0; f < s_nfats; f++) {
         uint32_t lba = s_fat_lba + f * s_fat_size + rel;
         if (fat_read_lba(lba, sec) != 0) return -EIO;
         uint32_t cur; kmemcpy(&cur, sec + eo, 4);
-        cur = (cur & 0xF0000000u) | (val & 0x0FFFFFFFu);
-        kmemcpy(sec + eo, &cur, 4);
-        if (fat_write_lba(lba, sec) != 0) return -EIO;
+        uint32_t entry = (cur & 0xF0000000u) | next;
+        kmemcpy(sec + eo, &entry, 4);
+        if (fat_write_lba(lba, sec) != 0) {
+            if (f == 0) s_free_clusters = -1; /* primary write outcome unknown */
+            return -EIO;
+        }
+        /* The primary FAT drives allocation, even if a later mirror fails. */
+        if (f == 0 && s_free_clusters >= 0)
+            s_free_clusters += (next == 0) - ((cur & 0x0FFFFFFFu) == 0);
     }
     return 0;
 }
@@ -945,12 +998,12 @@ static int fat_unlink(const char *path, int h) {
 }
 
 /* inode-level write: extend the chain as needed, RMW partial sectors, grow size */
-static int fat_write_impl(uint32_t ino, const void *buf, uint32_t off, uint32_t len) {
+static int fat_write_impl(uint32_t ino, const void *buf, uint64_t off, uint32_t len) {
     fat_dirent_t d;
     if (read_dirent(ino, &d) != 0) return -ENOENT;
     if (d.attr & ATTR_DIR) return -EISDIR;
     if (!len) return 0;
-    if ((uint64_t)off + len > UINT32_MAX) return -ENOSPC;
+    if (off > UINT32_MAX - len) return -ENOSPC;
     uint32_t start = off > d.size ? d.size : off;
     uint32_t gap = off - start;
     uint32_t total = gap + len; /* bounded by off + len above */
@@ -996,25 +1049,17 @@ static int fat_write_impl(uint32_t ino, const void *buf, uint32_t off, uint32_t 
             if (!fat_cluster_ok(cl)) break;      /* corrupt/cyclic chain */
         }
     }
-    /* Compute the new size in 64-bit (audit M8): `off` is 64-bit, so the old
-     * `uint32_t ns = off + done` truncated, and a large offset recorded a size
-     * SMALLER than what was just written — leaving the size field inconsistent
-     * with the cluster chain. FAT32 tops out at 4 GiB - 1, so anything beyond
-     * that is refused rather than silently wrapped (no EFBIG in this errno
-     * set; ENOSPC is the closest and is already this function's overflow
-     * return). */
     uint32_t written = done > gap ? done - gap : 0;
-    uint64_t ns64 = written ? (uint64_t)off + written : d.size;
-    if (ns64 > 0xFFFFFFFFULL) return -ENOSPC;
+    uint64_t ns64 = written ? off + written : d.size;
+    if (ns64 > UINT32_MAX) return -ENOSPC;
     uint32_t ns = (uint32_t)ns64;
     if (patch_entry(ino, first, ns > d.size ? ns : d.size) != 0) return -EIO;
     return written ? (int)written : -EIO;
 }
 
 static int fat_write(uint32_t ino, const void *buf, uint64_t off, uint32_t len) {
-    if (off > UINT32_MAX) return -ENOSPC;
     irqflags_t fl = fat_lock_acquire();
-    int rc = fat_write_impl(ino, buf, (uint32_t)off, len);
+    int rc = fat_write_impl(ino, buf, off, len);
     fat_lock_release(fl);
     return rc;
 }

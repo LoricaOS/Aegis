@@ -93,7 +93,7 @@ typedef struct __attribute__((packed)) {
 typedef struct virtio_dev {
     pcie_device_t pci;                          /* copy of the PCI device */
     volatile virtio_pci_common_cfg_t *common;   /* COMMON_CFG MMIO */
-    volatile uint32_t *notify_base;             /* NOTIFY_CFG MMIO base */
+    volatile uint8_t  *notify_base;             /* byte address of NOTIFY_CFG */
     uint32_t           notify_off_mult;         /* notify_off_multiplier */
     volatile uint8_t  *devcfg;                  /* DEVICE_CFG MMIO (device-specific) */
     uint64_t           features;                /* negotiated features (low|high<<32) */
@@ -184,6 +184,9 @@ int  virtio_negotiate_optional(virtio_dev_t *d, uint32_t want_features,
 
 /* Set DRIVER_OK — device becomes live. */
 void virtio_driver_ok(virtio_dev_t *d);
+
+/* Mark the device FAILED, preserving the existing status bits. */
+void virtio_fail(virtio_dev_t *d);
 
 /* Allocate + map queue qidx's desc/avail/used rings (from <4GB DMA pages),
  * program the common-cfg queue registers, enable the queue, and initialise *vq

@@ -63,11 +63,8 @@ virtio_pmem_init(void)
     virtio_reset(&s_dev);
     if (virtio_negotiate(&s_dev, 0) < 0)
         return;
-    if (virtio_setup_queue(&s_dev, 0, &s_reqq) < 0) {   /* FLUSH request queue */
-        s_dev.common->device_status = VIRTIO_STATUS_FAILED;
-        return;
-    }
-    virtio_driver_ok(&s_dev);
+    if (virtio_setup_queue(&s_dev, 0, &s_reqq) < 0)   /* FLUSH request queue */
+        goto fail;
 
     /* config: start (le64) @ 0, size (le64) @ 8. */
     volatile uint8_t *c = s_dev.devcfg;
@@ -75,13 +72,14 @@ virtio_pmem_init(void)
     for (int i=0;i<8;i++) start |= (uint64_t)c[i] << (8*i);
     for (int i=0;i<8;i++) size  |= (uint64_t)c[8+i] << (8*i);
     if (size == 0)
-        return;
+        goto fail;
 
     uint64_t pages = (size + 4095u) / 4096u;
     s_region = map_ram(start, pages);
     if (!s_region)
-        return;
+        goto fail;
     s_size = size;
+    virtio_driver_ok(&s_dev);
 
     /* Non-destructive read/modify/write self-test on the last sector. */
     uint64_t last = (size / PMEM_SECTOR) - 1u;
@@ -105,4 +103,8 @@ virtio_pmem_init(void)
 
     printk("[PMEM] OK: virtio-pmem pmem0 %u MiB, write/read verify %s\n",
            (uint32_t)(size >> 20), ok ? "pass" : "FAIL");
+    return;
+
+fail:
+    virtio_fail(&s_dev);
 }

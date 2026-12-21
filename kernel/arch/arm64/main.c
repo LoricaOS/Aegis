@@ -360,8 +360,8 @@ kernel_main_arm64(void)
     virtio_gpu_init();        /* virtio-gpu scanout → compositor fb      */
 
     /* Boot modules → RAM blkdevs (rootfs, optional ESP image). */
+    uint64_t mod_phys = 0, mod_size = 0;
     {
-        uint64_t mod_phys = 0,  mod_size = 0;
         uint64_t mod2_phys = 0, mod2_size = 0;
         arch_get_module(&mod_phys, &mod_size);
         ramdisk_init(mod_phys, mod_size);
@@ -377,12 +377,16 @@ kernel_main_arm64(void)
     vfs_init();
     console_init();
 
-    /* Root filesystem: a boot-module ramdisk wins (live/test media); else
-     * try a virtio-blk disk (GPT partition, then whole-disk ext2). */
+    /* A boot module selects the root filesystem, even if its setup fails.
+     * With no module, try virtio-blk (GPT partition, then whole-disk ext2). */
     gpt_scan("vblk0");
 #ifdef CONFIG_FS_EXT2
-    if (blkdev_get("ramdisk0")) {
-        ext2_mount("ramdisk0");
+    if (mod_size) {
+        int rc = ext2_mount("ramdisk0");
+        if (rc != 0) {
+            printk("[VFS] FAIL: cannot mount root filesystem on ramdisk0 (error %d)\n", rc);
+            panic_halt("[VFS] cannot mount root filesystem on ramdisk0");
+        }
     } else if (mount_disk_root("vblk0p1") == 0) {
         /* Aegis partition on a virtio-blk disk */
     } else if (mount_disk_root("vblk0") == 0) {

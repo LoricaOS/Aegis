@@ -59,9 +59,10 @@ typedef struct __attribute__((packed)) {
 } acpi_madt_t;
 
 /* Parsed ACPI state — available after acpi_init() */
-extern uint64_t g_mcfg_base;     /* PCIe MMIO config space base, 0 if absent */
-extern uint8_t  g_mcfg_start_bus;
-extern uint8_t  g_mcfg_end_bus;
+#define ACPI_MCFG_BUS_COUNT 256u
+#define ACPI_MCFG_BUS_SIZE (1u << 20)
+extern uint64_t g_mcfg_bus_phys[ACPI_MCFG_BUS_COUNT]; /* segment 0, 0 if absent */
+extern int      g_mcfg_found;    /* 1 if a segment-zero range was accepted */
 extern int      g_madt_found;    /* 1 if MADT was located */
 
 /* SMP CPU info parsed from MADT.
@@ -75,7 +76,7 @@ typedef struct {
 
 extern smp_cpu_t  g_smp_cpus[SMP_MAX_CPUS];
 extern uint32_t   g_smp_cpu_count;
-extern uint8_t    g_bsp_apic_id;
+extern uint8_t    g_bsp_apic_id;  /* detected by lapic_init(), independent of ACPI */
 
 /* I/O APIC info from MADT */
 extern uint64_t   g_ioapic_addr;

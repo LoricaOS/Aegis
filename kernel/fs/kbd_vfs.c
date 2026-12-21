@@ -124,10 +124,9 @@ static uint16_t
 kbd_vfs_poll_fn(void *priv)
 {
 	(void)priv;
-	uint16_t events = 0x0004; /* POLLOUT always */
 	if (tty_console_allowed() && tty_is_fg(&s_console_tty) && kbd_has_data())
-		events |= 0x0001; /* POLLIN */
-	return events;
+		return 0x0001; /* POLLIN */
+	return 0;
 }
 
 static const vfs_ops_t s_kbd_ops = {

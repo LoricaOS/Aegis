@@ -93,8 +93,10 @@ virtq_notify(virtq_t *vq)
         return;
     }
 #endif
-    vq->dev->notify_base[vq->notify_off * vq->dev->notify_off_mult / 4u] =
-        vq->index;
+    /* PCI negotiates only VERSION_1 in the high word, so the doorbell
+     * takes a 16-bit queue index (VirtIO spec §4.1.5.2). */
+    uint32_t byte_offset = vq->notify_off * vq->dev->notify_off_mult;
+    *(volatile uint16_t *)(vq->dev->notify_base + byte_offset) = vq->index;
 }
 
 int

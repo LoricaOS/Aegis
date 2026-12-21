@@ -10,21 +10,19 @@
  *   - g_ioapic_addr   = 0  -> ioapic_init() skips; scheduling runs on the LAPIC
  *                            timer (a local interrupt, no I/O APIC needed), and
  *                            serial/virtio output is polled.
- *   - g_mcfg_base     = 0  -> no PCIe ECAM (PCI depends on ACPI anyway).
+ *   - g_mcfg_found    = 0  -> no PCIe ECAM.
  *
  * This is the ni_syscall / pcie_stub pattern: the call sites stay edit-free.
  */
 #include "acpi.h"
 #include "printk.h"
 
-uint64_t g_mcfg_base      = 0;
-uint8_t  g_mcfg_start_bus = 0;
-uint8_t  g_mcfg_end_bus   = 0;
-int      g_madt_found     = 0;
+uint64_t g_mcfg_bus_phys[ACPI_MCFG_BUS_COUNT];
+int      g_mcfg_found = 0;
+int      g_madt_found = 0;
 
 smp_cpu_t g_smp_cpus[SMP_MAX_CPUS];
 uint32_t  g_smp_cpu_count = 0;
-uint8_t   g_bsp_apic_id   = 0;
 
 uint64_t  g_ioapic_addr     = 0;
 uint32_t  g_ioapic_gsi_base = 0;

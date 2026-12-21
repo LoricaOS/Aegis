@@ -43,6 +43,7 @@
 
 static volatile uint32_t *s_lapic_base;   /* kernel VA of LAPIC MMIO page */
 static int                s_active;       /* 1 after successful init       */
+uint8_t g_bsp_apic_id;
 
 /* --------------------------------------------------------------------------
  * MMIO helpers — all accesses are 32-bit aligned register reads/writes.
@@ -99,6 +100,13 @@ lapic_configure(void)
 void
 lapic_init(void)
 {
+    /* Record the BSP even when firmware doesn't provide ACPI tables. */
+    uint32_t eax, ebx, ecx, edx;
+    __asm__ volatile("cpuid"
+                     : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                     : "a"(1));
+    g_bsp_apic_id = (uint8_t)(ebx >> 24);
+
     uint64_t msr_val  = rdmsr(MSR_APIC_BASE);
     uint64_t phys     = msr_val & 0xFFFFF000ULL;  /* bits [35:12] */
 
@@ -364,6 +372,6 @@ lapic_timer_handler(void)
      * the BSP only (the pollers are single-producer); AP timers do preemption
      * only. On real hardware / QEMU-pc the PIT does this, the I/O APIC is
      * present, and hyperv_present() is false, so neither condition fires. */
-    if ((hyperv_present() || g_ioapic_addr == 0) && lapic_id() == 0)
+    if ((hyperv_present() || g_ioapic_addr == 0) && lapic_id() == g_bsp_apic_id)
         timer_bsp_tick();
 }

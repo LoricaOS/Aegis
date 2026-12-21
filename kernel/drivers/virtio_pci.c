@@ -117,7 +117,7 @@ virtio_pci_find_nth(uint16_t modern_id, uint16_t legacy_id, int skip,
 
     out->pci             = *found;
     out->common          = (volatile virtio_pci_common_cfg_t *)common_va;
-    out->notify_base     = (volatile uint32_t *)notify_va;
+    out->notify_base     = (volatile uint8_t *)notify_va;
     out->notify_off_mult = notify_mult;
     out->devcfg          = (volatile uint8_t *)device_va;
     out->features        = 0;

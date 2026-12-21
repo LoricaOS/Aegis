@@ -9,6 +9,7 @@
  */
 #include "virtio.h"
 #include "arch.h"
+#include "kva.h"
 #include "printk.h"
 #include "spinlock.h"
 #include "../lib/string.h"
@@ -55,24 +56,34 @@ virtio_console_init(void)
     if (virtio_negotiate(&s_dev, 0) < 0)   /* no MULTIPORT: plain console */
         return;
     if (virtio_setup_queue(&s_dev, 0, &s_rxq) < 0 ||
-        virtio_setup_queue(&s_dev, 1, &s_txq) < 0) {
-        s_dev.common->device_status = VIRTIO_STATUS_FAILED;
-        return;
-    }
-    virtio_driver_ok(&s_dev);
-
-    if (virtio_alloc_dma_page(&s_tx_pa, &s_tx_va) < 0 ||
-        virtio_alloc_dma_page(&s_rx_pa, &s_rx_va) < 0)
-        return;
+        virtio_setup_queue(&s_dev, 1, &s_txq) < 0 ||
+        virtio_alloc_dma_page(&s_tx_pa, &s_tx_va) < 0)
+        goto fail;
+    if (virtio_alloc_dma_page(&s_rx_pa, &s_rx_va) < 0)
+        goto free_tx;
 
     /* Arm one RX buffer so the host can deliver console input. */
     virtq_buf_t rx = { s_rx_pa, 4096, 1 };   /* device writes */
     uint16_t head;
-    if (virtq_publish_chain(&s_rxq, &rx, 1, &head) == 0)
-        virtq_notify(&s_rxq);
+    if (virtq_publish_chain(&s_rxq, &rx, 1, &head) < 0) {
+        kva_free_pages((void *)s_rx_va, 1);
+        goto free_tx;
+    }
+    virtio_driver_ok(&s_dev);
+    virtq_notify(&s_rxq);
 
-    s_active = 1;
     const char *banner = "Aegis virtio-console online\n";
-    int rc = vcon_write(banner, _slen(banner));
-    printk("[VCON] OK: virtio-console, banner write %s\n", rc == 0 ? "ok" : "FAIL");
+    if (vcon_write(banner, _slen(banner)) < 0) {
+        /* Keep the published RX and TX storage pinned on a timeout. */
+        printk("[VCON] FAIL: virtio-console banner write\n");
+        goto fail;
+    }
+    s_active = 1;
+    printk("[VCON] OK: virtio-console, banner write ok\n");
+    return;
+
+free_tx:
+    kva_free_pages((void *)s_tx_va, 1);
+fail:
+    virtio_fail(&s_dev);
 }

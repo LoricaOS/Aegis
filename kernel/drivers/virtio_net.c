@@ -224,7 +224,7 @@ virtio_net_init(void)
      * them all. RX descriptors are owned permanently (never freed), so we
      * publish by slot id directly and zero the free stack afterwards. */
     if (virtio_setup_queue(&p->dev, 0, &p->rx) < 0) {
-        p->dev.common->device_status = VIRTIO_STATUS_FAILED;
+        virtio_fail(&p->dev);
         return;
     }
     uint16_t id;
@@ -232,7 +232,7 @@ virtio_net_init(void)
         uint64_t  pa;
         uintptr_t va;
         if (virtio_alloc_dma_page(&pa, &va) < 0) {
-            p->dev.common->device_status = VIRTIO_STATUS_FAILED;
+            virtio_fail(&p->dev);
             return;
         }
         p->rx_virt[id] = (void *)va;
@@ -245,14 +245,14 @@ virtio_net_init(void)
     /* TX queue (1): one bounce buffer per descriptor slot. The free stack stays
      * full; send() pops a descriptor and uses tx_virt[that-slot]. */
     if (virtio_setup_queue(&p->dev, 1, &p->tx) < 0) {
-        p->dev.common->device_status = VIRTIO_STATUS_FAILED;
+        virtio_fail(&p->dev);
         return;
     }
     for (id = 0; id < p->tx.size; id++) {
         uint64_t  pa;
         uintptr_t va;
         if (virtio_alloc_dma_page(&pa, &va) < 0) {
-            p->dev.common->device_status = VIRTIO_STATUS_FAILED;
+            virtio_fail(&p->dev);
             return;
         }
         p->tx_virt[id] = (uint8_t *)va;

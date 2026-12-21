@@ -623,6 +623,9 @@ static int next_event(xhci_trb_t *event)
     volatile xhci_trb_t *trb = &s_evt_ring[s_evt_dequeue];
     uint32_t ctrl = trb->control;
     if ((ctrl & 1u) != (uint32_t)s_evt_cycle) return 0;
+    /* The cycle bit proves the device published this slot; the fence keeps
+     * the TRB payload reads ordered after it (main's xhci_pop_event, backported). */
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
     event->control = ctrl;
     event->param = trb->param;
     event->status = trb->status;

@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Exercise x86 ECAM and LAPIC fallback with host-side firmware and MMIO."""
+
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+ARCH = ROOT / "kernel/arch/x86_64"
+
+
+def function(source, name):
+    match = re.search(r"(?m)^(?:static )?[\w *]+\s*" + name + r"\([^;]*?\)\n\{", source)
+    assert match, name
+    return source[match.start():source.index("\n}", match.end()) + 2]
+
+
+pcie = (ARCH / "pcie.c").read_text()
+pcie = pcie.replace(function(pcie, "cfg_inl"), """
+static uint32_t cfg_inl(uint16_t port) { (void)port; return UINT32_MAX; }
+""")
+pcie = pcie.replace(function(pcie, "cfg_outl"), """
+static void cfg_outl(uint16_t port, uint32_t val) { (void)port; (void)val; }
+""")
+acpi = (ARCH / "acpi.c").read_text()
+lapic = (ARCH / "lapic.c").read_text()
+
+code = r'''
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include "acpi.h"
+#include "arch_vmm.h"
+#include "printk.h"
+
+static struct __attribute__((packed)) {
+    acpi_mcfg_t header;
+    acpi_mcfg_alloc_t entry[5];
+} mcfg = {
+    .header.header = { .signature = "MCFG", .length = sizeof(mcfg) },
+    .entry = {
+        { .base_address = 0x80000000, .start_bus = 0x20, .end_bus = 0x29 },
+        { .base_address = 0x90000000, .segment = 1, .start_bus = 0x2a, .end_bus = 0x2a },
+        { .base_address = 0xa0000000, .start_bus = 0x35, .end_bus = 0x30 },
+        { .base_address = 0xc0000000, .start_bus = 0xfe, .end_bus = 0xff },
+        { .base_address = (1ULL << 52) - 0x100000, .start_bus = 1, .end_bus = 2 },
+    },
+};
+
+uint64_t g_mcfg_bus_phys[ACPI_MCFG_BUS_COUNT];
+int g_mcfg_found;
+
+static uint8_t phys_read8(uint64_t off)
+{
+    assert(off < sizeof(mcfg));
+    return ((const uint8_t *)&mcfg)[off];
+}
+
+static uint32_t phys_read32(uint64_t off)
+{
+    uint32_t value = 0;
+    for (unsigned i = 0; i < 4; i++)
+        value |= (uint32_t)phys_read8(off + i) << (i * 8);
+    return value;
+}
+
+static uint64_t phys_read64(uint64_t off)
+{
+    return phys_read32(off) | (uint64_t)phys_read32(off + 4) << 32;
+}
+
+static uint32_t config[4][ACPI_MCFG_BUS_SIZE / sizeof(uint32_t)];
+static unsigned mappings;
+
+void *kva_map_mmio(uint64_t phys, uint32_t pages)
+{
+    static const uint64_t expected[] = {
+        0x82000000, 0x82100000, 0x82200000, 0x82300000, 0x82400000,
+        0x82500000, 0x82600000, 0x82700000, 0x82800000, 0x82900000,
+        0xcfe00000, 0xcff00000,
+    };
+    assert(pages == 256);
+    assert(mappings < sizeof(expected) / sizeof(*expected));
+    assert(phys == expected[mappings++]);
+    switch (phys) {
+    case 0x82000000: return config[0];
+    case 0x82900000: return config[1];
+    case 0xcfe00000: return NULL;
+    case 0xcff00000: return config[2];
+    default: return config[3];  /* empty buses */
+    }
+}
+
+void printk(const char *fmt, ...) { (void)fmt; }
+
+uint8_t g_bsp_apic_id;
+uint64_t g_ioapic_addr;
+static unsigned scheduled, polled;
+static uint8_t current_apic;
+static int hyperv;
+static uint8_t lapic_id(void) { return current_apic; }
+static int hyperv_present(void) { return hyperv; }
+static void sched_tick(void) { scheduled++; }
+static void timer_bsp_tick(void) { polled++; }
+'''
+code += "\n".join((function(acpi, "parse_mcfg"), pcie, function(lapic, "lapic_timer_handler")))
+code += r'''
+
+int main(void)
+{
+    memset(config, 0xff, sizeof(config));
+    config[0][0] = 0x20001000;
+    config[1][0] = 0x20011001;
+    config[2][(31u << 15) / 4] = 0x20021002;
+    config[2][((31u << 15) | 0x0c) / 4] = 0x00800000;  /* multifunction */
+    config[2][((31u << 15) | (7u << 12)) / 4] = 0x20031003;
+    parse_mcfg(0);
+    pcie_init();
+    assert(mappings == 12);
+    assert(pcie_device_count() == 4);
+    const pcie_device_t *devices = pcie_get_devices();
+    assert(devices[0].bus == 0x20 && devices[0].vendor_id == 0x1000);
+    assert(devices[1].bus == 0x29 && devices[1].vendor_id == 0x1001);
+    assert(devices[2].bus == 0xff && devices[2].vendor_id == 0x1002);
+    assert(devices[3].bus == 0xff && devices[3].vendor_id == 0x1003);
+    assert(pcie_read32(0, 0, 0, 0) == UINT32_MAX);
+    assert(pcie_read32(0x2a, 0, 0, 0) == UINT32_MAX);
+    assert(pcie_read32(0xfe, 0, 0, 0) == UINT32_MAX);
+    assert(pcie_read32(0xff, 32, 0, 0) == UINT32_MAX);
+    assert(pcie_read32(0xff, 31, 8, 0) == UINT32_MAX);
+    pcie_write32(0xff, 31, 7, 0xffc, 0x12345678);
+    assert(config[2][ACPI_MCFG_BUS_SIZE / 4 - 1] == 0x12345678);
+    assert(pcie_read8(0xff, 31, 7, 0xfff) == 0x12);
+    pcie_write32(0xff, 31, 7, 0x1000, 0);
+    assert(pcie_read32(0xff, 31, 7, 0) == 0x20031003);
+    puts("x86 ECAM ranges: ok");
+
+    g_bsp_apic_id = 7;
+    current_apic = 0;
+    lapic_timer_handler();    /* an AP with hardware ID 0 must not poll */
+    assert(scheduled == 1 && polled == 0);
+    current_apic = 7;
+    lapic_timer_handler();    /* the BSP polls when there is no I/O APIC */
+    assert(scheduled == 2 && polled == 1);
+    g_ioapic_addr = 0xfec00000;
+    lapic_timer_handler();    /* with normal interrupt routing, the PIT polls */
+    assert(scheduled == 3 && polled == 1);
+    hyperv = 1;
+    lapic_timer_handler();    /* Hyper-V uses LAPIC fallback even with an I/O APIC */
+    assert(scheduled == 4 && polled == 2);
+    puts("x86 LAPIC fallback identity: ok");
+}
+'''
+
+with tempfile.TemporaryDirectory(prefix="aegis-x86-platform-") as tmp:
+    source = Path(tmp) / "test.c"
+    binary = Path(tmp) / "test"
+    source.write_text(code)
+    subprocess.run([
+        os.environ.get("HOSTCC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
+        "-I", str(ARCH), "-I", str(ROOT / "kernel/core"), "-I", str(ROOT / "kernel/mm"),
+        str(source), "-o", str(binary),
+    ], check=True, timeout=30)
+    subprocess.run([str(binary)], check=True, timeout=10)
