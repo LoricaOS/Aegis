@@ -163,7 +163,7 @@ void arch_mm_ingest(const aegis_bootinfo_t *bi)
     /* Limine (base revision 3) reports the RSDP as a physical address. */
     s_rsdp_v2_phys = bi->rsdp_phys;
 
-    /* Modules by config order: 0 = rootfs, 1 = ESP image. Under Limine
+    /* Modules by config order: rootfs, ESP image, iwlwifi firmware. Under Limine
      * these live in EXECUTABLE_AND_MODULES memmap regions, NOT usable RAM —
      * but main.c reclaims their pages after the ramdisk copy via
      * pmm_unreserve_region, which refuses to free pages outside usable
@@ -298,6 +298,12 @@ void arch_mm_init(void *mb_info)
                     s_module2_size = end_addr - start;
                     x86_reserved[3].base = start & ~0xFFFUL;
                     x86_reserved[3].len  = ((end_addr + 0xFFF) & ~0xFFFUL) - (start & ~0xFFFUL);
+                } else if (s_module3_phys == 0) {
+                    /* Keep the firmware pages reserved until ramdisk_init_fw copies them. */
+                    s_module3_phys = start;
+                    s_module3_size = end_addr - start;
+                    x86_reserved[4].base = start & ~0xFFFUL;
+                    x86_reserved[4].len  = ((end_addr + 0xFFF) & ~0xFFFUL) - x86_reserved[4].base;
                 }
             }
         }
