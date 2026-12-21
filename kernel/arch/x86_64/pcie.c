@@ -11,15 +11,12 @@
 #include "pcie.h"
 #include "acpi.h"
 #include "printk.h"
-#include "vmm.h"
 #include "kva.h"
 #include <stdint.h>
 #include <stddef.h>
 
-/* SAFETY: s_ecam_base is a kernel VA pointing to MMIO config space.
- * Mapped via kva_alloc_pages + vmm_map_page in pcie_init().
- * Declared volatile so the compiler does not cache config register reads. */
-static volatile uint8_t *s_ecam_base = 0;
+/* Each populated slot maps one bus's ECAM MMIO in pcie_init(). */
+static volatile uint8_t *s_ecam_bus[ACPI_MCFG_BUS_COUNT];
 
 static pcie_device_t s_devices[PCIE_MAX_DEVICES];
 static int           s_device_count = 0;
@@ -71,20 +68,20 @@ static void legacy_write32(uint8_t bus, uint8_t dev, uint8_t fn,
 static volatile uint32_t *config_addr(uint8_t bus, uint8_t dev,
                                        uint8_t fn, uint16_t off)
 {
-    uint64_t offset = ((uint64_t)bus  << 20) |
-                      ((uint64_t)dev  << 15) |
-                      ((uint64_t)fn   << 12) |
+    volatile uint8_t *base = s_ecam_bus[bus];
+    if (!base || dev >= 32 || fn >= 8 || off >= 4096)
+        return NULL;
+    uint32_t offset = ((uint32_t)dev << 15) | ((uint32_t)fn << 12) |
                       (off & 0xFFC);
-    /* SAFETY: s_ecam_base is a valid kernel VA for ECAM MMIO; mapped in
-     * pcie_init(). The offset is bounded by ECAM addressing rules. */
-    return (volatile uint32_t *)(s_ecam_base + offset);
+    return (volatile uint32_t *)(base + offset);
 }
 
 uint32_t pcie_read32(uint8_t bus, uint8_t dev, uint8_t fn, uint16_t off)
 {
     if (s_legacy)
         return legacy_read32(bus, dev, fn, (uint16_t)(off & 0xFFC));
-    return *config_addr(bus, dev, fn, (uint16_t)(off & 0xFFC));
+    volatile uint32_t *addr = config_addr(bus, dev, fn, off);
+    return addr ? *addr : UINT32_MAX;
 }
 
 uint8_t pcie_read8(uint8_t bus, uint8_t dev, uint8_t fn, uint16_t off)
@@ -106,7 +103,9 @@ void pcie_write32(uint8_t bus, uint8_t dev, uint8_t fn,
         legacy_write32(bus, dev, fn, (uint16_t)(off & 0xFFC), val);
         return;
     }
-    *config_addr(bus, dev, fn, (uint16_t)(off & 0xFFC)) = val;
+    volatile uint32_t *addr = config_addr(bus, dev, fn, off);
+    if (addr)
+        *addr = val;
 }
 
 /* Decode one BAR. Advances *bar_idx past 64-bit pairs.
@@ -178,7 +177,7 @@ static void enumerate_function(uint8_t bus, uint8_t dev, uint8_t fn)
 
 void pcie_init(void)
 {
-    if (g_mcfg_base == 0) {
+    if (!g_mcfg_found) {
         /* No ECAM (e.g. QEMU i440fx / Proxmox default machine). Fall back to
          * legacy port-based config access and enumerate the same way, so the
          * virtio-net / NVMe drivers find their devices identically. */
@@ -233,50 +232,23 @@ void pcie_init(void)
         return;
     }
 
-    /* Map the ECAM MMIO range into kernel VA.
-     * QEMU q35 ECAM base is 0xB0000000 — outside the kernel's higher-half
-     * window. Cap at 8 buses (2048 pages = 8MB) to stay within the PMM
-     * budget of 128MB.  All practical devices (NVMe, AHCI, etc.) sit on
-     * bus 0 in QEMU; 8 buses is generous. A server with many PCIe bridges
-     * may need more — deferred to a future phase with a proper KVA region. */
-#define PCIE_MAX_SCAN_BUSES 8u
-    {
-        uint32_t  n_buses  = (uint32_t)(g_mcfg_end_bus - g_mcfg_start_bus + 1);
-        uint32_t  scan_buses = (n_buses < PCIE_MAX_SCAN_BUSES)
-                               ? n_buses : PCIE_MAX_SCAN_BUSES;
-        uint32_t  n_pages  = scan_buses * 256u; /* 32 devs × 8 fns × 4KB = 256 pages/bus */
-        uintptr_t va_base = (uintptr_t)kva_map_mmio(g_mcfg_base, n_pages);
-        if (!va_base) {
-            printk("[PCIE] FAIL: out of memory mapping ECAM\n");
-            return;
+    for (unsigned bus = 0; bus < ACPI_MCFG_BUS_COUNT; bus++) {
+        if (!g_mcfg_bus_phys[bus])
+            continue;
+        s_ecam_bus[bus] = kva_map_mmio(g_mcfg_bus_phys[bus],
+                                       ACPI_MCFG_BUS_SIZE / 4096u);
+        if (!s_ecam_bus[bus]) {
+            printk("[PCIE] FAIL: out of memory mapping ECAM bus %u\n", bus);
+            continue;
         }
-        s_ecam_base = (volatile uint8_t *)va_base;
+        for (uint8_t dev = 0; dev < 32; dev++) {
+            if (pcie_read16(bus, dev, 0, 0x00) == 0xFFFF)
+                continue;   /* no device at dev:fn0 — skip all fns */
+            enumerate_function(bus, dev, 0);
 
-        {
-            uint32_t bus_count = 0;
-            uint8_t  bus = g_mcfg_start_bus;
-            for (;;) {
-                uint8_t dev;
-                if (bus_count >= scan_buses)
-                    break;
-                for (dev = 0; dev < 32; dev++) {
-                    uint8_t fn;
-                    uint16_t vendor0 = pcie_read16(bus, dev, 0, 0x00);
-                    if (vendor0 == 0xFFFF)
-                        continue;   /* no device at dev:fn0 — skip all fns */
-
-                    enumerate_function(bus, dev, 0);
-
-                    /* Check multi-function flag in header type byte */
-                    if (pcie_read8(bus, dev, 0, 0x0E) & 0x80) {
-                        for (fn = 1; fn < 8; fn++)
-                            enumerate_function(bus, dev, fn);
-                    }
-                }
-                bus_count++;
-                if (bus == g_mcfg_end_bus)
-                    break;
-                bus++;
+            if (pcie_read8(bus, dev, 0, 0x0E) & 0x80) {
+                for (uint8_t fn = 1; fn < 8; fn++)
+                    enumerate_function(bus, dev, fn);
             }
         }
     }

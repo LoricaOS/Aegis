@@ -238,7 +238,7 @@ virtio_blk_init(void)
     if (virtio_negotiate(&s_blk_dev, VIRTIO_BLK_F_FLUSH) < 0)
         return;
     if (virtio_setup_queue(&s_blk_dev, 0, &s_blk_vq) < 0) {
-        s_blk_dev.common->device_status = VIRTIO_STATUS_FAILED;
+        virtio_fail(&s_blk_dev);
         return;
     }
 
@@ -250,13 +250,13 @@ virtio_blk_init(void)
 
     /* Allocate header/status page + the bounce data pages. */
     if (virtio_alloc_dma_page(&s_hdr_pa, &s_hdr_va) < 0) {
-        s_blk_dev.common->device_status = VIRTIO_STATUS_FAILED;
+        virtio_fail(&s_blk_dev);
         return;
     }
     uint32_t pg;
     for (pg = 0; pg < VBLK_BOUNCE_PAGES; pg++) {
         if (virtio_alloc_dma_page(&s_data_pa[pg], &s_data_va[pg]) < 0) {
-            s_blk_dev.common->device_status = VIRTIO_STATUS_FAILED;
+            virtio_fail(&s_blk_dev);
             return;
         }
     }

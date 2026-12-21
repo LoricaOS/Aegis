@@ -2465,7 +2465,10 @@ int ext2_volume_write(ext2_volume_t *v, uint32_t inode_num, const void *buf,
 
         uint32_t blk;
         rc = ext2_bmap_alloc(v, inode_num, &inode, file_block, &blk);
-        if (rc) break;
+        /* Allocation exhaustion is an I/O-class failure for the partial-write
+         * contract (main's ext2_write maps every alloc failure the same way);
+         * ENOSPC from the bitmap scan must not leak out as the write result. */
+        if (rc) { rc = -EIO; break; }
         uint8_t *data = ext2_volume_block(v, blk);
         if (!data) {
             rc = -EIO;
@@ -2694,14 +2697,15 @@ static int root_mkdir(const char *path, uint16_t mode, int has_install)
         }
     }
 
-    uint32_t new_ino = ext2_alloc_inode(0);
-    if (new_ino == 0) {
+    uint32_t blk = ext2_alloc_block(0);
+    if (blk == 0) {
         ext2_lock_release(fl);
         return -1;
     }
 
-    uint32_t blk = ext2_alloc_block(0);
-    if (blk == 0) {
+    uint32_t new_ino = ext2_alloc_inode(0);
+    if (new_ino == 0) {
+        ext2_free_block(&ext2_root, blk);
         ext2_lock_release(fl);
         return -1;
     }

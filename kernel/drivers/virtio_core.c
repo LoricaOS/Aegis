@@ -86,6 +86,29 @@ static inline void mmio_wr(virtio_dev_t *d, uint32_t off, uint32_t v)
 #endif
 
 /* ── status handshake (dispatched) ──────────────────────────────────────────*/
+static uint32_t
+virtio_read_status(virtio_dev_t *d)
+{
+#ifdef CONFIG_VIRTIO_MMIO
+    if (d->is_mmio)
+        return mmio_rd(d, VMMIO_STATUS);
+#endif
+    return d->common->device_status;
+}
+
+static void
+virtio_add_status(virtio_dev_t *d, uint32_t bits)
+{
+    uint32_t status = virtio_read_status(d) | bits;
+#ifdef CONFIG_VIRTIO_MMIO
+    if (d->is_mmio) {
+        mmio_wr(d, VMMIO_STATUS, status);
+        return;
+    }
+#endif
+    d->common->device_status = (uint8_t)status;
+}
+
 void
 virtio_reset(virtio_dev_t *d)
 {
@@ -123,10 +146,9 @@ virtio_negotiate_optional(virtio_dev_t *d, uint32_t want_features,
         mmio_wr(d, VMMIO_DRIVER_FEATURES_SEL, 1);
         mmio_wr(d, VMMIO_DRIVER_FEATURES, (1u << VIRTIO_F_VERSION_1_BIT));
 
-        mmio_wr(d, VMMIO_STATUS, VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER |
-                                 VIRTIO_STATUS_FEATURES_OK);
-        if (!(mmio_rd(d, VMMIO_STATUS) & VIRTIO_STATUS_FEATURES_OK)) {
-            mmio_wr(d, VMMIO_STATUS, VIRTIO_STATUS_FAILED);
+        virtio_add_status(d, VIRTIO_STATUS_FEATURES_OK);
+        if (!(virtio_read_status(d) & VIRTIO_STATUS_FEATURES_OK)) {
+            virtio_fail(d);
             return -1;
         }
         d->features = (uint64_t)want_features |
@@ -143,11 +165,9 @@ virtio_negotiate_optional(virtio_dev_t *d, uint32_t want_features,
     c->driver_feature_select = 1;
     c->driver_feature        = (1u << VIRTIO_F_VERSION_1_BIT);
 
-    c->device_status = (uint8_t)(VIRTIO_STATUS_ACKNOWLEDGE |
-                                 VIRTIO_STATUS_DRIVER |
-                                 VIRTIO_STATUS_FEATURES_OK);
-    if (!(c->device_status & VIRTIO_STATUS_FEATURES_OK)) {
-        c->device_status = VIRTIO_STATUS_FAILED;
+    virtio_add_status(d, VIRTIO_STATUS_FEATURES_OK);
+    if (!(virtio_read_status(d) & VIRTIO_STATUS_FEATURES_OK)) {
+        virtio_fail(d);
         return -1;
     }
     d->features = (uint64_t)want_features |
@@ -158,81 +178,47 @@ virtio_negotiate_optional(virtio_dev_t *d, uint32_t want_features,
 void
 virtio_driver_ok(virtio_dev_t *d)
 {
-#ifdef CONFIG_VIRTIO_MMIO
-    if (d->is_mmio) {
-        mmio_wr(d, VMMIO_STATUS, VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER |
-                                 VIRTIO_STATUS_FEATURES_OK | VIRTIO_STATUS_DRIVER_OK);
-        return;
-    }
-#endif
-    d->common->device_status = (uint8_t)(VIRTIO_STATUS_ACKNOWLEDGE |
-                                         VIRTIO_STATUS_DRIVER |
-                                         VIRTIO_STATUS_FEATURES_OK |
-                                         VIRTIO_STATUS_DRIVER_OK);
+    arch_wmb();   /* Initial queue contents must be visible when the device goes live. */
+    virtio_add_status(d, VIRTIO_STATUS_DRIVER_OK);
+}
+
+void
+virtio_fail(virtio_dev_t *d)
+{
+    virtio_add_status(d, VIRTIO_STATUS_FAILED);
 }
 
 /* ── virtqueue allocation (dispatched) ──────────────────────────────────────*/
 int
 virtio_setup_queue(virtio_dev_t *d, uint16_t qidx, virtq_t *vq)
 {
-    uint16_t  qsz;
-    uint64_t  desc_pa, avail_pa, used_pa;
-    uintptr_t desc_va, avail_va, used_va;
-
+    volatile virtio_pci_common_cfg_t *c = d->common;
+    uint16_t dev_max;
 #ifdef CONFIG_VIRTIO_MMIO
     if (d->is_mmio) {
         mmio_wr(d, VMMIO_QUEUE_SEL, qidx);
-        uint16_t dev_max = (uint16_t)mmio_rd(d, VMMIO_QUEUE_NUM_MAX);
-        /* The spec requires a power of two, and VQ_MASK(vq) = size-1 is only a
-         * valid modulo for one. With e.g. 3, `ai & (size-1)` and the device's
-         * `idx % size` diverge, so the driver reads used-ring slots the device
-         * never wrote — silent desync/stalled I/O with a broken or malicious
-         * device. No OOB (all indices stay < size <= 256). (audit L13) */
-        if (dev_max == 0 || (dev_max & (uint16_t)(dev_max - 1)))
-            return -1;
-        qsz = (dev_max < VIRTQ_SIZE) ? dev_max : (uint16_t)VIRTQ_SIZE;
-
-        if (virtio_alloc_dma_page(&desc_pa,  &desc_va)  < 0 ||
-            virtio_alloc_dma_page(&avail_pa, &avail_va) < 0 ||
-            virtio_alloc_dma_page(&used_pa,  &used_va)  < 0)
-            return -1;
-
-        mmio_wr(d, VMMIO_QUEUE_NUM, qsz);
-        mmio_wr(d, VMMIO_QUEUE_DESC_LOW,    (uint32_t)desc_pa);
-        mmio_wr(d, VMMIO_QUEUE_DESC_HIGH,   (uint32_t)(desc_pa >> 32));
-        mmio_wr(d, VMMIO_QUEUE_DRIVER_LOW,  (uint32_t)avail_pa);
-        mmio_wr(d, VMMIO_QUEUE_DRIVER_HIGH, (uint32_t)(avail_pa >> 32));
-        mmio_wr(d, VMMIO_QUEUE_DEVICE_LOW,  (uint32_t)used_pa);
-        mmio_wr(d, VMMIO_QUEUE_DEVICE_HIGH, (uint32_t)(used_pa >> 32));
-        mmio_wr(d, VMMIO_QUEUE_READY, 1);
-        vq->notify_off = 0;   /* mmio doorbell is a fixed register; index only */
-        goto common;
-    }
+        dev_max = (uint16_t)mmio_rd(d, VMMIO_QUEUE_NUM_MAX);
+    } else
 #endif
     {
-    volatile virtio_pci_common_cfg_t *c = d->common;
-    c->queue_select = qidx;
-    uint16_t dev_max = c->queue_size;
-    if (dev_max == 0 || (dev_max & (uint16_t)(dev_max - 1)))
-        return -1;                       /* must be a power of two — audit L13 */
-    qsz = (dev_max < VIRTQ_SIZE) ? dev_max : (uint16_t)VIRTQ_SIZE;
-    c->queue_size = qsz;
-
-    if (virtio_alloc_dma_page(&desc_pa,  &desc_va)  < 0 ||
-        virtio_alloc_dma_page(&avail_pa, &avail_va) < 0 ||
-        virtio_alloc_dma_page(&used_pa,  &used_va)  < 0)
-        return -1;
-
-    c->queue_desc   = desc_pa;
-    c->queue_driver = avail_pa;
-    c->queue_device = used_pa;
-    vq->notify_off  = c->queue_notify_off;
-    c->queue_enable = 1;
+        c->queue_select = qidx;
+        dev_max = c->queue_size;
     }
 
-#ifdef CONFIG_VIRTIO_MMIO
-common:
-#endif
+    /* The ring mask requires a power-of-two size. */
+    if (dev_max == 0 || (dev_max & (uint16_t)(dev_max - 1)))
+        return -1;
+    uint16_t qsz = dev_max < VIRTQ_SIZE ? dev_max : (uint16_t)VIRTQ_SIZE;
+
+    uint64_t desc_pa, avail_pa, used_pa;
+    uintptr_t desc_va, avail_va, used_va;
+    if (virtio_alloc_dma_page(&desc_pa, &desc_va) < 0)
+        return -1;
+    if (virtio_alloc_dma_page(&avail_pa, &avail_va) < 0)
+        goto free_desc;
+    if (virtio_alloc_dma_page(&used_pa, &used_va) < 0)
+        goto free_avail;
+
     vq->dev       = d;
     vq->index     = qidx;
     vq->size      = qsz;
@@ -244,5 +230,32 @@ common:
         vq->free[i] = i;
     vq->nfree = qsz;
     vq->lock  = (spinlock_t)SPINLOCK_INIT;
+
+#ifdef CONFIG_VIRTIO_MMIO
+    if (d->is_mmio) {
+        mmio_wr(d, VMMIO_QUEUE_NUM, qsz);
+        mmio_wr(d, VMMIO_QUEUE_DESC_LOW,    (uint32_t)desc_pa);
+        mmio_wr(d, VMMIO_QUEUE_DESC_HIGH,   (uint32_t)(desc_pa >> 32));
+        mmio_wr(d, VMMIO_QUEUE_DRIVER_LOW,  (uint32_t)avail_pa);
+        mmio_wr(d, VMMIO_QUEUE_DRIVER_HIGH, (uint32_t)(avail_pa >> 32));
+        mmio_wr(d, VMMIO_QUEUE_DEVICE_LOW,  (uint32_t)used_pa);
+        mmio_wr(d, VMMIO_QUEUE_DEVICE_HIGH, (uint32_t)(used_pa >> 32));
+        vq->notify_off = 0;   /* mmio doorbell is a fixed register; index only */
+        mmio_wr(d, VMMIO_QUEUE_READY, 1);
+        return 0;
+    }
+#endif
+    c->queue_size   = qsz;
+    c->queue_desc   = desc_pa;
+    c->queue_driver = avail_pa;
+    c->queue_device = used_pa;
+    vq->notify_off  = c->queue_notify_off;
+    c->queue_enable = 1;
     return 0;
+
+free_avail:
+    kva_free_pages((void *)avail_va, 1);
+free_desc:
+    kva_free_pages((void *)desc_va, 1);
+    return -1;
 }

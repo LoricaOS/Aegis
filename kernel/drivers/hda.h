@@ -22,8 +22,8 @@ void hda_init(void);
 /* 1 if an HDA codec output path is configured and /dev/audio can play. */
 int  hda_present(void);
 
-/* Append PCM (48 kHz, signed 16-bit, stereo) to the playback buffer. One
- * open/write.../close cycle plays one sound. Returns len (always accepts). */
+/* Append PCM (48 kHz, signed 16-bit, stereo) to the playback buffer.
+ * Returns bytes accepted or a negative errno when no bytes were accepted. */
 int  hda_audio_write(const void *buf, uint32_t len);
 
 /* End of a write session → start playing the accumulated buffer (once). */

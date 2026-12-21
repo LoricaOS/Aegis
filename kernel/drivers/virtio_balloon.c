@@ -124,15 +124,13 @@ virtio_balloon_init(void)
     if (virtio_negotiate(&s_dev, 0) < 0)   /* no stats/free-page-hint features */
         return;
     if (virtio_setup_queue(&s_dev, 0, &s_inflateq) < 0 ||
-        virtio_setup_queue(&s_dev, 1, &s_deflateq) < 0) {
-        s_dev.common->device_status = VIRTIO_STATUS_FAILED;
+        virtio_setup_queue(&s_dev, 1, &s_deflateq) < 0 ||
+        virtio_alloc_dma_page(&s_pfn_pa, &s_pfn_va) < 0) {
+        virtio_fail(&s_dev);
         return;
     }
-    virtio_driver_ok(&s_dev);
-
-    if (virtio_alloc_dma_page(&s_pfn_pa, &s_pfn_va) < 0)
-        return;
     s_actual = 0;
+    virtio_driver_ok(&s_dev);
     s_active = 1;
     printk("[BALLOON] OK: virtio-balloon ready\n");
 }

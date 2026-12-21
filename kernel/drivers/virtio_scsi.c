@@ -14,6 +14,7 @@
 #include "virtio.h"
 #include "blkdev.h"
 #include "arch.h"
+#include "kva.h"
 #include "printk.h"
 #include "spinlock.h"
 #include <stdint.h>
@@ -220,21 +221,19 @@ virtio_scsi_init(void)
     /* controlq, eventq, and the first request queue must all be configured. */
     if (virtio_setup_queue(&s_dev, 0, &s_ctrlq) < 0 ||
         virtio_setup_queue(&s_dev, 1, &s_eventq) < 0 ||
-        virtio_setup_queue(&s_dev, SCSI_REQUESTQ, &s_reqq) < 0) {
-        s_dev.common->device_status = VIRTIO_STATUS_FAILED;
-        return;
-    }
-    virtio_driver_ok(&s_dev);
+        virtio_setup_queue(&s_dev, SCSI_REQUESTQ, &s_reqq) < 0 ||
+        virtio_alloc_dma_page(&s_req_pa, &s_req_va) < 0)
+        goto fail;
 
-    if (virtio_alloc_dma_page(&s_req_pa, &s_req_va) < 0)
-        return;
-    for (uint32_t i = 0; i < SCSI_BOUNCE_PAGES; i++) {
+    uint32_t allocated;
+    for (allocated = 0; allocated < SCSI_BOUNCE_PAGES; allocated++) {
         uintptr_t va;
-        if (virtio_alloc_dma_page(&s_bounce_pa[i], &va) < 0)
-            return;
-        s_bounce[i] = (uint8_t *)va;
+        if (virtio_alloc_dma_page(&s_bounce_pa[allocated], &va) < 0)
+            goto free_buffers;
+        s_bounce[allocated] = (uint8_t *)va;
     }
     s_lock = (spinlock_t)SPINLOCK_INIT;
+    virtio_driver_ok(&s_dev);
 
     /* TEST UNIT READY clears the power-on UNIT ATTENTION; ignore its result. */
     irqflags_t fl = spin_lock_irqsave(&s_lock);
@@ -257,7 +256,7 @@ virtio_scsi_init(void)
     }
     spin_unlock_irqrestore(&s_lock, fl);
     if (rc < 0)
-        return;
+        goto fail;
 
     s_blk.name[0]='s'; s_blk.name[1]='c'; s_blk.name[2]='s';
     s_blk.name[3]='i'; s_blk.name[4]='0'; s_blk.name[5]='\0';
@@ -270,4 +269,12 @@ virtio_scsi_init(void)
     blkdev_register(&s_blk);
 
     printk("[SCSI] OK: virtio-scsi scsi0 %u sectors\n", (uint32_t)sectors);
+    return;
+
+free_buffers:
+    while (allocated > 0)
+        kva_free_pages(s_bounce[--allocated], 1);
+    kva_free_pages((void *)s_req_va, 1);
+fail:
+    virtio_fail(&s_dev);
 }

@@ -36,7 +36,7 @@ virtio_rng_init(void)
     if (virtio_negotiate(&s_rng_dev, 0) < 0)   /* rng has no driver features */
         return;
     if (virtio_setup_queue(&s_rng_dev, 0, &s_rng_vq) < 0) {
-        s_rng_dev.common->device_status = VIRTIO_STATUS_FAILED;
+        virtio_fail(&s_rng_dev);
         return;
     }
     virtio_driver_ok(&s_rng_dev);

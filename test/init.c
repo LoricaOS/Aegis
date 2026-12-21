@@ -235,6 +235,11 @@ static long k_stat_blocks(const void *st)
 #define K_IFLNK 0120000
 
 #define SIGCHLD 17
+#define SIGCONT 18
+#define SIGSTOP 19
+#define SIGTSTP 20
+#define SIGTTIN 21
+#define SIGTTOU 22
 #define SIGUSR1 10
 #define SIGUSR2 12
 #define SIGWINCH 28
@@ -952,6 +957,36 @@ __attribute__((used)) static void test_main(const unsigned long *stack)
         } else out("[KTEST] FAIL sigaltstack\n");
     }
 
+    /* Each default job-control stop must be reported, then return to the
+     * child's interrupted context when the parent continues it. */
+    total++;
+    {
+        const int stops[] = { SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU };
+        int ok = 1;
+        for (unsigned i = 0; i < sizeof(stops) / sizeof(stops[0]); i++) {
+            long pid = k_clone(SIGCHLD, 0, 0, 0, 0);
+            if (pid == 0) {
+                long ts[2] = { 0, 250000000L };
+                sys6(SYS_clock_nanosleep, 1, 0, (long)ts, 0, 0, 0);
+                sys3(SYS_exit, 42, 0, 0);
+            }
+            int status = 0;
+            if (pid <= 0) { ok = 0; break; }
+            ok &= sys3(SYS_kill, pid, stops[i], 0) == 0;
+            if (sys3(SYS_wait4, pid, (long)&status, 2 /* WUNTRACED */) != pid ||
+                (status & 0xff) != 0x7f) {
+                ok = 0;
+                continue;
+            }
+            ok &= status == ((stops[i] << 8) | 0x7f);
+            ok &= sys3(SYS_kill, pid, SIGCONT, 0) == 0;
+            ok &= sys3(SYS_wait4, pid, (long)&status, 0) == pid &&
+                  status == (42 << 8);
+        }
+        if (ok) { pass++; out("[KTEST] PASS job-control stop and continue\n"); }
+        else out("[KTEST] FAIL job-control stop and continue\n");
+    }
+
     /* 8. execve: fork a child that execs a SECOND binary (/bin/exectest).
      *    Validates the full exec path — ELF load of a new image + the EL0/
      *    ring-3 entry trampoline. exectest exits 42; execve only returns on
@@ -1203,6 +1238,21 @@ __attribute__((used)) static void test_main(const unsigned long *stack)
         else if (step == 3) out("[KTEST] FAIL poll pin/unpin: zero-timeout ppoll errored\n");
         else if (step == 4) out("[KTEST] FAIL poll: zero-timeout returned a count but no revents\n");
         else out("[KTEST] FAIL poll pin/unpin: ppoll returned an error\n");
+    }
+
+    /* Init's stdin is the console keyboard, which has no write path. */
+    total++;
+    {
+        struct { int fd; short events; short revents; } pfd = { 0, 0x004 /* POLLOUT */, 0 };
+        struct { long tv_sec; long tv_nsec; } zero = { 0, 0 };
+        long ready = sys6(SYS_ppoll, (long)&pfd, 1, (long)&zero, 0, 0, 0);
+        if (ready == 0 && pfd.revents == 0 &&
+            sys3(SYS_write, 0, (long)"x", 1) < 0) {
+            pass++;
+            out("[KTEST] PASS keyboard stdin is never writable\n");
+        } else {
+            out("[KTEST] FAIL keyboard stdin is never writable\n");
+        }
     }
 
     /* 8f. PTY pool slots must be released exactly once, and only after the

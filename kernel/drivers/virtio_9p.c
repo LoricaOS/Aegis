@@ -81,7 +81,7 @@ virtio_9p_init(void)
     if (virtio_negotiate(&s_dev, 0) < 0)
         return;
     if (virtio_setup_queue(&s_dev, 0, &s_reqq) < 0) {
-        s_dev.common->device_status = VIRTIO_STATUS_FAILED;
+        virtio_fail(&s_dev);
         return;
     }
     virtio_driver_ok(&s_dev);

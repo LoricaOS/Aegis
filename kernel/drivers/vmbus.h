@@ -121,6 +121,9 @@ int  vmbus_send_gpa(vmbus_channel_t *ch, const void *payload, uint32_t len,
 int  vmbus_recv(vmbus_channel_t *ch, void *buf, uint32_t buflen,
                 uint32_t *out_len, uint16_t *out_type, uint64_t *out_transid);
 
+/* Shared limit for channel polling, including waits that filter packets. */
+#define VMBUS_POLL_BUDGET 200000000u
+
 /* Spin until a packet arrives (or budget exhausted). Returns 1/0 as vmbus_recv. */
 int  vmbus_recv_wait(vmbus_channel_t *ch, void *buf, uint32_t buflen,
                      uint32_t *out_len, uint16_t *out_type, uint64_t *out_transid);
