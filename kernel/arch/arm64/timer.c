@@ -36,7 +36,7 @@
 
 static uint64_t s_freq;             /* CNTFRQ_EL0 */
 static uint64_t s_ns_per_cnt_fp = 0;  /* (1e9 << 32) / cntfrq — ns/count Q32 */
-static uint64_t s_interval;
+static uint64_t s_tick_origin;     /* counter at BSP timer initialization */
 static volatile uint64_t s_ticks;
 static volatile int s_shutdown;
 static uint64_t s_epoch_sec;        /* wall clock offset (NTP) */
@@ -46,12 +46,29 @@ void gic_enable_ppi(uint32_t intid);
 void pi5_fan_governor(void);   /* native/pi5_thermal.c — temp→fan-speed curve */
 #endif
 
-static inline void
-rearm(void)
+static inline uint64_t
+timer_counter(void)
 {
     uint64_t now;
-    __asm__ volatile("mrs %0, " TMR_CT_EL0 : "=r"(now));
-    __asm__ volatile("msr " TMR_CVAL_EL0 ", %0" : : "r"(now + s_interval));
+    __asm__ volatile("isb\n\tmrs %0, " TMR_CT_EL0 : "=r"(now));
+    return now;
+}
+
+/* Anchor the next compare to the original 100 Hz schedule. A late PPI
+ * accounts for all elapsed ticks without replaying the missed IRQ work. */
+static uint64_t
+rearm(void)
+{
+    uint64_t now = timer_counter();
+    uint64_t elapsed = now - s_tick_origin;
+    /* Split off whole seconds before scaling. Round the next boundary up
+     * so even a fractional counter period never fires a tick early. */
+    uint64_t within_sec = elapsed % s_freq;
+    uint64_t tick = within_sec * TIMER_HZ / s_freq;
+    uint64_t next = ((tick + 1) * s_freq + TIMER_HZ - 1) / TIMER_HZ;
+    uint64_t deadline = now - within_sec + next;
+    __asm__ volatile("msr " TMR_CVAL_EL0 ", %0\n\tisb" : : "r"(deadline));
+    return (elapsed / s_freq) * TIMER_HZ + tick;
 }
 
 void
@@ -60,11 +77,11 @@ timer_init(void)
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(s_freq));
     if (s_freq == 0)
         s_freq = 62500000;          /* QEMU default 62.5 MHz */
-    s_interval = s_freq / TIMER_HZ;
     /* ns/count in Q32 fixed point — u128 multiply (inline) instead of u128
      * divide (__udivti3 libcall the freestanding kernel can't link). */
     s_ns_per_cnt_fp = (1000000000ULL << 32) / s_freq;
 
+    s_tick_origin = timer_counter();
     rearm();
     __asm__ volatile("msr " TMR_CTL_EL0 ", %0" : : "r"(1UL));  /* enable, unmasked */
     /* The timer PPI is enabled per-core in gic_cpu_init. */
@@ -75,8 +92,7 @@ timer_init(void)
 #endif
 }
 
-/* timer_ap_init — arm THIS AP's virtual timer (BSP timer_init already
- * computed s_interval). No print; the PPI is enabled by gic_cpu_init. */
+/* The BSP established the time base. Each AP programs its own compare. */
 void
 timer_ap_init(void)
 {
@@ -93,10 +109,10 @@ void native_watchdog_tick(void);   /* kernel/arch/arm64/main.c — petted watchd
 void
 timer_irq(void)
 {
-    rearm();
+    uint64_t ticks = rearm();
     uint32_t cpu = percpu_self()->cpu_id;
     if (cpu == 0) {
-        s_ticks++;
+        s_ticks = ticks;
 #ifdef AEGIS_BOOT_NATIVE
         native_watchdog_tick(); /* pet BCM2712 watchdog during its boot window */
         {
@@ -193,8 +209,7 @@ arch_clock_mono_ns(void)
 {
     if (!s_freq || !s_ns_per_cnt_fp)
         return s_ticks * (1000000000ULL / TIMER_HZ);
-    uint64_t v;
-    __asm__ volatile("mrs %0, " TMR_CT_EL0 : "=r"(v));
+    uint64_t v = timer_counter();
     return (uint64_t)(((__uint128_t)v * s_ns_per_cnt_fp) >> 32);
 }
 

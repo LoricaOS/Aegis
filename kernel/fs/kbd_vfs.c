@@ -47,25 +47,16 @@ console_tty_write_out(tty_t *tty, const char *buf, uint32_t len)
 	return (int)len;
 }
 
-/* console_tty_read_raw — backend callback: read one raw character from the
- * PS/2 (or USB HID) keyboard ring buffer.  Blocks until a key is pressed
- * or a signal interrupts. */
+/* Console VMIN=0 reads retain their immediate keyboard poll. */
 static int
-console_tty_read_raw(tty_t *tty, char *out, int *interrupted)
+console_tty_read_raw(tty_t *tty, char *out, uint64_t deadline_ns)
 {
 	(void)tty;
-	*out = kbd_read_interruptible(interrupted);
-	return (*interrupted) ? 0 : 1;
-}
-
-/* console_tty_poll_raw — non-blocking single-char poll from keyboard
- * ring buffer.  Returns 1 and stores the character in *out if available,
- * 0 if no data.  Used when VMIN=0 (non-blocking raw mode). */
-static int
-console_tty_poll_raw(tty_t *tty, char *out)
-{
-	(void)tty;
-	return kbd_poll(out);
+	if (deadline_ns != TTY_WAIT_FOREVER)
+		return kbd_poll(out);
+	int interrupted = 0;
+	*out = kbd_read_interruptible(&interrupted);
+	return interrupted ? -EINTR : 1;
 }
 
 /* console_tty_init — set up the console tty with defaults + callbacks. */
@@ -78,7 +69,6 @@ console_tty_init(void)
 	s_console_tty.termios.c_oflag = 0;
 	s_console_tty.write_out = console_tty_write_out;
 	s_console_tty.read_raw  = console_tty_read_raw;
-	s_console_tty.poll_raw  = console_tty_poll_raw;
 	/* Apply deferred fg_pgrp set before console was initialized */
 	s_console_tty.fg_pgrp   = kbd_get_tty_pgrp();
 	tty_set_console(&s_console_tty);

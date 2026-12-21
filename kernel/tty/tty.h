@@ -62,6 +62,8 @@ _Static_assert(sizeof(k_termios_t) == 60,
 
 /* ── tty_t — shared TTY abstraction ──────────────────────────────── */
 
+#define TTY_WAIT_FOREVER UINT64_MAX
+
 typedef struct tty {
     k_termios_t termios;
     uint32_t    fg_pgrp;
@@ -74,11 +76,9 @@ typedef struct tty {
 
     /* Backend callbacks — set by console or PTY driver */
     int  (*write_out)(struct tty *tty, const char *buf, uint32_t len);
-    int  (*read_raw)(struct tty *tty, char *out, int *interrupted);
-    /* poll_raw — non-blocking single-char read.  Returns 1 and stores
-     * the character in *out if available, 0 if no data.  Used when
-     * VMIN=0 (non-blocking raw mode).  NULL = not supported. */
-    int  (*poll_raw)(struct tty *tty, char *out);
+    /* One byte, 0 on timeout or negative errno. A zero deadline polls,
+     * TTY_WAIT_FOREVER blocks, otherwise use absolute monotonic ns. */
+    int  (*read_raw)(struct tty *tty, char *out, uint64_t deadline_ns);
     void *ctx;   /* backend-private data */
 } tty_t;
 

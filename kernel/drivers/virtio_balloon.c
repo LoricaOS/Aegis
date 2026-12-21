@@ -5,17 +5,15 @@
  * can reclaim them, or "deflates" to take pages back. Enables memory overcommit
  * for cloud/VM hosts.
  *
- * Driven from the 100 Hz PIT poll (no interrupts): each tick moves at most one
- * batch (256 pages) toward the target, so it ramps without stalling the timer.
- * Pages handed out are tracked so deflate returns the same ones.
+ * The BSP's 100 Hz timer poll is the sole queue user. Each tick can retire
+ * one batch and post the next, but never waits for the device.
  *
  * References: VIRTIO v1.0 §5.5 Memory Balloon Device.
  */
 #include "virtio.h"
-#include "arch.h"
 #include "pmm.h"
 #include "printk.h"
-#include "spinlock.h"
+#include <stddef.h>
 #include <stdint.h>
 
 #define VIRTIO_BALLOON_MODERN  0x1045u
@@ -24,7 +22,6 @@
 #define BALLOON_PFN_SHIFT      12u
 #define BALLOON_BATCH          256u                 /* pages per request */
 #define BALLOON_MAX_PAGES      16384u               /* cap: 64 MiB tracked */
-#define BALLOON_POLL_BUDGET    2000000u
 
 static virtio_dev_t s_dev;
 static virtq_t      s_inflateq, s_deflateq;
@@ -35,28 +32,26 @@ static uint64_t  s_pfn_pa;
 static uint64_t  s_given[BALLOON_MAX_PAGES];   /* phys we've handed to the host */
 static uint32_t  s_actual;       /* pages currently inflated */
 static uint32_t  s_capped;       /* logged the cap-hit once */
+/* Both queues share a single DMA buffer. Until the matching completion,
+ * keep it and all pages in the batch pinned, even if the target changes. */
+static virtq_t  *s_pending;
+static uint16_t  s_head;
+static uint32_t  s_count;
 
 static inline uint32_t cfg_num_pages(void) { return *(volatile uint32_t *)(s_dev.devcfg + 0); }
 static inline void     cfg_set_actual(uint32_t a) { *(volatile uint32_t *)(s_dev.devcfg + 4) = a; }
 
-/* Post the s_pfn buffer (n PFNs) on the given queue and wait for completion. */
+/* Failure means the device never saw the request. */
 static int
 balloon_submit(virtq_t *vq, uint32_t n)
 {
     virtq_buf_t seg = { s_pfn_pa, n * 4u, 0 };   /* device reads the PFN list */
-    uint16_t head;
-    if (virtq_publish_chain(vq, &seg, 1, &head) < 0)
+    if (virtq_publish_chain(vq, &seg, 1, &s_head) < 0)
         return -1;
+    s_pending = vq;
+    s_count = n;
     virtq_notify(vq);
-    uint16_t cid; uint32_t len;
-    for (uint32_t b = 0; b < BALLOON_POLL_BUDGET; b++) {
-        if (virtq_poll_used(vq, &cid, &len)) {
-            virtq_free_chain(vq, cid);
-            return 0;
-        }
-        arch_pause();
-    }
-    return -1;
+    return 0;
 }
 
 void
@@ -64,6 +59,22 @@ virtio_balloon_poll(void)
 {
     if (!s_active)
         return;
+
+    if (s_pending) {
+        uint16_t cid;
+        uint32_t len;
+        if (!virtq_poll_used(s_pending, &cid, &len) || cid != s_head)
+            return;
+        virtq_free_chain(s_pending, s_head);
+        if (s_pending == &s_inflateq) {
+            s_actual += s_count;
+        } else {
+            for (uint32_t i = 0; i < s_count; i++)
+                pmm_free_page(s_given[--s_actual]);
+        }
+        cfg_set_actual(s_actual);
+        s_pending = NULL;
+    }
 
     uint32_t target = cfg_num_pages();
     if (target > BALLOON_MAX_PAGES) {
@@ -88,11 +99,7 @@ virtio_balloon_poll(void)
             pfns[got] = (uint32_t)(pa >> BALLOON_PFN_SHIFT);
             got++;
         }
-        if (got > 0 && balloon_submit(&s_inflateq, got) == 0) {
-            s_actual += got;
-            cfg_set_actual(s_actual);
-            printk("[BALLOON] inflated to %u pages\n", s_actual);
-        } else {
+        if (got > 0 && balloon_submit(&s_inflateq, got) < 0) {
             /* Submit failed — return any pages we grabbed. */
             for (uint32_t i = 0; i < got; i++)
                 pmm_free_page(s_given[s_actual + i]);
@@ -104,13 +111,7 @@ virtio_balloon_poll(void)
         volatile uint32_t *pfns = (volatile uint32_t *)s_pfn_va;
         for (uint32_t i = 0; i < give; i++)
             pfns[i] = (uint32_t)(s_given[s_actual - 1u - i] >> BALLOON_PFN_SHIFT);
-        if (balloon_submit(&s_deflateq, give) == 0) {
-            for (uint32_t i = 0; i < give; i++)
-                pmm_free_page(s_given[s_actual - 1u - i]);
-            s_actual -= give;
-            cfg_set_actual(s_actual);
-            printk("[BALLOON] deflated to %u pages\n", s_actual);
-        }
+        (void)balloon_submit(&s_deflateq, give);
     }
 }
 
@@ -130,6 +131,7 @@ virtio_balloon_init(void)
         return;
     }
     s_actual = 0;
+    s_pending = NULL;
     virtio_driver_ok(&s_dev);
     s_active = 1;
     printk("[BALLOON] OK: virtio-balloon ready\n");

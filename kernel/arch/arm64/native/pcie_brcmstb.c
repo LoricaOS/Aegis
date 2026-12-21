@@ -608,6 +608,7 @@ pcie_brcmstb_init(void)
                "devmem baseline at phys 0x%lx)\n", reset_val, BCM_RESET_PHYS);
     }
 
+#ifdef AEGIS_DEBUG
     /* DIAGNOSTIC (temporary): every rescal/reset-ordering variant tried
      * this session has produced byte-identical "garbage" at both
      * pcie1[0x0] (vendor/device ID) and rescal STATUS, including after a
@@ -637,6 +638,7 @@ pcie_brcmstb_init(void)
            (unsigned)r32(0x00), (unsigned)r32(PCIE_MISC_MISC_CTRL),
            (unsigned)r32(PCIE_MISC_HARD_DEBUG), (unsigned)r32(PCIE_MISC_PCIE_CTRL),
            (unsigned)r32(PCIE_MISC_PCIE_STATUS));
+#endif
 
     /* DIAGNOSTIC (temporary): a real Linux boot on this exact board reads
      * pcie1[0x0]=0x271214e4 (BCM2712 vendor/device ID) and rescal

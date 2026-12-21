@@ -229,6 +229,10 @@ rp1_usb_init(void)
 #define GEM_NSR           0x008      /* Network Status; bit2 = MDIO IDLE */
 #define GEM_MAN           0x034      /* PHY Maintenance (MDIO) */
 #define ETH_PHY_ADDR      1          /* ethernet-phy@1 (DTB) */
+#define BMSR_LINK         (1u << 2)
+#define BMSR_AN_COMPLETE  (1u << 5)
+#define PHY_POLL_MS       50u
+#define PHY_TIMEOUT_MS    4000u
 
 /* rp1_delay_ms — busy-wait using the physical counter (self-contained). */
 static void
@@ -242,12 +246,13 @@ rp1_delay_ms(uint32_t ms)
 }
 
 /* gem_mdio_wait — spin until the MDIO PHY-maintenance op finishes (NSR.IDLE). */
-static void
+static int
 gem_mdio_wait(void)
 {
     for (int i = 0; i < 1000000; i++)
         if (rp1_r(RP1_ETH_BASE + GEM_NSR) & (1u << 2))
-            break;
+            return 1;
+    return 0;
 }
 
 /* Clause-22 MDIO via the GEM MAN register. Only boot may wait for it. */
@@ -263,17 +268,18 @@ static uint16_t
 gem_mdio_read(uint8_t phy, uint8_t reg)
 {
     gem_mdio_start_read(phy, reg);
-    gem_mdio_wait();
+    if (!gem_mdio_wait())
+        return UINT16_MAX;   /* treat a timeout like an absent PHY */
     return (uint16_t)(rp1_r(RP1_ETH_BASE + GEM_MAN) & 0xFFFFu);
 }
 
-static void
+static int
 gem_mdio_write(uint8_t phy, uint8_t reg, uint16_t val)
 {
     rp1_w(RP1_ETH_BASE + GEM_MAN,
           (1u << 30) | (1u << 28) | ((phy & 0x1Fu) << 23) |
           ((reg & 0x1Fu) << 18) | (2u << 16) | val);  /* SOF=01, OP=01(write) */
-    gem_mdio_wait();
+    return gem_mdio_wait();
 }
 
 /* RP1 GEM DMA offset: IDENTITY (0). Read from the firmware's own known-good GEM
@@ -393,6 +399,15 @@ static int gem_link_state(netdev_t *dev)
 static void
 gem_setup(void)
 {
+    /* Firmware clears the address filter. Require a nonzero unicast address
+     * before allocating DMA rings or enabling the GEM. */
+    uint8_t *mac = s_gem.dev.mac;
+    if (vc_get_mac(mac) != 0 || (mac[0] & 1u) ||
+        !(mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5])) {
+        printk("[RP1] eth: no valid mailbox MAC, skipping Ethernet\n");
+        return;
+    }
+
     s_gem.rx_ring = (volatile uint32_t *)kva_alloc_pages_low_nc(1);
     s_gem.rx_bufs = (uint8_t *)kva_alloc_pages_low_nc(RX_DESCS);
     s_gem.tx_ring = (volatile uint32_t *)kva_alloc_pages_low_nc(1);
@@ -430,12 +445,9 @@ gem_setup(void)
     rp1_w(RP1_ETH_BASE + GEM_TBQP, (uint32_t)td);
     rp1_w(RP1_ETH_BASE + GEM_TBQPH, (uint32_t)(td >> 32));
 
-    /* MAC via the VideoCore mailbox (firmware clears the GEM address filter). */
-    if (vc_get_mac(s_gem.dev.mac) != 0)
-        printk("[RP1] eth: mailbox MAC fetch failed\n");
-    uint32_t sab = s_gem.dev.mac[0] | ((uint32_t)s_gem.dev.mac[1] << 8) |
-                   ((uint32_t)s_gem.dev.mac[2] << 16) | ((uint32_t)s_gem.dev.mac[3] << 24);
-    uint32_t sat = s_gem.dev.mac[4] | ((uint32_t)s_gem.dev.mac[5] << 8);
+    uint32_t sab = mac[0] | ((uint32_t)mac[1] << 8) |
+                   ((uint32_t)mac[2] << 16) | ((uint32_t)mac[3] << 24);
+    uint32_t sat = mac[4] | ((uint32_t)mac[5] << 8);
     rp1_w(RP1_ETH_BASE + GEM_SA1B, sab);     /* program our unicast filter */
     rp1_w(RP1_ETH_BASE + GEM_SA1T, sat);     /* (writing SA1T activates it)  */
     rp1_w(RP1_ETH_BASE + GEM_NCR,
@@ -456,9 +468,7 @@ gem_setup(void)
            s_gem.dev.mac[3], s_gem.dev.mac[4], s_gem.dev.mac[5]);
 }
 
-/* rp1_eth_probe — step-0 for Ethernet: enable the GEM's clock gates (unlike USB,
- * the Ethernet clocks may be off at handoff) and dump identification registers
- * to confirm the Cadence GEM is reachable + clocked. */
+/* The boot-time probe finishes before net_init looks up eth0. */
 static void
 rp1_eth_probe(void)
 {
@@ -469,16 +479,29 @@ rp1_eth_probe(void)
            rp1_r(RP1_ETH_BASE + GEM_NCFGR), rp1_r(RP1_ETH_BASE + GEM_DCFG1));
     uint16_t id1 = gem_mdio_read(ETH_PHY_ADDR, 2);   /* PHYID1 */
     uint16_t id2 = gem_mdio_read(ETH_PHY_ADDR, 3);   /* PHYID2 */
-    /* Firmware tears the network down after netboot ("Stopping network"), so
-     * the link is dropped at handoff. Restart auto-negotiation (BMCR: ANEG
-     * enable bit12 + restart bit9) and give it time to complete. */
-    gem_mdio_write(ETH_PHY_ADDR, 0, 0x1200);
-    rp1_delay_ms(4000);
-    (void)gem_mdio_read(ETH_PHY_ADDR, 1);            /* BMSR link bit latches low */
-    uint16_t bmsr = gem_mdio_read(ETH_PHY_ADDR, 1);
+    /* Firmware tears down networking after netboot. Restart negotiation
+     * (BMCR enable + restart), retaining the full window for slow links. */
+    if (!gem_mdio_write(ETH_PHY_ADDR, 0, 0x1200)) {
+        printk("[RP1] eth: PHY restart timed out\n");
+        return;
+    }
+    const uint16_t ready = BMSR_LINK | BMSR_AN_COMPLETE;
+    uint16_t bmsr = 0;
+    for (unsigned elapsed = 0; elapsed < PHY_TIMEOUT_MS; elapsed += PHY_POLL_MS) {
+        rp1_delay_ms(PHY_POLL_MS);
+        /* BMSR link latches low. Clear it and use only the current sample.
+         * An absent PHY reads all ones, including both readiness bits. */
+        if (gem_mdio_read(ETH_PHY_ADDR, 1) == UINT16_MAX ||
+            (bmsr = gem_mdio_read(ETH_PHY_ADDR, 1)) == UINT16_MAX) {
+            printk("[RP1] eth: PHY status unavailable\n");
+            return;
+        }
+        if ((bmsr & ready) == ready)
+            break;
+    }
     pr_dbg("[RP1] eth: PHY@%u id=0x%x%x BMSR=0x%x link=%u autoneg_done=%u\n",
            ETH_PHY_ADDR, id1, id2, bmsr, (bmsr >> 2) & 1u, (bmsr >> 5) & 1u);
-    if (bmsr && bmsr != UINT16_MAX)
+    if ((bmsr & ready) == ready)
         gem_setup();
 }
 
