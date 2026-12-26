@@ -260,14 +260,10 @@ vmm_init(void)
 #endif
     pr_dbg("[VMM] diagnostic: step 2 (device window) done\n");
 
-    /* 2b. Extra device block for the platform UART, if it falls outside
-     *    the PA[0,1GB) window above -- real Pi 5 doesn't: its PL011 sits
-     *    at 0x107D001000 (1GB-block index 65, confirmed this session's
-     *    native-boot bring-up), well past QEMU-virt's low MMIO window.
-     *    No-op on QEMU (arch_mm_get_uart_phys() == 0x09000000, already
-     *    inside block 0 above). Needed before main.c's post-vmm_init
-     *    serial_set_base(arch_dmap(arch_mm_get_uart_phys())) call, or
-     *    that resolves to an unmapped VA and faults/hangs. */
+    /* 2b. The Pi 5 PL011 at 0x107D001000 needs its own 1 GB device
+     * block (index 65). QEMU virt's UART at 0x09000000 already lies in
+     * block 0. The mapping must exist before main.c rebases the UART
+     * through arch_dmap() after vmm_init or serial output may hang. */
     {
         uint64_t uart_pa = arch_mm_get_uart_phys();
         uint64_t block   = uart_pa & ~0x3FFFFFFFUL;
@@ -533,20 +529,6 @@ vmm_pte_of_user_raw(uint64_t pml4_phys, uint64_t virt)
     /* Boundary contract: return the ABSTRACT form (callers test
      * VMM_FLAG_SHARED etc. against this). */
     return hw ? arch_pte_to_flags(hw) : 0;
-}
-
-/* DIAGNOSTIC (temporary, RPi5 native-boot kva_map_mmio investigation):
- * the literal hardware leaf PTE for a KERNEL (TTBR1) mapping, no
- * abstract-flag translation -- lets a caller directly inspect AttrIdx/SH/
- * AF/output-address bits rather than trust a derived value. */
-uint64_t
-vmm_debug_raw_kernel_pte(uint64_t virt)
-{
-    irqflags_t fl = spin_lock_irqsave(&vmm_lock);
-    uint64_t *pte = walk_to_pte(s_ttbr1_phys, virt);
-    uint64_t hw = pte ? *pte : 0;
-    spin_unlock_irqrestore(&vmm_lock, fl);
-    return hw;
 }
 
 void

@@ -11,6 +11,10 @@ def run(*args, **kw):
     p = subprocess.run(args, capture_output=True, timeout=60, **kw)
     if p.returncode:
         raise AssertionError(f'{args} failed ({p.returncode}): {p.stdout!r} {p.stderr!r}')
+    # debugfs exits zero even when an individual command fails. Only its
+    # startup version banner belongs on stderr for these fixtures.
+    if args[0] == 'debugfs' and not re.fullmatch(rb'debugfs [0-9][^\n]*\n?', p.stderr):
+        raise AssertionError(f'{args} reported {p.stderr!r}')
     return p.stdout
 
 
@@ -19,7 +23,23 @@ def edit(image, commands):
 
 
 def fsck(image):
+    # A forced check may exit successfully for a volume left unclean.
+    with image.open('rb') as f:
+        f.seek(1024)
+        sb = f.read(1024)
+    assert struct.unpack_from('<HH', sb, 56) == (0xef53, 1), image
+    assert not sb[96] & 4, f'{image} still needs journal recovery'
+    assert not struct.unpack_from('<I', sb, 232)[0], f'{image} still has orphans'
     run('e2fsck', '-fn', image)
+
+
+def check_truncate(exe, image):
+    run(exe, image, 'modern-split-check')
+    fsck(image)
+    stat = run('debugfs', '-R', 'stat /report', image)
+    # debugfs also prints a fragment size, usually zero even for a large file.
+    assert re.search(rb'(?m)^User:.*\bSize:\s+0\b', stat), stat
+    assert re.search(rb'\bBlockcount:\s+0\b', stat), stat
 
 
 def digest(image):
@@ -42,7 +62,7 @@ def tag(image, bs):
 def cuts(root, exe, image, fs):
     """The rename must be old or new at every crash. Save the committed,
     uncheckpointed state for an independent Linux replay and re-crash it."""
-    broken, committed = root/'crash', root/'committed'
+    broken, committed = root/'crash', root/f'{fs}-committed'
     journal = tag(image,4096)
     old = new = 0
     for n in range(1,150):
@@ -50,6 +70,8 @@ def cuts(root, exe, image, fs):
         p = subprocess.run([exe,broken,'modern-replace'],env=dict(os.environ,POWER_CUT=str(n)),
                            timeout=30)
         if not p.returncode:
+            assert run(exe,broken,'modern-recover-rename').strip()==b'new'
+            fsck(broken)
             break
         assert p.returncode==77, (fs,n,p.returncode)
         with broken.open('rb') as f:
@@ -58,10 +80,10 @@ def cuts(root, exe, image, fs):
             f.seek(1120)
             dirty = f.read(1)[0] & 4
         if dirty:
-            run(exe,broken,'modern-badro')
+            run(exe,broken,'modern-dirty')
         if start and not new:
             shutil.copyfile(broken,committed)
-        result = run(exe,broken,'modern-recover').strip()
+        result = run(exe,broken,'modern-recover-rename').strip()
         assert result in (b'old',b'new')
         old += result==b'old'
         new += result==b'new'
@@ -75,16 +97,18 @@ def cuts(root, exe, image, fs):
     for fault in range(2,n-1):
         shutil.copyfile(image,broken)
         run(exe,broken,'modern-failure',env=dict(os.environ,FAULT_AT=str(fault)))
-        assert run(exe,broken,'modern-recover').strip() in (b'old',b'new')
+        assert run(exe,broken,'modern-recover-rename').strip() in (b'old',b'new')
         fsck(broken)
     for k in range(1,80):
         shutil.copyfile(committed,broken)
-        p = subprocess.run([exe,broken,'modern-recover'],env=dict(os.environ,POWER_CUT=str(k)),
+        p = subprocess.run([exe,broken,'modern-recover-rename'],env=dict(os.environ,POWER_CUT=str(k)),
                            stdout=subprocess.PIPE,timeout=30)
         if not p.returncode:
+            assert p.stdout.strip()==b'new'
+            fsck(broken)
             break
         assert p.returncode==77
-        assert run(exe,broken,'modern-recover').strip()==b'new'
+        assert run(exe,broken,'modern-recover-rename').strip()==b'new'
         fsck(broken)
     assert 3<k<80
     for pos in (journal+4096+15,journal+8192+111):
@@ -112,6 +136,8 @@ def data_cuts(root, exe, image, fs):
         p = subprocess.run([exe,broken,'modern-data'],env=dict(os.environ,POWER_CUT=str(n)),
                            timeout=30)
         if not p.returncode:
+            assert run('debugfs','-R','cat /report',broken)==payload
+            fsck(broken)
             break
         assert p.returncode==77
         if not new:
@@ -124,7 +150,7 @@ def data_cuts(root, exe, image, fs):
         assert run('debugfs','-R','cat /report',broken)==(payload if new else b'old')
         fsck(broken)
     assert old and new and n<150
-    run('e2fsck','-y','-E','journal_only',saved)
+    assert b'recovering journal' in run('e2fsck','-y','-E','journal_only',saved)
     assert run('debugfs','-R','cat /report',saved)==payload
     fsck(saved)
     print(f'{fs}: {old} old + {new} new data cuts; eviction and escaped replay PASS',flush=True)
@@ -133,7 +159,7 @@ def data_cuts(root, exe, image, fs):
 def series_cuts(root, exe, image, fs):
     """Three writes without intervening fsync: both log windows and reuse.
     Inject errors into every write/flush including final fsync retirement."""
-    trial, saved = root/'series', root/'alternate'
+    trial, saved = root/'series', root/f'{fs}-alternate'
     versions = (b'old',b'one',b'two',b'new')
     journal = tag(image,4096)
     seen = []
@@ -148,7 +174,7 @@ def series_cuts(root, exe, image, fs):
             f.seek(journal+28)
             start=int.from_bytes(f.read(4),'big')
         if start:
-            run(exe,trial,'modern-badro')
+            run(exe,trial,'modern-dirty')
             if start!=1 and b'two' not in seen:
                 shutil.copyfile(trial,saved)
         result=run(exe,trial,'modern-read-series').strip()
@@ -158,6 +184,7 @@ def series_cuts(root, exe, image, fs):
         fsck(trial)
     assert n<100 and tuple(seen)==versions
     assert run(exe,trial,'modern-ro').strip()==b'new'
+    fsck(trial)
     assert b'recovering journal' in run('e2fsck','-y','-E','journal_only',saved)
     assert run('debugfs','-R','cat /report',saved)==b'two'
     fsck(saved)
@@ -180,10 +207,10 @@ def incoming(root, exe, image, fs):
     shutil.copyfile(image,foreign)
     block=int(run('debugfs','-R','bmap /report 0',foreign))
     edit(foreign,f'journal_open -c -v 3\njournal_write -b {block} {payload}\njournal_close\n')
-    run(exe,foreign,'modern-badro')
+    run(exe,foreign,'modern-dirty')
     offline=root/'offline'
     shutil.copyfile(foreign,offline)
-    run(exe,offline,'modern-offline')
+    assert run(exe,offline,'modern-offline').strip()==fs.encode()
     assert run('debugfs','-R','cat /report',offline)==b'new'
     fsck(offline)
     print(f'{fs}: offline probe and confirmed replay without mounting PASS',flush=True)
@@ -220,7 +247,7 @@ def history(root, exe, image, fs):
         fsck(disk)
     shutil.copyfile(image,disk)
     run(exe,disk,'modern-orphans')
-    run(exe,disk,'modern-badro')
+    run(exe,disk,'modern-dirty')
     run(exe,disk,'modern-cleanup')
     fsck(disk)
     print(f'{fs}: multi-commit ring, revoke, wrap, incomplete tail and orphans PASS',flush=True)
@@ -297,8 +324,10 @@ def root_faults(root, exe):
         base=root/'trace-base'
         shutil.copyfile(image,base)
         shutil.copyfile(image,trial)
+        trace.unlink(missing_ok=True)
         run(exe,trial,'root-'+mode,env=dict(os.environ,IO_TRACE=str(trace)))
         fsck(trial)
+        assert run('debugfs','-R','cat /report',trial)==versions[-1]
         replay_trace(exe,base,trial,trace,mode,versions)
 
 
@@ -312,7 +341,9 @@ def replay_trace(exe, image, trial, trace, mode, versions):
         while line:=log.readline():
             if line!=b'flush\n':
                 sector,count=map(int,line.split())
-                pending.append((sector*512,log.read(count*512)))
+                data=log.read(count*512)
+                assert count>0 and len(data)==count*512, 'incomplete write trace'
+                pending.append((sector*512,data))
                 continue
             # Compare a reverse-prefix controller and torn writes inside
             # each barrier epoch. No write crosses a completed barrier.
@@ -364,11 +395,14 @@ def check_journal(root, exe):
                 cuts(root,exe,image,fs)
                 data_cuts(root,exe,image,fs)
                 series_cuts(root,exe,image,fs)
-            print(bs,run(exe,image,'modern-exercise').decode().strip(),flush=True)
+            result=run(exe,image,'modern-exercise').decode().strip()
+            assert result.startswith(fs+':'), (fs,bs,result)
+            print(bs,result,flush=True)
             fsck(image)
             assert run('debugfs','-R','cat /file',image)==b'persist'
             run(exe,image,'modern-replace')
             assert run(exe,image,'modern-ro').strip()==b'new'
+            assert run(exe,image,'modern-recover-rename').strip()==b'new'
             fsck(image)
             if fs=='ext4':
                 for offset in (1024+200,max(2048,bs)+12):
@@ -398,8 +432,7 @@ def check_journal(root, exe):
     stat=run('debugfs','-R','stat /report',image)
     assert stat.count(b'ETB0')>=2,stat
     assert b'Type: regular' in run('debugfs','-R','stat /index/added',image)
-    run(exe,image,'modern-split-check')
-    fsck(image)
+    check_truncate(exe, image)
     print('ext4: split, unwritten conversion, HTree edit, cold read and truncate PASS')
     image.unlink()
     run('mke2fs','-q','-F','-t','ext3','-b','1024','-N','128','-g','1024',image,'8M')
@@ -485,6 +518,6 @@ def check_exfat(root, exe):
     flip(image,offset(first)+pos+2)
     for at in (120,12*512+120,106):
         flip(image,at)
-        run(exe,image,'modern-badrw')
+        run(exe,image,'modern-unsupported' if at==106 else 'modern-badrw')
         flip(image,at)
     print('exFAT: replacement, >4 GiB append, cold read, checksums and fsck PASS')

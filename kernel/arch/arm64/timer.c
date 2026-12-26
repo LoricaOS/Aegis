@@ -35,11 +35,9 @@
 #endif
 
 static uint64_t s_freq;             /* CNTFRQ_EL0 */
-static uint64_t s_ns_per_cnt_fp = 0;  /* (1e9 << 32) / cntfrq — ns/count Q32 */
 static uint64_t s_tick_origin;     /* counter at BSP timer initialization */
 static volatile uint64_t s_ticks;
 static volatile int s_shutdown;
-static uint64_t s_epoch_sec;        /* wall clock offset (NTP) */
 
 void gic_enable_ppi(uint32_t intid);
 #ifdef AEGIS_BOOT_NATIVE
@@ -77,9 +75,6 @@ timer_init(void)
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(s_freq));
     if (s_freq == 0)
         s_freq = 62500000;          /* QEMU default 62.5 MHz */
-    /* ns/count in Q32 fixed point — u128 multiply (inline) instead of u128
-     * divide (__udivti3 libcall the freestanding kernel can't link). */
-    s_ns_per_cnt_fp = (1000000000ULL << 32) / s_freq;
 
     s_tick_origin = timer_counter();
     rearm();
@@ -200,29 +195,15 @@ arch_tsc_hz(void)
     return s_freq;
 }
 
-/* arch_clock_mono_ns — nanoseconds since counter start, from the generic
- * timer's free-running CNTVCT (ns resolution; the tick counter is 10 ms-
- * quantized, which made musl mkstemp temp names collide across processes —
- * see the x86 pit.c twin). 128-bit intermediate avoids v*1e9 overflow. */
+/* Nanoseconds since counter start. Split off whole seconds as in rearm()
+ * so rounding never accumulates. CNTFRQ_EL0 is 32 bits, so the remaining
+ * count times 10^9 fits in 64 bits even at the maximum frequency. */
 uint64_t
 arch_clock_mono_ns(void)
 {
-    if (!s_freq || !s_ns_per_cnt_fp)
+    if (!s_freq)
         return s_ticks * (1000000000ULL / TIMER_HZ);
-    uint64_t v = timer_counter();
-    return (uint64_t)(((__uint128_t)v * s_ns_per_cnt_fp) >> 32);
-}
-
-void
-arch_clock_gettime(uint64_t *sec, uint64_t *nsec)
-{
-    uint64_t ns = arch_clock_mono_ns();
-    if (sec)  *sec  = s_epoch_sec + ns / 1000000000ULL;
-    if (nsec) *nsec = ns % 1000000000ULL;
-}
-
-void
-arch_clock_settime(uint64_t sec)
-{
-    s_epoch_sec = sec - arch_clock_mono_ns() / 1000000000ULL;
+    uint64_t count = timer_counter();
+    return (count / s_freq) * 1000000000ULL +
+           (count % s_freq) * 1000000000ULL / s_freq;
 }

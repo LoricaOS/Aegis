@@ -142,15 +142,8 @@ static uint64_t layout_open(aegis_process_t *proc, const char *name, uint64_t ge
     c->touched=0;
     vfs_file_t file = { .ops=&layout_ops, .priv=c, .flags=VFS_FD_CLOEXEC,
                         .kflags=VFS_KF_NOEXEC };
-    irqflags_t fl = spin_lock_irqsave(&proc->fd_table->lock);
-    for (int fd=0; fd<PROC_MAX_FDS; fd++) {
-        if (!proc->fd_table->fds[fd].ops) {
-            proc->fd_table->fds[fd] = file;
-            spin_unlock_irqrestore(&proc->fd_table->lock,fl);
-            return (uint64_t)fd;
-        }
-    }
-    spin_unlock_irqrestore(&proc->fd_table->lock,fl);
+    int fd = fd_table_install(proc->fd_table, &file);
+    if (fd >= 0) return (uint64_t)fd;
     layout_close(c);
     return SYS_ERR(EMFILE);
 }
@@ -364,10 +357,20 @@ sys_gpt_rescan(uint64_t arg1)
     return (uint64_t)(int64_t)n;
 }
 
+/* Publish the optional geometry before committing either kind of mapping.
+ * A failed or short copy must not consume VA or take over the console. */
+static int
+fb_copy_info(uint64_t dst, uint64_t addr, uint32_t w, uint32_t h, uint32_t pitch)
+{
+    struct { uint64_t addr; uint32_t width, height, pitch, bpp; } info =
+        { addr, w, h, pitch, 32 };
+    return !dst || copy_to_user_checked(dst, &info);
+}
+
 /*
  * sys_fb_map — syscall 513
  * Map the linear framebuffer into the calling process's address space.
- * arg1 = user pointer to fb_info struct to fill:
+ * arg1 = optional user pointer to fb_info struct to fill:
  *   struct { uint64_t addr; uint32_t width, height, pitch, bpp; }
  * Returns the user virtual address of the mapped framebuffer, or negative errno.
  */
@@ -388,7 +391,6 @@ sys_fb_map(uint64_t arg1)
         uint32_t gw, gh, gpitch;
         uint8_t *kva = virtio_gpu_framebuffer(&gw, &gh, &gpitch);
         if (kva) {
-            fb_lock_compositor();
             uint32_t bytes = gpitch * gh;
             uint32_t pages = (bytes + 0xFFF) / 0x1000;
             uint64_t len_b = (uint64_t)pages * 0x1000;
@@ -397,6 +399,8 @@ sys_fb_map(uint64_t arg1)
              * before advancing (same rationale as the direct-fb path). */
             if (base_va + len_b > USER_ADDR_MAX || base_va + len_b < base_va)
                 return SYS_ERR(ENOMEM);
+            if (!fb_copy_info(arg1, base_va, gw, gh, gpitch))
+                return SYS_ERR(EFAULT);
             proc->mmap_base += len_b;
             uint32_t k;
             for (k = 0; k < pages; k++) {
@@ -420,15 +424,7 @@ sys_fb_map(uint64_t arg1)
                                         base_va + (uint64_t)k * 0x1000);
                 return SYS_ERR(ENOMEM);
             }
-            if (user_ptr_valid(arg1, 24)) {
-                uint64_t va = base_va;
-                uint32_t bpp = 32;
-                copy_to_user((void *)(uintptr_t)arg1, &va, 8);
-                copy_to_user((void *)(uintptr_t)(arg1 + 8), &gw, 4);
-                copy_to_user((void *)(uintptr_t)(arg1 + 12), &gh, 4);
-                copy_to_user((void *)(uintptr_t)(arg1 + 16), &gpitch, 4);
-                copy_to_user((void *)(uintptr_t)(arg1 + 20), &bpp, 4);
-            }
+            fb_lock_compositor();
             printk("[FB] OK: compositor mapped virtio-gpu backing %ux%u\n",
                    gw, gh);
             return base_va;
@@ -439,8 +435,6 @@ sys_fb_map(uint64_t arg1)
     uint32_t width, height, pitch;
     if (!fb_get_phys_info(&fb_phys, &width, &height, &pitch))
         return SYS_ERR(ENODEV);  /* ENODEV — no framebuffer */
-
-    fb_lock_compositor();
 
     uint32_t fb_bytes = pitch * height;
     uint32_t fb_pages = (fb_bytes + 0xFFF) / 0x1000;
@@ -455,6 +449,8 @@ sys_fb_map(uint64_t arg1)
     uint64_t base_va = proc->mmap_base;
     if (base_va + fb_len_b > USER_ADDR_MAX || base_va + fb_len_b < base_va)
         return SYS_ERR(ENOMEM);
+    if (!fb_copy_info(arg1, base_va, width, height, pitch))
+        return SYS_ERR(EFAULT);
     proc->mmap_base += fb_len_b;
 
     /* Map each FB physical page into the user's address space */
@@ -480,17 +476,7 @@ sys_fb_map(uint64_t arg1)
         return SYS_ERR(ENOMEM);
     }
 
-    /* Fill user info struct: { uint64_t addr; uint32_t w, h, pitch, bpp } */
-    if (user_ptr_valid(arg1, 24)) {
-        uint64_t va = base_va;
-        uint32_t bpp = 32;
-        copy_to_user((void *)(uintptr_t)arg1, &va, 8);
-        copy_to_user((void *)(uintptr_t)(arg1 + 8), &width, 4);
-        copy_to_user((void *)(uintptr_t)(arg1 + 12), &height, 4);
-        copy_to_user((void *)(uintptr_t)(arg1 + 16), &pitch, 4);
-        copy_to_user((void *)(uintptr_t)(arg1 + 20), &bpp, 4);
-    }
-
+    fb_lock_compositor();
     return base_va;
 }
 
@@ -498,9 +484,8 @@ sys_fb_map(uint64_t arg1)
  * sys_fb_flush — syscall 515
  * Present the compositor's framebuffer to the display. On virtio-gpu this
  * issues TRANSFER_TO_HOST_2D + RESOURCE_FLUSH for the full scanout; on a direct
- * Limine framebuffer it is a no-op (writes already hit the scanout). Always
- * returns 0 — a missing GPU is not an error, just nothing to flush. Runs in the
- * caller's context, so the synchronous GPU command spin is safe here.
+ * Limine framebuffer writes already reach the scanout. Distinguish a
+ * headless machine from a failed transfer on an active device.
  *
  * Requires CAP_KIND_FB — the same gate sys_fb_map uses. Presenting the
  * framebuffer is a display-owner operation; only the compositor (which already
@@ -515,6 +500,7 @@ sys_fb_flush(void)
     if (cap_check(proc->caps, CAP_TABLE_SIZE,
                   CAP_KIND_FB, CAP_RIGHTS_WRITE) != 0)
         return SYS_ERR(ENOCAP);
-    virtio_gpu_flush();
-    return 0;
+    if (!virtio_gpu_active())
+        return fb_available ? 0 : SYS_ERR(ENODEV);
+    return virtio_gpu_flush() ? 0 : SYS_ERR(EIO);
 }

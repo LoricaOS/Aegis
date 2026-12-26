@@ -21,11 +21,11 @@ enum {
     TRACE_UNIX_RECV   = 4,   /* a=len  b=head c=tail (AF_UNIX tx ring read)    */
 };
 
-/* trace_emit — append one record.  Safe from any context (lockless atomic
- * append).  Cheap: an atomic add + RDTSC + a few stores. */
+/* trace_emit — append one record from any context. Drop the event if a
+ * producer on another lap owns the slot. Never wait for a stalled CPU. */
 void trace_emit(uint16_t event, uint64_t a, uint64_t b, uint64_t c);
 
-/* trace_dump — print the ring (oldest -> newest) to the kernel log / serial. */
+/* trace_dump — print completed records oldest first, counting skipped slots. */
 void trace_dump(const char *reason);
 
 /* ── Process-lifecycle tracing ─────────────────────────────────────────────

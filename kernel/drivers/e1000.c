@@ -132,15 +132,6 @@ static uint32_t  s_tx_drops;
 
 static netdev_t  s_dev;
 
-static void
-_memcpy(void *dst, const void *src, uint32_t n)
-{
-    uint8_t *d = dst;
-    const uint8_t *s = src;
-    while (n--)
-        *d++ = *s++;
-}
-
 static inline uint32_t
 e1000_read(uint32_t reg)
 {
@@ -355,7 +346,7 @@ e1000_send(netdev_t *dev, const void *pkt, uint16_t len)
         }
     }
 
-    _memcpy(s_tx_buf[idx], pkt, len);
+    __builtin_memcpy(s_tx_buf[idx], pkt, len);
     s_tx_ring[idx].addr    = s_tx_buf_pa[idx];
     s_tx_ring[idx].length  = len;
     s_tx_ring[idx].cso     = 0;
@@ -397,7 +388,7 @@ e1000_poll(netdev_t *dev)
          * matching virtio-net, which has no hardware error field at all. */
         if ((st & RXD_STAT_EOP) && len >= 14u && len <= E1000_BUF_SIZE) {
             dlen = len;
-            _memcpy(rx_copy, s_rx_buf[s_rx_cur], dlen);
+            __builtin_memcpy(rx_copy, s_rx_buf[s_rx_cur], dlen);
         }
 
         /* Recycle the descriptor BEFORE delivering (delivery may TX a reply). */

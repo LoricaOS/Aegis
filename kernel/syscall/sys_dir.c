@@ -79,7 +79,12 @@ sys_getdents64(uint64_t fd_num, uint64_t dirp, uint64_t count)
         uint16_t reclen = (uint16_t)(19 + namelen + 1);
         reclen = (uint16_t)((reclen + 7) & ~7);
 
-        if (written + reclen > count) break;
+        if (written + reclen > count) {
+            /* A short batch is fine, but zero means EOF. Leave this entry
+             * pending so the caller can retry with a larger buffer. */
+            error = -EINVAL;
+            break;
+        }
 
         /* Build dirent in kernel buffer, then copy_to_user */
         uint8_t kbuf[300];
@@ -121,7 +126,7 @@ sys_getdents64(uint64_t fd_num, uint64_t dirp, uint64_t count)
  * sys_mkdir — syscall 83
  *
  * arg1 = user pointer to null-terminated path string
- * arg2 = mode (ignored for now)
+ * arg2 = permission bits, filtered by the caller's umask
  *
  * Returns 0 on success, negative errno on failure.
  */

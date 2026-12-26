@@ -48,6 +48,12 @@ typedef struct {
 _Static_assert(sizeof(k_termios_t) == 60,
     "k_termios_t must be 60 bytes (musl struct termios)");
 
+typedef struct {
+    uint16_t rows, cols, xpixel, ypixel;
+} k_winsize_t;
+
+_Static_assert(sizeof(k_winsize_t) == 8, "winsize ioctl ABI");
+
 /* ── ioctl command numbers ───────────────────────────────────────── */
 
 #define TCGETS      0x5401
@@ -64,21 +70,33 @@ _Static_assert(sizeof(k_termios_t) == 60,
 
 #define TTY_WAIT_FOREVER UINT64_MAX
 
+/* A generated CRLF is indivisible. Only the first span of a blocking
+ * write may wait for space. Echo is always best effort. */
+#define TTY_WRITE_ATOMIC  1U
+#define TTY_WRITE_WAIT    2U
+
 typedef struct tty {
     k_termios_t termios;
     uint32_t    fg_pgrp;
     uint32_t    session_id;
-    uint16_t    rows, cols;
+    k_winsize_t winsize;
     char        linebuf[512];
     uint32_t    line_len;
     uint32_t    line_pos;
-    uint8_t     line_ready;
+    /* An unread suffix of a completed line. Poll checks this without
+     * taking the tty lock while holding a backend lock. */
+    _Atomic uint8_t line_ready;
 
     /* Backend callbacks — set by console or PTY driver */
-    int  (*write_out)(struct tty *tty, const char *buf, uint32_t len);
+    int  (*write_out)(struct tty *tty, const char *buf, uint32_t len, unsigned flags);
     /* One byte, 0 on timeout or negative errno. A zero deadline polls,
      * TTY_WAIT_FOREVER blocks, otherwise use absolute monotonic ns. */
     int  (*read_raw)(struct tty *tty, char *out, uint64_t deadline_ns);
+    /* Drop queued input under the backend lock. Called with the tty
+     * lock held, so this must not block, deliver signals or wake tasks. */
+    void (*flush_input)(struct tty *tty);
+    /* Notify blocked producers after releasing the tty and backend locks. */
+    void (*input_space)(struct tty *tty);
     void *ctx;   /* backend-private data */
 } tty_t;
 

@@ -34,22 +34,6 @@
 /* Bounded spin-reap budget used ONLY when the TX ring is momentarily full. */
 #define VIRTIO_TX_REAP_SPINS  4096u
 
-/* Frame copy/clear helpers. These run on every RX/TX frame, so use the compiler
- * intrinsics: the kernel is built -ffreestanding, which suppresses automatic
- * loop->memcpy conversion, so a hand-written byte loop here would stay scalar
- * (~115x slower than __builtin_memcpy on a ~1.5 KB frame — measured). */
-static inline void
-_memset(void *dst, int val, uint32_t n)
-{
-    __builtin_memset(dst, val, n);
-}
-
-static inline void
-_memcpy(void *dst, const void *src, uint32_t n)
-{
-    __builtin_memcpy(dst, src, n);
-}
-
 /* ── Per-device private state ──────────────────────────────────────────────
  * The descriptor free-stack, ring pointers and last_used cursors all live in
  * the shared virtq_t now. rx_virt/rx_phys and tx_virt/tx_phys map a descriptor
@@ -334,8 +318,8 @@ virtio_net_send(netdev_t *dev, const void *pkt, uint16_t len)
     }
 
     uint8_t *buf = p->tx_virt[desc];
-    _memset(buf, 0, VIRTIO_NET_HDR_SIZE);   /* no offload */
-    _memcpy(buf + VIRTIO_NET_HDR_SIZE, pkt, len);
+    __builtin_memset(buf, 0, VIRTIO_NET_HDR_SIZE);   /* no offload */
+    __builtin_memcpy(buf + VIRTIO_NET_HDR_SIZE, pkt, len);
     virtq_publish_single(&p->tx, (uint16_t)desc, p->tx_phys[desc],
                          (uint32_t)(VIRTIO_NET_HDR_SIZE + len), 0);
     virtq_notify(&p->tx);
@@ -366,8 +350,8 @@ virtio_net_service(netdev_t *dev)
         if (id < p->rx.size &&
             rlen > VIRTIO_NET_HDR_SIZE && rlen <= VIRTIO_RX_BUF_LEN) {
             dlen = (uint16_t)(rlen - VIRTIO_NET_HDR_SIZE);
-            _memcpy(rx_copy,
-                    (uint8_t *)p->rx_virt[id] + VIRTIO_NET_HDR_SIZE, dlen);
+            __builtin_memcpy(rx_copy, (uint8_t *)p->rx_virt[id] + VIRTIO_NET_HDR_SIZE,
+                             dlen);
         }
         /* Recycle the descriptor (re-offer the same buffer) before delivering. */
         if (id < p->rx.size)

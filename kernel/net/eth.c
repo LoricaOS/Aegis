@@ -7,22 +7,6 @@
 #include "spinlock.h"
 #include <stddef.h>
 
-/* Local memory helpers — kernel does not link against libc. */
-static void
-_eth_memset(void *dst, int val, uint32_t n)
-{
-    uint8_t *p = (uint8_t *)dst;
-    while (n--) *p++ = (uint8_t)val;
-}
-
-static void
-_eth_memcpy(void *dst, const void *src, uint32_t n)
-{
-    const uint8_t *s = (const uint8_t *)src;
-    uint8_t       *d = (uint8_t *)dst;
-    while (n--) *d++ = *s++;
-}
-
 /* ---- ARP table --------------------------------------------------------- */
 
 #define ARP_TABLE_SIZE 16
@@ -57,7 +41,7 @@ static spinlock_t arp_lock = SPINLOCK_INIT;
 void arp_clear(void)
 {
     irqflags_t fl = spin_lock_irqsave(&arp_table_lock);
-    _eth_memset(s_arp_table, 0, sizeof(s_arp_table));
+    __builtin_memset(s_arp_table, 0, sizeof(s_arp_table));
     spin_unlock_irqrestore(&arp_table_lock, fl);
 }
 
@@ -126,7 +110,7 @@ static void arp_insert_pending(netdev_t *dev, ip4_addr_t ip)
     idx = arp_alloc_slot();
     s_arp_table[idx].dev       = dev;
     s_arp_table[idx].ip        = ip;
-    _eth_memset(&s_arp_table[idx].mac, 0, sizeof(mac_addr_t));
+    __builtin_memset(&s_arp_table[idx].mac, 0, sizeof(mac_addr_t));
     s_arp_table[idx].last_used = (uint32_t)arch_get_ticks();
     s_arp_table[idx].valid     = 1;
     s_arp_table[idx].resolved  = 0;
@@ -135,25 +119,22 @@ static void arp_insert_pending(netdev_t *dev, ip4_addr_t ip)
 static void arp_send_request(netdev_t *dev, ip4_addr_t target_ip)
 {
     ip4_addr_t  my_ip;
-    mac_addr_t  my_mac;
     arp_pkt_t   pkt;
     mac_addr_t  bcast;
 
     net_get_config(dev, &my_ip, NULL, NULL, NULL);
-    /* dev->mac is uint8_t[6]; copy into mac_addr_t (same layout). */
-    _eth_memcpy(my_mac.b, dev->mac, 6);
 
     pkt.htype = htons(1);
     pkt.ptype = htons(ETHERTYPE_IP);
     pkt.hlen  = 6;
     pkt.plen  = 4;
     pkt.oper  = htons(1);       /* REQUEST */
-    pkt.sha   = my_mac;
+    __builtin_memcpy(pkt.sha.b, dev->mac, sizeof(pkt.sha.b));
     pkt.spa   = my_ip;
-    _eth_memset(&pkt.tha, 0, sizeof(pkt.tha));
+    __builtin_memset(&pkt.tha, 0, sizeof(pkt.tha));
     pkt.tpa   = target_ip;
 
-    _eth_memset(bcast.b, 0xff, 6);
+    __builtin_memset(bcast.b, 0xff, sizeof(bcast.b));
     eth_send(dev, &bcast, ETHERTYPE_ARP, &pkt, sizeof(pkt));
 }
 
@@ -162,18 +143,16 @@ static void arp_send_reply(netdev_t *dev, const mac_addr_t *dst_mac,
                            ip4_addr_t dst_ip)
 {
     ip4_addr_t my_ip;
-    mac_addr_t my_mac;
     arp_pkt_t  pkt;
 
     net_get_config(dev, &my_ip, NULL, NULL, NULL);
-    _eth_memcpy(my_mac.b, dev->mac, 6);
 
     pkt.htype = htons(1);
     pkt.ptype = htons(ETHERTYPE_IP);
     pkt.hlen  = 6;
     pkt.plen  = 4;
     pkt.oper  = htons(2);       /* REPLY */
-    pkt.sha   = my_mac;
+    __builtin_memcpy(pkt.sha.b, dev->mac, sizeof(pkt.sha.b));
     pkt.spa   = my_ip;
     pkt.tha   = *dst_mac;
     pkt.tpa   = dst_ip;
@@ -265,18 +244,16 @@ int eth_send(netdev_t *dev, const mac_addr_t *dst_mac,
 {
     eth_hdr_t *hdr;
     uint16_t   total;
-    mac_addr_t src_mac;
 
     if (!dev || len > 1500) return -1;
 
     irqflags_t fl = spin_lock_irqsave(&arp_lock);
     hdr = (eth_hdr_t *)s_tx_buf;
     hdr->dst = *dst_mac;
-    /* dev->mac is uint8_t[6]; copy into mac_addr_t src field. */
-    _eth_memcpy(src_mac.b, dev->mac, 6);
-    hdr->src       = src_mac;
+    __builtin_memcpy(hdr->src.b, dev->mac, sizeof(hdr->src.b));
     hdr->ethertype = htons(ethertype);
-    _eth_memcpy(s_tx_buf + sizeof(eth_hdr_t), payload, len);
+    if (len)
+        __builtin_memcpy(s_tx_buf + sizeof(eth_hdr_t), payload, len);
 
     total = (uint16_t)(sizeof(eth_hdr_t) + len);
     /* Propagate the driver's result. Discarding it (the old behaviour) meant a

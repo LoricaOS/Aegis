@@ -7,34 +7,21 @@ Creation-path assertions cover the ownership/publication sites that need real
 address spaces and an architecture return frame to execute.
 """
 from pathlib import Path
-import re
 import subprocess
 import tempfile
 
-root = Path(__file__).resolve().parents[1]
-
-
-def function(path, name):
-    source = (root / path).read_text()
-    match = re.search(
-        r"\n(?:static\s+)?(?:int|void|uint32_t|uint64_t)\s+" + name + r"\s*\(", source
-    )
-    assert match, name
-    start = source.index("{", match.start())
-    depth, end = 1, start + 1
-    while depth:
-        depth += (source[end] == "{") - (source[end] == "}")
-        end += 1
-    return source[match.start():end]
-
+from c_source import ROOT, enclosing_block, kernel_function as function
 
 process = "kernel/syscall/sys_process.c"
 scheduler = "kernel/sched/sched.c"
+exit_body = function(scheduler, "sched_exit_task")
+exec_body = function("kernel/syscall/sys_exec.c", "sys_execve")
 source = r'''
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include "kernel/limits.h"
 #include "kernel/include/aegis_errno.h"
 #include "kernel/include/login_scope.h"
 #include "kernel/cap/cap.c"
@@ -71,9 +58,12 @@ typedef struct {
 typedef void fd_table_t;
 static aegis_process_t tasks[12];
 static aegis_task_t *current;
+static aegis_task_t *switching_out;
 static int sched_lock, blocked, wakes, freed_pcbs, freed_pml4;
+static int freed_stacks, dropped_vmas;
+static aegis_task_t *vfork_waiter;
 static unsigned s_task_count;
-static int bad_pointer;
+static int bad_pointer, short_copy;
 static uint32_t s_fork_count;
 static void (*block_action)(void);
 static aegis_task_t *sched_current(void) { return current; }
@@ -83,6 +73,7 @@ static struct { unsigned cpu_id; } cpu;
 static void percpu_set_current(aegis_task_t *t) { current = t; }
 static void run_list_insert_locked(aegis_task_t *t) { (void)t; assert(sched_lock); }
 static irqflags_t spin_lock_irqsave(int *lock) {
+    if (vfork_waiter) assert(current_proc()->vfork_parent == vfork_waiter);
     assert(!*lock); *lock = 1; return 0;
 }
 static void spin_unlock_irqrestore(int *lock, irqflags_t flags) {
@@ -90,13 +81,14 @@ static void spin_unlock_irqrestore(int *lock, irqflags_t flags) {
 }
 static void sched_wake_locked(aegis_task_t *task) {
     assert(sched_lock); assert(task->state != TASK_ZOMBIE);
+    if (vfork_waiter) assert(task == vfork_waiter && !current_proc()->vfork_parent);
     task->state = TASK_RUNNING; wakes++;
 }
-static int user_ptr_valid(uint64_t ptr, unsigned size) {
+static int user_ptr_writable(uint64_t ptr, unsigned size) {
     assert(size == 4); return ptr && !bad_pointer;
 }
 static int copy_to_user(void *to, const void *from, unsigned size) {
-    assert(!sched_lock); memcpy(to, from, size); return 0;
+    assert(!sched_lock); if (short_copy) return 1; memcpy(to, from, size); return 0;
 }
 static void sched_block_locked(irqflags_t flags) {
     assert(sched_lock && block_action && blocked++ < 3);
@@ -105,20 +97,30 @@ static void sched_block_locked(irqflags_t flags) {
     block_action();
     assert(current->state == TASK_RUNNING);
 }
-static void arch_pause(void) { assert(0 && "fixture still on CPU"); }
+static void tlb_poll_incoming(void) {
+    assert(!sched_lock && switching_out && switching_out->on_cpu >= 0);
+    switching_out->on_cpu = -1;
+    switching_out = NULL;
+}
+static void arch_pause(void) { assert(!switching_out); }
 static void fd_table_unref(void *table) { (void)table; assert(0); }
 static void printk(const char *fmt, ...) { (void)fmt; assert(0); }
 static void kva_free_stack(void *ptr, uint64_t pages) {
-    (void)ptr; assert(!sched_lock && pages == 4);
+    (void)ptr; assert(!sched_lock && pages == AEGIS_STACK_PAGES);
+    freed_stacks++;
 }
 static void kva_free_pages(void *ptr, uint64_t pages) {
     assert(!sched_lock);
     if (pages == 2) {
         aegis_process_t *p = ptr;
+        assert(p->task.on_cpu < 0 && p->pid != 0xdead);
         p->pid = 0xdead; freed_pcbs++;
     }
 }
-static void vma_free(aegis_process_t *p) { (void)p; assert(!sched_lock); }
+static void vma_free(aegis_process_t *p) {
+    assert(!sched_lock && p->pid != 0xdead);
+    dropped_vmas++;
+}
 static void vmm_free_user_pml4(uint64_t p) {
     (void)p; assert(!sched_lock); freed_pml4++;
 }
@@ -140,6 +142,18 @@ source += function("kernel/signal/signal.c", "signal_default_ignored")
 source += function("kernel/signal/signal.c", "signal_deliverable")
 source += function("kernel/signal/signal.c", "signal_check_pending")
 source += function("kernel/signal/signal.c", "signal_fatal_pending")
+source += r"""
+static int group_yields;
+static void sched_exit(void) { assert(0); }
+static void sched_yield_to_next(void) {
+    /* The yielding leader remains the only runnable task on this CPU.
+     * The remote sibling cannot finish until its shootdown is serviced. */
+    assert(!sched_lock && !switching_out && ++group_yields <= 2);
+    if (group_yields == 1)
+        switching_out = &tasks[2].task;
+}
+"""
+source += function(process, "thread_group_teardown")
 source += function(process, "sys_login_scope")
 source += function(scheduler, "sched_add")
 source += function(scheduler, "sched_wake_child_waiters_locked")
@@ -148,13 +162,65 @@ source += function(scheduler, "reparent_children_locked")
 source += function(scheduler, "notify_stopped_parent_locked")
 source += function(process, "reap_group_zombies")
 source += function(process, "sys_waitpid")
+# Execute the vfork child's handoff to a worker parent. Clearing the pointer
+# must be invisible to the parent's locked check until the wake finishes.
+source += r'''
+static uint64_t vmm_create_user_pml4(void) { return 123; }
+static int vma_init(aegis_process_t *p) { (void)p; return 0; }
+static void vmm_switch_to(uint64_t mm) { assert(!sched_lock && mm == 123); }
+static void vfork_freeze_remove_locked(uint32_t tgid) {
+    assert(sched_lock && tgid == 10 && !wakes);
+}
+static uint64_t exec_detach(aegis_process_t *proc) {
+    uint64_t ret = 0;
+'''
+source += enclosing_block(exec_body, "proc->vfork_parent = (void *)0;")
+source += r'''
+done:
+    return ret;
+}
+'''
+# Exercise the actual live-task scan and shutdown decision. On ARM the
+# request can power off the VM immediately, so ordering matters here.
+source += r'''
+static int flushed, halted, requested, failed, sync_error;
+static int flush_root(void) {
+    assert(!flushed && !halted && !requested);
+    flushed = 1;
+    return sync_error;
+}
+static struct { int (*sync)(void); } root = {flush_root}, *g_rootfs = &root;
+static void arch_request_shutdown(void) {
+    assert(flushed && halted && !requested);
+    requested = 1;
+}
+static void exit_log(const char *fmt, ...) {
+    if (strstr(fmt, "System halted")) {
+        assert(flushed && !halted);
+        halted = 1;
+    }
+    if (strstr(fmt, "FAIL")) failed = 1;
+}
+#define printk exit_log
+static void check_exit(int init_exit, int expected) {
+    aegis_task_t *s_cur = current, *t;
+    aegis_process_t *dying = current_proc();
+    flushed = halted = requested = failed = 0;
+'''
+source += exit_body[exit_body.index("int live_users ="):exit_body.index("/* Yield")]
+source += r'''
+    assert(requested == expected && flushed == expected && halted == expected);
+    assert(failed == (expected && sync_error));
+}
+#undef printk
+'''
 source += r'''
 static aegis_process_t *add(unsigned i, uint32_t pid, uint32_t tgid,
                             uint32_t ppid, int state) {
     aegis_process_t *p = &tasks[i];
     p->pid = pid; p->tgid = tgid; p->ppid = ppid; p->pgid = 7;
     p->task.is_user = 1; p->task.on_cpu = -1; p->task.state = state;
-    p->task.stack_pages = 4;
+    p->task.stack_pages = AEGIS_STACK_PAGES;
     p->task.next = current->next; current->next = &p->task;
     return p;
 }
@@ -164,7 +230,8 @@ static void reset(void) {
     tasks[0].pid = tasks[0].tgid = 10; tasks[0].pgid = 7;
     current->is_user = 1; current->on_cpu = -1;
     sched_lock = blocked = wakes = freed_pcbs = freed_pml4 = 0;
-    bad_pointer = 0; s_fork_count = 10; block_action = 0;
+    freed_stacks = dropped_vmas = 0; switching_out = NULL;
+    short_copy = bad_pointer = 0; s_fork_count = 10; block_action = 0;
 }
 static uint64_t wait_for(int32_t pid, uint32_t *status, unsigned options) {
     return sys_waitpid((uint64_t)(int64_t)pid, (uintptr_t)status, options);
@@ -189,6 +256,68 @@ static void other_waiter_reaps(void) {
     current = saved;
 }
 static void child_handler(int sig) { (void)sig; }
+static void check_thread_reuse(void) {
+    /* A worker may outlive the group leader and create more threads. Keep
+     * the leader, a live sibling, a different group's zombie and a sibling
+     * still switching out. Reap consecutive completed siblings in one pass. */
+    reset();
+    tasks[0].pid = 11;
+    add(1, 10, 10, 1, TASK_ZOMBIE);
+    add(2, 12, 10, 1, TASK_RUNNING);
+    add(3, 21, 20, 1, TASK_ZOMBIE);
+    add(4, 13, 10, 1, TASK_ZOMBIE)->task.on_cpu = 1;
+    add(5, 14, 10, 1, TASK_ZOMBIE);
+    add(6, 15, 10, 1, TASK_ZOMBIE);
+    assert(reap_group_zombies(10));
+    assert(freed_pcbs == 2 && s_fork_count == 8 && !freed_pml4);
+    aegis_task_t *t = current;
+    for (int i = 4; i > 0; --i) {
+        t = t->next; assert(t == &tasks[i].task);
+    }
+    assert(t->next == current);
+    tasks[4].task.on_cpu = -1;
+    assert(!reap_group_zombies(10) && freed_pcbs == 3 && s_fork_count == 7);
+    assert(freed_stacks == 3 && dropped_vmas == 3 && !freed_pml4);
+
+    /* Repeatedly turn over the last slot without exiting the process. */
+    s_fork_count = AEGIS_MAX_PROCESSES - 1;
+    for (int i = 0; i < 2 * AEGIS_MAX_PROCESSES; ++i) {
+        add(4, 100 + i, 10, 1, TASK_ZOMBIE);
+        ++s_fork_count;
+        assert(!reap_group_zombies(10));
+        assert(s_fork_count == AEGIS_MAX_PROCESSES - 1);
+        assert(freed_pcbs == 4 + i && freed_stacks == 4 + i);
+        assert(dropped_vmas == 4 + i && !freed_pml4);
+    }
+
+    /* Model a remote switch that cannot finish until we service its
+     * shootdown. Exercise both the leader and the sibling wait. */
+    reset();
+    switching_out = &add(1, 20, 20, 10, TASK_ZOMBIE)->task;
+    switching_out->on_cpu = 1;
+    assert(wait_for(20, NULL, 0) == 20);
+    assert(!switching_out && current->next == current);
+    assert(freed_pcbs == 1 && freed_stacks == 1 && freed_pml4 == 1);
+
+    reset();
+    add(1, 20, 20, 10, TASK_ZOMBIE);
+    switching_out = &add(2, 21, 20, 10, TASK_ZOMBIE)->task;
+    switching_out->on_cpu = 1;
+    assert(wait_for(20, NULL, 0) == 20);
+    assert(!switching_out && current->next == current);
+    assert(freed_pcbs == 2 && freed_stacks == 2 && dropped_vmas == 2);
+    assert(freed_pml4 == 1 && s_fork_count == 8);
+
+    reset();
+    tasks[0].pid = tasks[0].tgid = 20;
+    tasks[0].ppid = 10;
+    vfork_waiter = &add(1, 11, 10, 1, TASK_BLOCKED)->task;
+    current_proc()->vfork_parent = vfork_waiter;
+    assert(!exec_detach(current_proc()) && !sched_lock);
+    assert(vfork_waiter->state == TASK_RUNNING && wakes == 1);
+    vfork_waiter = NULL;
+    puts("thread reuse: completed siblings, stack handoff and final reap passed");
+}
 static void check_login_scope(void) {
     reset();
     tasks[0].pid = tasks[0].tgid = 1;
@@ -229,7 +358,7 @@ static void check_login_scope(void) {
     /* An in-flight creation that publishes after the kill scan must
      * join the same closing scope, even after its creator was adopted. */
     tasks[5].pid = tasks[5].tgid = 24; tasks[5].ppid = 21;
-    tasks[5].task.is_user = 1; tasks[5].task.stack_pages = 4;
+    tasks[5].task.is_user = 1; tasks[5].task.stack_pages = AEGIS_STACK_PAGES;
     sched_add(&tasks[5].task);
     assert(tasks[5].login_scope == a && tasks[5].login_stop == SIGKILL);
     assert(tasks[5].pending_signals == (1ULL << SIGKILL));
@@ -275,8 +404,27 @@ static void check_pid_boundary(void) {
 }
 int main(void) {
     uint32_t status = 0;
+    reset();
+    switching_out = &add(1, 11, 10, 1, TASK_ZOMBIE)->task;
+    switching_out->on_cpu = 1;
+    add(2, 12, 10, 1, TASK_ZOMBIE)->task.on_cpu = 2;
+    thread_group_teardown();
+    assert(group_yields == 2 && !switching_out && !sched_lock);
+    puts("thread-group exit: serviced repeated remote shootdowns across local yields");
+    reset();
+    current->state = TASK_ZOMBIE;
+    add(1, 11, 11, 10, TASK_BLOCKED);
+    check_exit(0, 0);
+    check_exit(1, 1);
+    tasks[1].task.state = TASK_ZOMBIE;
+    check_exit(0, 1);
+    check_exit(1, 1);
+    sync_error = -1;
+    check_exit(1, 1);
+    puts("shutdown: live tasks, flush failure and halt ordering passed");
     check_login_scope();
     check_pid_boundary();
+    check_thread_reuse();
     reset();
     assert(wait_for(-1, 0, 0) == SYS_ERR(ECHILD));
     assert(wait_for(-1, 0, WNOHANG) == SYS_ERR(ECHILD));
@@ -352,6 +500,16 @@ int main(void) {
     bad_pointer = 0;
     assert(wait_for(20, &status, 0) == 20);
     assert(freed_pcbs == 1 && !freed_pml4);
+
+    /* Refuse unsupported wait options without consuming the child. If a
+     * write faults after unlink, finish cleanup and report the fault. */
+    reset();
+    add(1, 20, 20, 10, TASK_ZOMBIE);
+    assert(wait_for(20, &status, 8) == SYS_ERR(EINVAL) && !freed_pcbs);
+    short_copy = 1;
+    assert(wait_for(20, &status, 0) == SYS_ERR(EFAULT));
+    assert(freed_pcbs == 1 && freed_pml4 == 1);
+    assert(wait_for(20, 0, 0) == SYS_ERR(ECHILD));
 
     /* Leader/creator exit must not orphan while a worker survives. Final
      * worker exit (including the fatal-signal common path) adopts children
@@ -493,7 +651,7 @@ with tempfile.TemporaryDirectory(prefix="aegis-process-test-") as tmp:
     binary = Path(tmp) / "check"
     path.write_text(source)
     subprocess.run(
-        ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(root),
+        ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT),
          str(path), "-o", str(binary)], check=True,
     )
     subprocess.run([str(binary)], check=True, timeout=10)
@@ -516,18 +674,20 @@ for create in (clone, fork, spawn):
     assert create.index("uint32_t child_pid = child->pid;") < create.index("sched_add(")
     assert "return (uint64_t)child_pid;" in create
 assert "proc_find_by_pid_locked(child_pid)" in clone
+assert clone.index("reap_group_zombies(parent->tgid);") < clone.index(">= MAX_PROCESSES")
 assert "init_child_authority(child, parent, (cl & CLONE_THREAD) != 0);" in clone
 assert "init_child_authority(child, parent, 0);" in fork
 authority = function(process, "init_child_authority")
 assert authority.index("spin_lock_irqsave(&sched_lock)") < authority.index("child->cap_ceiling")
 assert authority.index("spin_unlock_irqrestore(&sched_lock, fl)") > authority.index("child->auth_gid")
 for exit_name in ("sys_exit", "sys_exit_group"):
-    assert "child->ppid =" not in function(process, exit_name)
-exit_body = function(scheduler, "sched_exit")
+    body = function(process, exit_name)
+    assert "child->ppid =" not in body
+    assert "arch_request_shutdown(" not in body and "sched_exit_task(init_exit);" in body
 assert exit_body.index("s_cur->state = TASK_ZOMBIE") < exit_body.index("reparent_children_locked(dying)")
 assert "notify_parent_locked(dying->ppid);" in exit_body
 assert "signal_send_pid_locked(" not in exit_body
 stop_body = function(scheduler, "sched_stop")
 assert stop_body.index("old->state = TASK_STOPPED") < stop_body.index("notify_stopped_parent_locked(old)")
-assert "signal_send_pid(proc->ppid, SIGCHLD)" not in (root / "kernel/signal/signal.c").read_text()
+assert "signal_send_pid(proc->ppid, SIGCHLD)" not in (ROOT / "kernel/signal/signal.c").read_text()
 print("process lifecycle: creation ownership/publication and common-exit checks passed")

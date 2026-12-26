@@ -13,7 +13,7 @@ import re
 import subprocess
 import tempfile
 
-ROOT = Path(__file__).resolve().parents[1]
+from c_source import ROOT
 
 
 def code(path):
@@ -95,7 +95,13 @@ static unsigned sent, udp_delivered;
 static uint32_t *publishing_id;
 static uint8_t last_packet[1500];
 static uint16_t last_len;
+static void (*arp_wait)(void);
 static int arp_resolve(netdev_t *d, ip4_addr_t ip, mac_addr_t *mac) {
+    if (arp_wait) {
+        void (*wake)(void)=arp_wait;
+        arp_wait=NULL;
+        wake();
+    }
     (void)d; (void)ip; memset(mac,0,sizeof(*mac)); return 0;
 }
 static int eth_send(netdev_t *d, const mac_addr_t *mac, uint16_t type,
@@ -185,6 +191,39 @@ static void expire_half_opens(void) {
     for(unsigned round=0;round<=TCP_RETRANSMIT_MAX;round++) {
         ticks+=TCP_RTO_MAX+1; tcp_tick();
     }
+}
+static void tick_on_second_reset(void) {
+    tcp_tick();
+    assert_reply(TCP_RST|TCP_ACK,501);
+    assert(ntohs(last_tcp().dst_port)==2001);
+}
+static void tick_and_relisten(void) {
+    /* A cache miss can run the timer interrupt and let a new listener
+     * claim the slots released just before the reset. */
+    tcp_tick();
+    assert(!tcp_listen(8080,3,0));
+    half_open(2003);
+    arp_wait=tick_on_second_reset;
+}
+static void test_unlisten(void) {
+    reset(); assert(!tcp_listen(8080,1,0));
+    tcp_conn_t *accepted=half_open(2000), out;
+    inject(accepted,TCP_ACK,501,accepted->snd_nxt,NULL,0);
+    assert(tcp_accept(1,2,&out)==(int)(accepted-s_tcp));
+    tcp_conn_t *queued=half_open(2001);
+    inject(queued,TCP_ACK,501,queued->snd_nxt,NULL,0);
+    assert(tcp_accept_ready(1));
+    tcp_conn_t *pending=half_open(2002);
+    unsigned before=sent;
+    arp_wait=tick_and_relisten;
+    tcp_unlisten(1,8080);
+    assert(!arp_wait && !held && sent==before+3); /* two resets and a SYN-ACK */
+    assert(accepted->state==TCP_ESTABLISHED && accepted->sock_id==2);
+    assert(queued->state==TCP_SYN_RCVD && queued->listener_id==3 && queued->remote_port==2003);
+    assert(pending->state==TCP_CLOSED);
+    assert_reply(TCP_RST|TCP_ACK,501);
+    assert(ntohs(last_tcp().dst_port)==2002);
+    puts("listener close permits timer reentry and slot reuse during ARP: ok");
 }
 static void test_passive_memory(void) {
     reset(); assert(tcp_listen(8080,1,0)==0);
@@ -480,6 +519,7 @@ static void test_two_adapters(void) {
     puts("TCP source selection, bound listener and withdrawal: ok");
 }
 int main(void) {
+    test_unlisten();
     test_passive_memory(); test_allocation_failure(); test_outbound();
     test_two_adapters();
     for (int passive=0;passive<=1;passive++) {

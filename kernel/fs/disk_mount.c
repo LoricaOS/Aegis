@@ -40,6 +40,7 @@ typedef struct {
     uint64_t id, parent;
     ext2_inode_t in, dir;
     const char *name;
+    int exact_name;
 } disk_path_t;
 
 #define DISK_PAGES ((sizeof(disk_mount_t) + 4095) / 4096)
@@ -146,6 +147,8 @@ static int lookup(disk_mount_t *m, const char *p, disk_path_t *path)
             if (m->format==DISK_EXFAT ? xf_equal(&m->xf,entry,part) :
                 m->is_fat ? fv_equal(entry,part) : !__builtin_memcmp(entry,part,len+1)) break;
         }
+        if (path->name && m->format==DISK_EXFAT)
+            path->exact_name = !__builtin_memcmp(entry,part,len+1);
         if (path->id == EXT2_ROOT_INODE || path->id == path->parent) return -EIO;
         if (!m->is_fat && path->id < (m->ext.sb.s_rev_level ? m->ext.sb.s_first_ino : 11))
             return -EIO;
@@ -193,9 +196,12 @@ int disk_sync(void *ctx, int clean)
         for (unsigned i=0; clean && i<HANDLE_COUNT; i++)
             if (m->handles[i].mount && m->handles[i].unlinked) clean=0;
         if (!rc && clean) {
-            if (blkdev_flush(m->dev) || set_clean(m,1)) rc = -EIO;
-            else if (blkdev_flush(m->dev)) {
-                if (set_clean(m,0) || blkdev_flush(m->dev)) m->failed = 1;
+            if (blkdev_flush(m->dev)) rc = -EIO;
+            else if (set_clean(m,1) || blkdev_flush(m->dev)) {
+                /* Data is durable, but the clean marker may have landed.
+                 * If rollback fails, begin_change must retry the dirty
+                 * marker before any further mutation. */
+                if (set_clean(m,0) || blkdev_flush(m->dev)) m->state = MARKING;
                 rc = -EIO;
             } else m->state = CLEAN;
         }
@@ -415,9 +421,11 @@ static int change_locked(disk_mount_t *m, enum disk_change op, const char *rel,
         if (!dest.name) return rc ? rc : -EBUSY;
         if (!permitted(m,&dest.dir,3)) return -EACCES;
         int replace = !rc;
-        if (replace && p.id==dest.id) return 0;
+        int same = replace && p.id==dest.id;
+        /* exFAT preserves spelling even when both names resolve to one entry. */
+        if (same && (m->format!=DISK_EXFAT || dest.exact_name)) return 0;
         if (dir && p.parent != dest.parent) return -EOPNOTSUPP;
-        if (replace && (dir || (dest.in.i_mode & EXT2_S_IFMT)==EXT2_S_IFDIR)) return -EEXIST;
+        if (replace && !same && (dir || (dest.in.i_mode & EXT2_S_IFMT)==EXT2_S_IFDIR)) return -EEXIST;
         if (replace && m->is_fat && is_open(m,dest.id)) return -EBUSY;
         if (replace && m->is_fat && !permitted(m,&dest.in,2)) return -EACCES;
         if (begin_change(m)) return -EIO;

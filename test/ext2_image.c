@@ -52,6 +52,14 @@ static int image_read(blkdev_t *d, uint64_t lba, uint32_t count, void *buf)
     return fread(buf, 512, count, disk) == count ? 0 : -1;
 }
 
+/* Check the actual superblock, independently of the in-memory mount. */
+static uint16_t disk_state(void)
+{
+    uint8_t sb[1024];
+    assert(!image_read(&dev,2,2,sb) && ext_u16(sb+56)==EXT2_MAGIC);
+    return ext_u16(sb+58);
+}
+
 static int image_write(blkdev_t *d, uint64_t lba, uint32_t count, const void *buf)
 {
     if (step+1==fail_step) { fail_step=0; return -1; }
@@ -83,11 +91,15 @@ static void check_directory(void)
     assert(ext2_file_size(dir) > 12 * s_block_size);
     vfs_file_t f;
     assert(!vfs_open("/many", VFS_O_RDONLY, 0, &f));
-    char name[256];
+    char name[256], expected[256];
     uint8_t type;
     for (int i = 0; i < 302; i++) {
         assert(!f.ops->readdir(f.priv, i, name, &type));
-        if (i >= 2) assert(atoi(name) == i - 2);
+        if (i < 2) assert(type == 4 && !strcmp(name, i ? ".." : "."));
+        else {
+            snprintf(expected, sizeof(expected), "%0200d", i - 2);
+            assert(type == 8 && !strcmp(name, expected));
+        }
     }
     assert(f.ops->readdir(f.priv, 302, name, &type));
     assert(!f.ops->readdir(f.priv, 0, name, &type) && !strcmp(name, "."));
@@ -164,6 +176,8 @@ static int barrier_error, ejected;
 static int test_barrier(blkdev_t *d)
 {
     (void)d;
+    /* Fail from the selected barrier onward, until the drive recovers. */
+    if (barrier_error>1) { barrier_error--; return 0; }
     return barrier_error;
 }
 static int test_eject(blkdev_t *d) { (void)d; ejected++; return 0; }
@@ -260,7 +274,7 @@ static void volumes(const char *path, int reopen)
         assert(vfs_ramfs_unlink("/mnt/b/held",&result) && !result);
         pthread_t t[4];
         for (uintptr_t i=0;i<4;i++) assert(!pthread_create(t+i,0,parallel_writer,(void *)i));
-        for (int i=0;i<4;i++) pthread_join(t[i],0);
+        for (int i=0;i<4;i++) assert(!pthread_join(t[i],0));
     }
     void *ctx;
     for (int i=0;i<2;i++) {
@@ -297,13 +311,29 @@ static void volumes(const char *path, int reopen)
     assert(vfs_ramfs_rename("/mnt/a/Shared file.txt","/mnt/b/new",&rc) && rc==-EXDEV);
     proc.caps[0]=(cap_slot_t){CAP_KIND_DISK_ADMIN,3};
     if (!reopen) {
+        /* Reopen and debugfs both check the recovered "new payload". */
+        assert(!vfs_open("/mnt/a/Shared file.txt",VFS_O_RDWR,0,&f));
+        uint64_t pos=0;
+        assert(f.ops->write_at(f.priv,"old",3,&pos,0)==3);
+        f.ops->close(f.priv);
         barrier_error=1;
         assert(mount_remove_idle("/mnt/a",&ctx)==-EIO);
         assert(mount_covers("/mnt/a") && !blkdev_claim(a.name));
+        /* Data is durable, but the clean marker and its rollback both
+         * fail to flush. A new write must wait for a durable dirty marker. */
+        barrier_error=2;
+        assert(mount_remove_idle("/mnt/a",&ctx)==-EIO);
+        assert(mount_covers("/mnt/a") && !blkdev_claim(a.name) && !disk_state());
+        assert(!vfs_open("/mnt/a/Shared file.txt",VFS_O_RDWR,0,&f));
+        pos=0;
+        assert(f.ops->write_at(f.priv,"new",3,&pos,0)==-EIO && !pos);
         barrier_error=0;
+        assert(f.ops->write_at(f.priv,"new",3,&pos,0)==3 && pos==3);
+        f.ops->close(f.priv);
     }
     assert(mount_detach("/mnt/a",b.generation,0,&ctx)==-ENODEV);
     assert(mount_remove_idle("/mnt/a",&ctx)==MOUNT_FS_DISK);
+    assert(disk_state()==EXT2_VALID_FS);
     disk_destroy(ctx);
     assert(!blkdev_claim(drive.name) && blkdev_claim(a.name)==&a);
     blkdev_release(&a);
@@ -347,18 +377,23 @@ static int modern(const char *mode)
         assert(disk_check("fixture",dev.generation,0)==type);
         assert(disk_check("fixture",dev.generation,1)==-EINVAL && writes==saved);
         assert(blkdev_claim("fixture")==&dev);
+        puts(type==DISK_EXT3 ? "ext3" : "ext4");
         return 0;
     }
-    int ro=!strcmp(mode,"ro") || !strcmp(mode,"badro") || !strcmp(mode,"deep") ||
+    int dirty=!strcmp(mode,"dirty");
+    int ro=dirty || !strcmp(mode,"ro") || !strcmp(mode,"badro") || !strcmp(mode,"deep") ||
            !strcmp(mode,"badread") || !strcmp(mode,"exread");
     int rc=disk_attach("fixture","/mnt/m",DISK_AUTO,!ro,&opt);
-    if (!strcmp(mode,"badro") || !strcmp(mode,"badrw")) {
-        assert(rc<0 && !writes && blkdev_claim("fixture")==&dev);
+    mount_info_t info;
+    if (dirty || !strcmp(mode,"badro") || !strcmp(mode,"badrw") || !strcmp(mode,"unsupported")) {
+        int expected=dirty ? -EUCLEAN : !strcmp(mode,"unsupported") ? -EOPNOTSUPP : -EIO;
+        if (rc!=expected) fprintf(stderr,"attach %s: got %d, expected %d\n",mode,rc,expected);
+        assert(rc==expected && !writes && !mount_info(0,&info));
+        assert(blkdev_claim("fixture")==&dev);
         return 0;
     }
     if (rc) fprintf(stderr,"attach %s: %d\n",mode,rc);
     assert(!rc);
-    mount_info_t info;
     assert(mount_info(0,&info) && info.writable==!ro);
     vfs_file_t f;
     char buf[4096];
@@ -464,8 +499,11 @@ static int modern(const char *mode)
         assert(!image_read(&dev,2,2,buf) && !(buf[96]&4));
         f.ops->close(f.priv);
     } else if (!strcmp(mode,"failure")) {
+        assert(getenv("FAULT_AT"));
         fail_step=atoi(getenv("FAULT_AT"));
+        assert(fail_step>0);
         assert(vfs_ramfs_rename("/mnt/m/temp",name,&rc) && rc==-EIO);
+        assert(!fail_step);
         void *ctx;
         assert(mount_remove_idle("/mnt/m",&ctx)==-EIO);
         assert(vfs_open(name,0,0,&f)==-EIO);
@@ -481,7 +519,7 @@ static int modern(const char *mode)
     } else if (!strcmp(mode,"badread")) {
         rc=vfs_open(name,0,0,&f);
         if (!rc) {
-            assert(f.ops->read(f.priv,buf,0,sizeof(buf))<0);
+            assert(f.ops->read(f.priv,buf,0,sizeof(buf))==-EIO);
             f.ops->close(f.priv);
         } else assert(rc==-EIO);
     } else if (!strcmp(mode,"split")) {
@@ -512,13 +550,24 @@ static int modern(const char *mode)
             for (int k=0;k<4096;k++) assert(buf[k]==(i%2 ? 0 : 'A'+i));
         }
         f.ops->close(f.priv);
-    } else if (!strcmp(mode,"ro") || !strcmp(mode,"recover") || !strcmp(mode,"read-series")) {
+    } else if (!strcmp(mode,"ro") || !strcmp(mode,"recover") ||
+               !strcmp(mode,"recover-rename") || !strcmp(mode,"read-series")) {
         assert(!vfs_open(name,0,0,&f));
         int len=f.ops->read(f.priv,buf,0,sizeof(buf));
         assert(len==3 && (!memcmp(buf,"old",3) || !memcmp(buf,"new",3) ||
                (!strcmp(mode,"read-series") && (!memcmp(buf,"one",3) || !memcmp(buf,"two",3)))));
         printf("%.3s\n",buf);
         f.ops->close(f.priv);
+        if (!strcmp(mode,"recover-rename")) {
+            /* The source and destination must change atomically. */
+            rc=vfs_open("/mnt/m/temp",0,0,&f);
+            if (!memcmp(buf,"new",3)) assert(rc==-ENOENT);
+            else {
+                assert(!rc);
+                assert(f.ops->read(f.priv,buf,0,sizeof(buf))==3 && !memcmp(buf,"new",3));
+                f.ops->close(f.priv);
+            }
+        }
         if (ro) assert(vfs_open(name,VFS_O_RDWR,0,&f)==-EROFS);
     } else if (!strcmp(mode,"data") || !strcmp(mode,"recover-data")) {
         /* More than the 16-slot block cache, with magic at every block
@@ -555,9 +604,13 @@ static int modern(const char *mode)
         assert(!f.ops->sync(f.priv));
         f.ops->close(f.priv);
         assert(!vfs_open("/mnt/m/folder/file",VFS_O_RDWR|VFS_O_TRUNC,0,&f));
+        k_stat_t st;
+        assert(!f.ops->stat(f.priv,&st) && st.st_size==0);
+        assert(f.ops->read(f.priv,buf,0,1)==0);
         f.ops->close(f.priv);
         assert(vfs_ramfs_unlink("/mnt/m/folder/file",&rc) && !rc);
         assert(vfs_ramfs_rmdir("/mnt/m/folder",&rc) && !rc);
+        assert(vfs_open("/mnt/m/folder",0,0,&f)==-ENOENT);
         assert(!vfs_open("/mnt/m/file",VFS_O_CREAT|VFS_O_RDWR,0644,&f));
         off=0;
         assert(f.ops->write_at(f.priv,"persist",7,&off,0)==7);
@@ -599,6 +652,9 @@ static void bench_overwrite(uint32_t ino, unsigned size)
     double elapsed=(double)(clock()-start)/CLOCKS_PER_SEC;
     int requests=writes-start_writes, flushes=step-start_step-requests;
     assert(flushes==(int)(ops*3+2) && largest_write>8 && largest_write<=128);
+    memset(data,0,size);
+    assert(ext2_read(ino,data,0,size)==(int)size);
+    for (unsigned i=0;i<size;i++) assert(data[i]==(uint8_t)(ops-1));
     printf("%u x %u KiB: %.2f MiB/s CPU, %.2f us/op, %d barriers, %d writes, "
            "%llu sectors, largest %u KiB (includes sync)\n",ops,size/1024,
            2/elapsed,elapsed*1000000/ops,flushes,requests,
@@ -620,20 +676,19 @@ static void journal_root(const char *mode)
         assert(!ext2_open("/report",&ino));
         bench_overwrite(ino,4096);
         bench_overwrite(ino,65536);
-    } else if (!strcmp(mode,"series")) {
-        assert(!ext2_open("/report",&ino));
+    } else if (!strcmp(mode,"series") || !strcmp(mode,"replace")) {
+        assert(getenv("IO_TRACE"));
         trace=fopen(getenv("IO_TRACE"),"wb");
         assert(trace);
-        assert(ext2_write(ino,"one",0,3)==3);
-        assert(ext2_write(ino,"two",0,3)==3);
-        assert(ext2_write(ino,"new",0,3)==3);
-        assert(!ext2_mark_clean());
+        if (!strcmp(mode,"series")) {
+            assert(!ext2_open("/report",&ino));
+            assert(ext2_write(ino,"one",0,3)==3);
+            assert(ext2_write(ino,"two",0,3)==3);
+            assert(ext2_write(ino,"new",0,3)==3);
+            assert(!ext2_mark_clean());
+        } else assert(!ext2_rename("/temp","/report",1));
         assert(!fclose(trace));
         trace=0;
-    } else if (!strcmp(mode,"replace")) {
-        if (getenv("IO_TRACE")) trace=fopen(getenv("IO_TRACE"),"wb");
-        assert(!ext2_rename("/temp","/report",1));
-        if (trace) { assert(!fclose(trace)); trace=0; }
     } else if (!strcmp(mode,"read")) {
         char data[4]={0};
         assert(!ext2_open("/report",&ino) && ext2_read(ino,data,0,4)==3);
@@ -691,13 +746,20 @@ int image_test(const char *path, const char *mode)
         secondary();
         return fclose(disk);
     }
-    if (!strcmp(mode, "reject")) {
-        assert(ext2_mount("fixture") != 0 && !writes && !s_mounted);
+    if (!strcmp(mode, "unsupported") || !strcmp(mode, "truncated")) {
+        /* ext2_mount collapses probe errors to -1. Check the cause too. */
+        ext2_volume_t probe;
+        int expected = !strcmp(mode, "unsupported") ? -EOPNOTSUPP : -EINVAL;
+        assert(ext2_volume_load(&probe, &dev) == expected);
+        assert(ext2_mount("fixture") == -1 && !writes && !s_mounted);
         assert(blkdev_claim("fixture") == &dev);
-        puts("unsupported or truncated image refused without writes: PASS");
+        printf("%s image refused without writes: PASS\n", mode);
         return fclose(disk);
     }
-    assert(!ext2_mount("fixture"));
+    assert(!strcmp(mode, "full") || !strcmp(mode, "write") ||
+           !strcmp(mode, "read") || !strcmp(mode, "truncate"));
+    assert(disk_state() == EXT2_VALID_FS);
+    assert(!ext2_mount("fixture") && disk_state() == 0);
     uint64_t bs = s_block_size, n = bs / 4;
     if (!strcmp(mode, "full")) {
         uint32_t ino;
@@ -710,19 +772,32 @@ int image_test(const char *path, const char *mode)
         }
         uint32_t left = s_sb.s_free_blocks_count;
         assert(left == 3);
-        assert(ext2_write(ino, "x", 1ULL << 40, 1) == -ENOSPC);
+        /* A fresh triple-indirect branch needs four blocks. Check the
+         * allocator's ENOSPC and the write API's EIO mapping separately. */
+        ext2_inode_t before, inode;
+        uint32_t block;
+        assert(!ext2_read_inode(ino, &before));
+        inode = before;
+        irqflags_t flags = ext2_lock_acquire();
+        assert(ext2_bmap_alloc(&ext2_root, ino, &inode, (1ULL << 40) / bs, &block) == -ENOSPC);
+        ext2_lock_release(flags);
+        assert(!memcmp(&inode, &before, sizeof(inode)) && s_sb.s_free_blocks_count == left);
+        assert(ext2_write(ino, "x", 1ULL << 40, 1) == -EIO);
+        assert(!ext2_read_inode(ino, &inode) && !memcmp(&inode, &before, sizeof(inode)));
         assert(ext2_file_size(ino) == (int64_t)pos && s_sb.s_free_blocks_count == left);
         assert(!ext2_sync());
         fail_lba = 2;
-        assert(ext2_mark_clean() == -EIO);
+        assert(ext2_mark_clean() == -EIO && disk_state() == 0);
         fail_lba = -1;
-        assert(!ext2_mark_clean());
+        assert(!ext2_mark_clean() && disk_state() == EXT2_VALID_FS);
         puts("ENOSPC branch rollback and failed clean marker: PASS");
         return fclose(disk);
     }
     assert(s_num_groups > 128);
     uint64_t end = bs == 4096 ? 1ULL << 40 : 8ULL << 30;
     uint64_t cuts[] = {12 * bs, (12 + n) * bs, 1ULL << 32, (12 + n + n*n) * bs, end};
+    /* Unique data on each side of each boundary makes aliasing visible. */
+    const char markers[][4] = {"ABCD", "EFGH", "IJKL", "MNOP", "QRST"};
     uint32_t ino;
     if (!strcmp(mode, "write")) {
         assert(!ext2_create("/large", 0644, 1));
@@ -739,10 +814,10 @@ int image_test(const char *path, const char *mode)
         assert(cache_zero_new(high));
         assert(!ext2_write_inode(ino, &inode));
         assert(ext2_write(ino, "start", 0, 5) == 5);
-        assert(ext2_write(ino, "bad", UINT64_MAX - 1, 3) < 0);
+        assert(ext2_write(ino, "bad", UINT64_MAX - 1, 3) == -EFBIG);
         assert(ext2_file_size(ino) == (int64_t)bs);
         for (unsigned i = 0; i < sizeof(cuts)/sizeof(*cuts); i++)
-            assert(ext2_write(ino, "ABCD", cuts[i] - 2, 4) == 4);
+            assert(ext2_write(ino, markers[i], cuts[i] - 2, 4) == 4);
         vfs_file_t f;
         assert(!vfs_open("/large", VFS_O_WRONLY | VFS_O_APPEND, 0, &f));
         assert(f.ops->write(f.priv, "!", 1) == 1);
@@ -780,7 +855,7 @@ int image_test(const char *path, const char *mode)
         assert(ext2_read(ino, data, 0, 5) == 5 && !memcmp(data, "start", 5));
         for (unsigned i = 0; i < sizeof(cuts)/sizeof(*cuts); i++) {
             assert(ext2_read(ino, data, cuts[i] - 2, 4) == 4);
-            assert(!memcmp(data, "ABCD", 4));
+            assert(!memcmp(data, markers[i], 4));
         }
         assert(ext2_read(ino, data, end + 2, 4) == 2 && !memcmp(data, "!?", 2));
         assert(ext2_read(ino, data, end - bs * 4, 8) == 8);
@@ -795,7 +870,8 @@ int image_test(const char *path, const char *mode)
         }
     }
     assert(!ext2_sync());
-    assert(!ext2_mark_clean());
+    assert(disk_state() == 0);
+    assert(!ext2_mark_clean() && disk_state() == EXT2_VALID_FS);
     printf("%s: %u groups, %u-byte blocks, offset %llu PASS\n",
            mode, s_num_groups, s_block_size, (unsigned long long)end);
     return fclose(disk);

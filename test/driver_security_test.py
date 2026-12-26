@@ -6,24 +6,13 @@ bounds, completion parsing, failure retention and reuse beyond ring wrap.
 """
 from pathlib import Path
 import os
-import re
 import subprocess
 import tempfile
 
+from c_source import function
+
 ROOT = Path(__file__).resolve().parents[1]
 TEXT = (ROOT / "kernel/drivers/iwl_ax200.c").read_text()
-
-
-def function(name):
-    m = re.search(r"(?m)^static(?: inline)?[\w *]+\s*" + name + r"\([^;]*?\)\n\{", TEXT)
-    assert m, name
-    pos = TEXT.index("{", m.start())
-    depth = 1
-    end = pos + 1
-    while depth:
-        depth += (TEXT[end] == "{") - (TEXT[end] == "}")
-        end += 1
-    return TEXT[m.start():end] + "\n"
 
 
 C = r'''
@@ -76,9 +65,9 @@ static void *dma_alloc(uint64_t bytes,uint64_t *phys) {
 '''
 for name in ("rd_le16", "rd_le32", "wr_le32b", "mcopy", "dma_slots_init", "set_tfd_tb", "secure_wipe",
              "tx_reclaim_locked", "tx_complete", "rx_take", "send_cmd", "send_frame", "alloc_tx_queue"):
-    C += function(name)
+    C += function(TEXT, name)
 # Exercise the production association builder without emulating a radio/auth flow.
-connect = function("do_connect")
+connect = function(TEXT, "do_connect")
 assoc_start = connect.index("    int ssid_len = 0;")
 assoc_end = connect.index("    rx_skip_pending();", assoc_start)
 C += r'''
@@ -205,7 +194,7 @@ with tempfile.TemporaryDirectory(prefix="aegis-driver-security-") as temp:
     subprocess.run([str(exe)],check=True)
 
 # Prohibit hot-path or scan DMA allocation.
-assert "dma_alloc(" not in function("send_frame")
-assert "dma_alloc(" not in function("send_cmd")
-assert "dma_alloc(" not in function("do_scan")
-assert "tx_complete(" in function("rx_take")
+assert "dma_alloc(" not in function(TEXT, "send_frame")
+assert "dma_alloc(" not in function(TEXT, "send_cmd")
+assert "dma_alloc(" not in function(TEXT, "do_scan")
+assert "tx_complete(" in function(TEXT, "rx_take")

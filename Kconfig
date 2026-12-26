@@ -51,12 +51,9 @@ config FS_EXT2
 	bool "ext2 disk filesystem"
 	default y
 	help
-	  The ext2 filesystem — the historical root/disk backend, with full Unix
-	  ownership + permissions (DAC). It is reached through the fs_ops vtable,
-	  so turning it off substitutes a "nullfs" backend: the VFS then serves
-	  only initrd (read-only) and tmpfs, and any disk path fails. Off is for a
-	  no-disk embedded config (or, later, one that mounts FAT on removable
-	  media instead). ~34 KB of code.
+	  Use ext2 for the root filesystem with Unix ownership and permissions.
+	  If both ext2 and FAT are off, the kernel provides /dev, /proc, /tmp
+	  and /run but has no root filesystem from which to start init.
 
 config FS_FAT
 	bool "FAT32 disk filesystem"

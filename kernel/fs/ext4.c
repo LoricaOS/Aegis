@@ -191,7 +191,37 @@ typedef struct {
     uint8_t records[4096+264]; /* old leaf plus one maximum-size entry */
     dx_item_t items[4096/12+1];
 } dx_edit_t;
-#define DX_PAGES ((sizeof(dx_edit_t)+4095)/4096)
+
+/* Keep a decoded copy of each node on the path: allocation, traversal and
+ * bitmap edits can all evict the original block. Index entries use length 0. */
+#define EXT4_MAX_DEPTH 5
+typedef struct { uint32_t logical, length, physical; } extent_t;
+typedef struct {
+    unsigned count, selected;
+    uint32_t block;
+    extent_t runs[(4096-12)/12+2]; /* room to split an unwritten extent */
+} extent_set_t;
+
+/* The volume lock serializes edits. Reserve scratch before publishing the
+ * mount to avoid KVA shootdowns under that lock. Splitting a directory
+ * leaf may itself allocate an extent, so the two buffers cannot overlap. */
+struct ext4_workspace {
+    dx_edit_t edit;
+    extent_set_t path[EXT4_MAX_DEPTH+1];
+};
+#define WORKSPACE_PAGES ((sizeof(struct ext4_workspace)+4095)/4096)
+
+int ext4_workspace_init(ext2_volume_t *v)
+{
+    v->workspace=kva_alloc_pages(WORKSPACE_PAGES);
+    return v->workspace ? 0 : -ENOMEM;
+}
+
+void ext4_workspace_drop(ext2_volume_t *v)
+{
+    kva_free_pages(v->workspace,WORKSPACE_PAGES);
+    v->workspace=0;
+}
 
 static int dx_append(ext2_volume_t *v,uint32_t ino,ext2_inode_t *dir,
                      uint32_t *logical,uint32_t *physical)
@@ -340,8 +370,8 @@ int ext4_index_add(ext2_volume_t *v,uint32_t ino,ext2_inode_t *dir,uint32_t chil
     }
     unsigned usable=v->block_size-12;
     if (ext_u32(data+usable+4)!=0xde00000c || ext4_directory(v,ino,dir,data,0)) return -EIO;
-    dx_edit_t *edit=kva_alloc_pages(DX_PAGES);
-    if (!edit) return -ENOMEM;
+    if (!v->workspace) return -EROFS;
+    dx_edit_t *edit=&v->workspace->edit;
     __builtin_memcpy(edit->records,data,usable);
     uint8_t *e=edit->records+usable;
     __builtin_memset(e,0,264);
@@ -350,9 +380,7 @@ int ext4_index_add(ext2_volume_t *v,uint32_t ino,ext2_inode_t *dir,uint32_t chil
     e[6]=len;
     e[7]=type;
     __builtin_memcpy(e+8,name,len);
-    int rc=dx_add_leaf(v,ino,dir,path,levels,block,unsign,edit);
-    kva_free_pages(edit,DX_PAGES);
-    return rc;
+    return dx_add_leaf(v,ino,dir,path,levels,block,unsign,edit);
 }
 
 int ext4_descriptor(ext2_volume_t *v, uint32_t g, uint8_t *raw, int update)
@@ -528,8 +556,6 @@ int ext4_bitmaps(ext2_volume_t *v)
 }
 int ext4_summaries(ext2_volume_t *v) { return descriptors(v,1,0); }
 
-#define EXT4_MAX_DEPTH 5
-
 /* Every external node must cover the range advertised by its parent.
  * Validate every entry, including sibling pointers, before following one. */
 static const uint8_t *extent_node(ext2_volume_t *v,uint32_t ino,const ext2_inode_t *in,
@@ -611,17 +637,6 @@ int ext4_mutable(ext2_volume_t *v,uint32_t ino,const ext2_inode_t *in)
     ext4_map(v,ino,in,0,&rc);
     return rc;
 }
-
-/* Scratch space is proportional to tree height, not file fragmentation.
- * Keep a decoded copy of each node on the path: allocation, traversal and
- * bitmap edits can all evict the original block. Index entries use length 0. */
-typedef struct { uint32_t logical, length, physical; } extent_t;
-typedef struct {
-    unsigned count, selected;
-    uint32_t block;
-    extent_t runs[(4096-12)/12+2]; /* room to split an unwritten extent */
-} extent_set_t;
-#define PATH_PAGES(depth) (((1+(depth))*sizeof(extent_set_t)+4095)/4096)
 
 static int load_node(ext2_volume_t *v,uint32_t ino,const ext2_inode_t *in,
                      extent_set_t *set,unsigned depth,uint32_t block,uint32_t lo,uint64_t hi)
@@ -737,11 +752,8 @@ int ext4_free_extents(ext2_volume_t *v,uint32_t ino,const ext2_inode_t *in)
     int rc=ext4_mutable(v,ino,in);
     if (rc) return rc;
     unsigned depth=ext_u16((const uint8_t *)in->i_block+6);
-    extent_set_t *path=kva_alloc_pages(PATH_PAGES(depth));
-    if (!path) return -ENOMEM;
-    rc=free_node(v,ino,in,path,depth,0,0,1ULL<<32);
-    kva_free_pages(path,PATH_PAGES(depth));
-    return rc;
+    if (!v->workspace) return -EROFS;
+    return free_node(v,ino,in,v->workspace->path,depth,0,0,1ULL<<32);
 }
 
 static int insert_run(ext2_volume_t *v,ext2_inode_t *in,extent_set_t *set,
@@ -781,8 +793,8 @@ int ext4_bmap_alloc(ext2_volume_t *v,uint32_t ino,ext2_inode_t *in,uint32_t inde
     if (rc || *out) return rc;
     if ((in->i_flags&~EXT_INODE_INDEX)!=EXT_INODE_EXTENTS) return -EOPNOTSUPP;
     unsigned depth=ext_u16((const uint8_t *)in->i_block+6);
-    extent_set_t *set=kva_alloc_pages(PATH_PAGES(depth));
-    if (!set) return -ENOMEM;
+    if (!v->workspace) return -EROFS;
+    extent_set_t *set=v->workspace->path;
     uint32_t block=0, lo=0;
     uint64_t hi=1ULL<<32;
     for (unsigned d=depth;;d--) {
@@ -811,6 +823,5 @@ int ext4_bmap_alloc(ext2_volume_t *v,uint32_t ino,ext2_inode_t *in,uint32_t inde
         rc=store_path(v,ino,in,set,index);
         if (!rc && !ext2_volume_zero(v,*out)) rc=-EIO;
     }
-    kva_free_pages(set,PATH_PAGES(depth));
     return rc;
 }

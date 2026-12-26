@@ -10,18 +10,19 @@
 
 #include <stdint.h>
 
-/* Probe for a virtio-gpu, bring up scanout 0 with a guest-backed framebuffer,
- * and present a test pattern. Silent if no device. Called from kernel_main. */
-void virtio_gpu_init(void);
+/* Probe for a virtio-gpu and prepare a guest-backed framebuffer. With
+ * defer_scanout, wait for the compositor's first frame before selecting
+ * scanout 0. Otherwise present the boot test pattern. Silent if no device. */
+void virtio_gpu_init(int defer_scanout);
 
 /* 1 if a virtio-gpu was brought up and its backing framebuffer is live.
  * sys_fb_map uses this to publish the GPU backing to a compositor. */
 int virtio_gpu_active(void);
 
-/* Present the current backing framebuffer to the screen (TRANSFER_TO_HOST_2D +
- * RESOURCE_FLUSH of the full scanout). No-op if virtio-gpu is not active.
+/* Transfer the full frame, bind a deferred scanout if needed, and flush.
+ * True only if all commands succeeded.
  * Task context only, no locks held. Temporarily enables interrupts. */
-void virtio_gpu_flush(void);
+int virtio_gpu_flush(void);
 
 /* Return the linear BGRX framebuffer backing + geometry, or NULL/0 if inactive.
  * The buffer is virtually contiguous in KVA (physically scattered pages bound to

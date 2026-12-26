@@ -3,7 +3,7 @@
 #include "blkdev.h"
 #include "kbd.h"
 #include "arch.h"
-#include "kva.h"
+#include "spinlock.h"
 #include "printk.h"
 #include <stddef.h>
 #include <stdint.h>
@@ -47,15 +47,16 @@ static int crypt_write(blkdev_t *d,uint64_t lba,uint32_t count,const void *buf)
     crypt_priv_t *p=d->priv;
     const uint8_t *b=buf;
     if (lba>d->block_count || count>d->block_count-lba) return -1;
-    /* Keep XTS data units at 512 B, but don't force a 4Kn parent to
-     * read/modify/write a whole native sector for each one. The caller's
-     * buffer must stay plaintext. Fall back before dispatch, never after
-     * a failed write. Keep the large buffer off the kernel stack. */
+    /* ext2 can call here with its lock held and interrupts masked. Freeing
+     * a KVA mapping would wait for a TLB shootdown on CPUs spinning for
+     * that same lock. Keep the 4Kn batch buffer permanently mapped, and
+     * use the private sector if another writer is already using it. */
+    static uint8_t batch[128 * 512];
+    static spinlock_t batch_lock = SPINLOCK_INIT;
     uint8_t single[512];
-    unsigned pages=count>=128 ? 16 : (count+7)/8;
-    uint8_t *batch=count>=8 ? kva_alloc_pages(pages) : NULL;
-    uint8_t *out=batch ? batch : single;
-    unsigned limit=batch ? 8*pages : 1;
+    int batched=count>=8 && spin_trylock(&batch_lock);
+    uint8_t *out=batched ? batch : single;
+    unsigned limit=batched ? sizeof(batch)/512 : 1;
     int rc=0;
     while (count) {
         unsigned n=count<limit ? count : limit;
@@ -66,7 +67,7 @@ static int crypt_write(blkdev_t *d,uint64_t lba,uint32_t count,const void *buf)
         b+=512*n;
         count-=n;
     }
-    if (batch) kva_free_pages(batch,pages);
+    if (batched) spin_unlock(&batch_lock);
     return rc;
 }
 

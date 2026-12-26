@@ -10,13 +10,9 @@ import re
 import subprocess
 import tempfile
 
+from c_source import function
+
 kernel = Path(__file__).resolve().parents[1] / "kernel"
-
-
-def function(src, name):
-    match = re.search(r"(?m)^static (?:inline )?\w+\s+" + name + r"\([^;]*?\)\n\{", src)
-    assert match, name
-    return src[match.start():src.index("\n}", match.end()) + 2] + "\n"
 
 
 def constants(src, *names):
@@ -66,7 +62,8 @@ static struct {
     uint8_t *int_buf, carrier, link_up_intr, link_up;
 } s_eth;
 """ + function(usb, "le32") + function(usb, "dispatch_transfer") + function(usb, "usb_eth_link_state")
-program += hv[hv.index("#define RNDIS_MSG_PACKET"):hv.index("/* transfer-pages descriptor")]
+end = hv.index(";", hv.index("_Static_assert(sizeof(rndis_packet_t)"))
+program += hv[hv.index("#define RNDIS_MSG_PACKET"):end+1] + "\n"
 program += r"""
 static uint8_t s_recv_buf[RECV_BUF_PAGES*4096], s_ctrl_buf[256], s_carrier;
 static uint32_t s_wait_req, s_got_ctrl, s_ctrl_len, s_rndis_req=1;

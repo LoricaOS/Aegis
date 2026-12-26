@@ -32,25 +32,6 @@
 #include <stdint.h>
 #include <stddef.h>
 
-/* ── String helpers (no libc in kernel) ───────────────────────────── */
-
-static void
-_memset(void *dst, int val, uint32_t n)
-{
-    uint8_t *p = dst;
-    while (n--)
-        *p++ = (uint8_t)val;
-}
-
-static void
-_memcpy(void *dst, const void *src, uint32_t n)
-{
-    uint8_t *d = dst;
-    const uint8_t *s = src;
-    while (n--)
-        *d++ = *s++;
-}
-
 /* ── Register offsets (RTL8168 family) ────────────────────────────── */
 
 enum {
@@ -197,7 +178,7 @@ alloc_dma_page(uint64_t *phys_out, uintptr_t *virt_out)
     if (!va)
         return -1;
     uint64_t  pa = kva_page_phys((void *)va);
-    _memset((void *)va, 0, 4096);
+    __builtin_memset((void *)va, 0, 4096);
     *phys_out = pa;
     *virt_out = va;
     return 0;
@@ -542,7 +523,8 @@ rtl8169_send(netdev_t *dev, const void *pkt, uint16_t len)
         return -1;
 
     /* Copy frame into bounce buffer. */
-    _memcpy(p->tx_buf_va[slot], pkt, len);
+    if (len)
+        __builtin_memcpy(p->tx_buf_va[slot], pkt, len);
 
     /* Build descriptor — DescOwn must be written LAST so the chip
      * doesn't race a half-initialized entry. */

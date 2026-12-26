@@ -124,14 +124,7 @@ static uint32_t  s_ent_pages;
 static uint8_t  *s_fb;       /* KVA-contiguous BGRX framebuffer */
 static uint32_t  s_fb_w, s_fb_h, s_fb_pitch, s_fb_pages;
 static int       s_active;
-
-static void
-_memset(void *d, int v, uint32_t n)
-{
-    uint8_t *p = d;
-    while (n--)
-        *p++ = (uint8_t)v;
-}
+static int       s_scanout_pending;  /* protected by s_ctrlq.lock after boot */
 
 /* A timeout does not revoke the device's access to the DMA pages. Reuse
  * them only after the device returns the exact chain we handed it. */
@@ -181,8 +174,22 @@ gpu_cmd(uint32_t req_len, uint32_t resp_len)
 
 static int gpu_present(void);
 
+static int
+gpu_set_scanout(void)
+{
+    virtio_gpu_set_scanout_t *ss = (virtio_gpu_set_scanout_t *)s_cmd_va;
+    __builtin_memset(ss, 0, sizeof(*ss));
+    ss->hdr.type     = VIRTIO_GPU_CMD_SET_SCANOUT;
+    ss->r.width      = s_fb_w;
+    ss->r.height     = s_fb_h;
+    ss->scanout_id   = 0;
+    ss->resource_id  = GPU_RESOURCE_ID;
+    return gpu_cmd(sizeof(*ss), sizeof(virtio_gpu_ctrl_hdr_t)) ==
+           VIRTIO_GPU_RESP_OK_NODATA;
+}
+
 void
-virtio_gpu_init(void)
+virtio_gpu_init(int defer_scanout)
 {
     if (virtio_find(VIRTIO_GPU_MODERN, 0, &s_gpu) < 0)
         return;  /* silent: no virtio-gpu present */
@@ -202,7 +209,7 @@ virtio_gpu_init(void)
 
     /* 1. GET_DISPLAY_INFO → scanout 0 geometry. */
     virtio_gpu_ctrl_hdr_t *h = (virtio_gpu_ctrl_hdr_t *)s_cmd_va;
-    _memset(h, 0, sizeof(*h));
+    __builtin_memset(h, 0, sizeof(*h));
     h->type = VIRTIO_GPU_CMD_GET_DISPLAY_INFO;
     if (gpu_cmd(sizeof(*h), sizeof(virtio_gpu_resp_display_info_t)) !=
         VIRTIO_GPU_RESP_OK_DISPLAY_INFO)
@@ -247,7 +254,7 @@ virtio_gpu_init(void)
     /* 2. RESOURCE_CREATE_2D. */
     virtio_gpu_resource_create_2d_t *c2 =
         (virtio_gpu_resource_create_2d_t *)s_cmd_va;
-    _memset(c2, 0, sizeof(*c2));
+    __builtin_memset(c2, 0, sizeof(*c2));
     c2->hdr.type    = VIRTIO_GPU_CMD_RESOURCE_CREATE_2D;
     c2->resource_id = GPU_RESOURCE_ID;
     c2->format      = VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM;
@@ -261,7 +268,7 @@ virtio_gpu_init(void)
     s_fb = (uint8_t *)kva_alloc_pages_low(pages);
     if (!s_fb)
         return;
-    _memset(s_fb, 0, (uint64_t)pages * 4096u);
+    __builtin_memset(s_fb, 0, (uint64_t)pages * 4096u);
     s_fb_w = w; s_fb_h = hgt; s_fb_pitch = w * 4u; s_fb_pages = pages;
 
     /* Build the mem-entry array (one per backing page) in its own DMA buffer. */
@@ -283,7 +290,7 @@ virtio_gpu_init(void)
      * scattered, so one segment per page. */
     virtio_gpu_attach_backing_t *ab =
         (virtio_gpu_attach_backing_t *)s_cmd_va;
-    _memset(ab, 0, sizeof(*ab));
+    __builtin_memset(ab, 0, sizeof(*ab));
     ab->hdr.type     = VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING;
     ab->resource_id  = GPU_RESOURCE_ID;
     ab->nr_entries   = pages;
@@ -308,16 +315,18 @@ virtio_gpu_init(void)
             return;
     }
 
+    /* Keep the boot framebuffer (including any unlock prompt) visible.
+     * The compositor can already map the backing and draw its first frame. */
+    if (defer_scanout) {
+        s_scanout_pending = 1;
+        s_active = 1;
+        printk("[GPU] OK: virtio-gpu %ux%u scanout deferred (%u pages backing)\n",
+               w, hgt, pages);
+        return;
+    }
+
     /* 4. SET_SCANOUT — bind scanout 0 to the resource. */
-    virtio_gpu_set_scanout_t *ss = (virtio_gpu_set_scanout_t *)s_cmd_va;
-    _memset(ss, 0, sizeof(*ss));
-    ss->hdr.type     = VIRTIO_GPU_CMD_SET_SCANOUT;
-    ss->r.width      = w;
-    ss->r.height     = hgt;
-    ss->scanout_id   = 0;
-    ss->resource_id  = GPU_RESOURCE_ID;
-    if (gpu_cmd(sizeof(*ss), sizeof(virtio_gpu_ctrl_hdr_t)) !=
-        VIRTIO_GPU_RESP_OK_NODATA)
+    if (!gpu_set_scanout())
         return;
 
     /* 5. Test pattern: a diagonal RGB gradient (BGRX little-endian = 0xXXRRGGBB). */
@@ -348,7 +357,7 @@ gpu_present(void)
 
     virtio_gpu_transfer_to_host_2d_t *t =
         (virtio_gpu_transfer_to_host_2d_t *)s_cmd_va;
-    _memset(t, 0, sizeof(*t));
+    __builtin_memset(t, 0, sizeof(*t));
     t->hdr.type     = VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D;
     t->r.width      = s_fb_w;
     t->r.height     = s_fb_h;
@@ -358,8 +367,16 @@ gpu_present(void)
         VIRTIO_GPU_RESP_OK_NODATA)
         return 0;
 
+    /* Transfer first so the host resource already has pixels when selected.
+     * A failed transfer or bind leaves the handoff pending for a retry. */
+    if (s_scanout_pending) {
+        if (!gpu_set_scanout())
+            return 0;
+        s_scanout_pending = 0;
+    }
+
     virtio_gpu_resource_flush_t *f = (virtio_gpu_resource_flush_t *)s_cmd_va;
-    _memset(f, 0, sizeof(*f));
+    __builtin_memset(f, 0, sizeof(*f));
     f->hdr.type     = VIRTIO_GPU_CMD_RESOURCE_FLUSH;
     f->r.width      = s_fb_w;
     f->r.height     = s_fb_h;
@@ -368,11 +385,11 @@ gpu_present(void)
            VIRTIO_GPU_RESP_OK_NODATA;
 }
 
-void
+int
 virtio_gpu_flush(void)
 {
     if (!s_active)
-        return;
+        return 0;
 
     /* Only sys_fb_flush calls this, with no locks held. Syscall entry
      * masks IRQs on both architectures. Enable them even while waiting
@@ -381,9 +398,10 @@ virtio_gpu_flush(void)
     irqflags_t flags = arch_irq_save();
     arch_enable_irq();
     spin_lock(&s_ctrlq.lock);
-    (void)gpu_present();
+    int presented = gpu_present();
     spin_unlock(&s_ctrlq.lock);
     arch_irq_restore(flags);
+    return presented;
 }
 
 int

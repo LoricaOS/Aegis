@@ -1,171 +1,24 @@
 /* Aegis kernel test-init — a freestanding test program the kernel boots as init
  * (pid 1) from a minimal test rootfs. NO libc, NO userland dependency: raw
- * `syscall` instructions only, built with the kernel's own x86_64-elf toolchain.
+ * `syscall` instructions only, built with the kernel's cross toolchain.
  *
  * It proves the kernel boots a user process end-to-end AND that the capability
  * model holds at the syscall boundary: a privileged syscall (sethostname, gated
  * on CAP_KIND_POWER) succeeds with its explicit bootstrap grant, while raw
  * disk access is denied —
  * the no-ambient-authority guarantee, even for pid 1. Results go to fd 1/2
- * (the kernel pre-opens both to /dev/console → serial). Harness greps the
- * "[KTEST] DONE all-pass" line.
+ * (the kernel pre-opens both to /dev/console → serial). The host checks
+ * individual results, the final verdict and the subsequent halt.
  */
 
 #include "../kernel/cap/cap.h"
+#include "../kernel/limits.h"
 #include "../kernel/include/login_scope.h"
 #include "../kernel/tty/tty.h"
+#include "startup.h"
+#include "syscalls.h"
+#include "epoll_abi.h"
 
-#ifdef __aarch64__
-/* aarch64: nr in x8, args x0-x5, svc #0, ret in x0. */
-static long sys6(long n, long a, long b, long c, long d, long e, long f)
-{
-    register long x8 __asm__("x8") = n;
-    register long x0 __asm__("x0") = a;
-    register long x1 __asm__("x1") = b;
-    register long x2 __asm__("x2") = c;
-    register long x3 __asm__("x3") = d;
-    register long x4 __asm__("x4") = e;
-    register long x5 __asm__("x5") = f;
-    __asm__ volatile("svc #0"
-                     : "+r"(x0)
-                     : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
-                     : "memory");
-    return x0;
-}
-#else
-/* x86-64: nr in rax; args rdi,rsi,rdx,r10,r8,r9; ret in rax. */
-static long sys6(long n, long a, long b, long c, long d, long e, long f)
-{
-    register long r10 __asm__("r10") = d;
-    register long r8  __asm__("r8")  = e;
-    register long r9  __asm__("r9")  = f;
-    long ret;
-    __asm__ volatile("syscall"
-                     : "=a"(ret)
-                     : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9)
-                     : "rcx", "r11", "memory");
-    return ret;
-}
-#endif
-static long sys3(long n, long a, long b, long c) { return sys6(n, a, b, c, 0, 0, 0); }
-
-/* Non-colliding syscalls: the x86 number passes through the aarch64 dispatch
- * unchanged (see kernel/syscall/syscall.c). */
-#define SYS_write        1
-#define SYS_exit         60
-#define SYS_sethostname  170   /* gated on CAP_KIND_POWER — init HOLDS this */
-#define SYS_blkdev_list  510   /* gated on CAP_KIND_DISK_ADMIN — init LACKS this */
-#define SYS_vfs_confine  518   /* reserved; unsafe lexical version retired */
-#define SYS_cap_rights_limit 520
-#define SYS_cap_query    362
-#define SYS_admin_session 517
-#define SYS_admin_session_active 519
-#define SYS_admin_self   AEGIS_SYS_ADMIN_SELF
-#define SYS_spawn        514
-
-/* Colliding syscalls: the x86 number would be MIS-translated on aarch64, so
- * use each arch's real Linux number (aarch64's are translated to the x86
- * dispatch numbers by the kernel). */
-#ifdef __aarch64__
-#define SYS_getpid       172   /* was non-colliding (x86 39 passed through) until
-                                * the mount syscall added aarch64 umount2(39) →
-                                * 39 now collides, so use the real aarch64 nr */
-#define SYS_mount        40
-#define SYS_clone        220
-#define SYS_wait4        260
-#define SYS_kill         129
-#define SYS_execve       221
-#define SYS_rt_sigaction 134
-#define SYS_rt_sigreturn 139
-#define SYS_sigaltstack  132
-#define SYS_mmap         222
-#define SYS_mprotect     226
-#define SYS_munmap       215
-#define SYS_set_tid_address 96
-#define SYS_mremap       216
-#define SYS_brk          214
-#define SYS_clock_gettime  113
-#define SYS_clock_nanosleep 115
-#define SYS_sched_yield  124
-#define SYS_tgkill       131
-/* The *at forms are the only ones aarch64 has; musl builds every legacy call
- * out of them, so the test must use them too — that is precisely the path
- * where the kernel's aarch64 translation has to preserve the flags. */
-#define SYS_mkdirat      34
-#define SYS_unlinkat     35
-#define SYS_symlinkat    36
-#define SYS_openat       56
-#define SYS_close        57
-#define SYS_readlinkat   78
-#define SYS_newfstatat   79
-#define SYS_pipe2        59
-#define SYS_ppoll        73    /* aarch64 has no poll(2); dispatch maps 73→271 */
-#define SYS_getdents64   61
-#define SYS_read         63
-#define SYS_writev       66
-#define SYS_ioctl        29
-#define SYS_lseek        62
-#define SYS_pread64      67
-#define SYS_pwrite64     68
-#define SYS_fsync        82
-#define SYS_exit_group   94
-#define SYS_recvfrom     207
-#define SYS_getrandom    278
-#define SYS_inotify_init1 26
-#define SYS_inotify_add_watch 27
-#define SYS_inotify_rm_watch 28
-#define SYS_eventfd2     284   /* arm64 eventfd2; dispatch → x86 290 */
-#define SYS_dup          23    /* arm64 dup; dispatch → x86 32 */
-#else
-#define SYS_getpid       39
-#define SYS_mount        165
-#define SYS_clone        56
-#define SYS_wait4        61
-#define SYS_kill         62
-#define SYS_execve       59
-#define SYS_rt_sigaction 13
-#define SYS_rt_sigreturn 15
-#define SYS_sigaltstack  131
-#define SYS_mmap         9
-#define SYS_mprotect     10
-#define SYS_munmap       11
-#define SYS_set_tid_address 218
-#define SYS_mremap       25
-#define SYS_brk          12
-#define SYS_clock_gettime  228
-#define SYS_clock_nanosleep 230
-#define SYS_sched_yield  24
-#define SYS_tgkill       234
-#define SYS_stat         4
-#define SYS_lseek        8
-#define SYS_pread64      17
-#define SYS_pwrite64     18
-#define SYS_fsync        74
-#define SYS_lstat        6
-#define SYS_close        3
-#define SYS_openat       257
-#define SYS_mkdir        83
-#define SYS_rmdir        84
-#define SYS_unlink       87
-#define SYS_symlink      88
-#define SYS_readlink     89
-#define SYS_pipe2        293
-#define SYS_ppoll        271
-#define SYS_getdents64   217
-#define SYS_read         0
-#define SYS_writev       20
-#define SYS_ioctl        16
-#define SYS_exit_group   231
-#define SYS_recvfrom     45
-#define SYS_getrandom    318
-#define SYS_inotify_init1 294
-#define SYS_inotify_add_watch 254
-#define SYS_inotify_rm_watch 255
-#define SYS_eventfd2     290
-#define SYS_dup          32
-#endif
-
-#define AT_FDCWD             -100
 #define AT_SYMLINK_NOFOLLOW  0x100
 #define AT_REMOVEDIR         0x200
 
@@ -263,19 +116,55 @@ static long k_clone(long flags, long stack, long ptid, long ctid, long tls)
 #endif
 }
 
+struct test_sysinfo {
+    uint64_t uptime, loads[3], total, free, shared, buffers, swap, swap_free;
+    uint16_t procs, pad[3];
+    uint64_t high, high_free;
+    uint32_t unit, tail;
+    uint64_t guard;
+};
+_Static_assert(__builtin_offsetof(struct test_sysinfo, guard) == 112, "sysinfo size");
+
 static volatile int g_vm_control;
 
-/* eventfd close-under-parked-reader regression state. New-stack thread bodies
- * touch only these globals, never the creator's frame. */
-static long      g_efd_uaf_fd;      /* the eventfd under test (shared) */
-static char      g_efd_uaf_buf[64]; /* scratch for the parked readers */
-static volatile long g_efd_uaf_parked;   /* bumped by each reader on entry */
-static volatile long g_efd_uaf_done;     /* bumped by each reader on exit */
-static volatile long g_efd_uaf_result;   /* last reader's read() result */
-static volatile long g_efd_uaf_wr;       /* parent: wake-write result */
+/* The reader starts on a fresh stack. Publish the result through done. */
+static long g_efd_fd, g_efd_result;
+static uint64_t g_efd_value;
+static int g_efd_ready, g_efd_done;
 
 static unsigned slen(const char *s) { unsigned n = 0; while (s[n]) n++; return n; }
 static void out(const char *s) { sys3(SYS_write, 2, (long)s, slen(s)); }
+
+/* Reopen for each snapshot. Adjacent mappings may have merged, so match
+ * the address against the whole interval before checking its permissions. */
+static int maps_has_perms(unsigned long addr, const char *perms)
+{
+    long fd = sys6(SYS_openat, AT_FDCWD, (long)"/proc/self/maps", 0, 0, 0, 0);
+    if (fd < 0) return 0;
+    _Alignas(4096) static char buf[4096];
+    long n = sys3(SYS_read, fd, (long)buf, sizeof(buf));
+    sys3(SYS_close, fd, 0, 0);
+    for (long i = 0; i < n; ) {
+        unsigned long bounds[2] = {0};
+        for (int j = 0; j < 2; j++) {
+            while (i < n && buf[i] != (j ? ' ' : '-')) {
+                char c = buf[i++];
+                if (c >= '0' && c <= '9') bounds[j] = bounds[j] * 16 + c - '0';
+                else if (c >= 'a' && c <= 'f') bounds[j] = bounds[j] * 16 + c - 'a' + 10;
+                else return 0;
+            }
+            i++;
+        }
+        if (bounds[0] <= addr && addr < bounds[1]) {
+            if (i + 4 >= n || buf[i + 4] != ' ') return 0;
+            for (int k = 0; k < 4; k++)
+                if (buf[i + k] != perms[k]) return 0;
+            return 1;
+        }
+        while (i < n && buf[i++] != '\n') { }
+    }
+    return 0;
+}
 
 /* Tiny signed-decimal printer for PoC diagnostics (no libc here). */
 static void out_num(const char *pre, long v)
@@ -350,6 +239,7 @@ static void sig_handler(int signum) { g_sig_got = signum; }
  * value it needs lives here. */
 static volatile long g_tg_rfd = -1;
 static volatile int g_lifecycle_mode;
+static unsigned join_tid, worker_tid;
 static volatile long g_cow = 0;   /* dedicated COW test page (data, not stack) */
 
 /* sigaltstack test: a SA_ONSTACK handler records the stack region it ran on
@@ -399,12 +289,48 @@ static void exec_lifecycle(int mode, int fd)
     for (;;) { }
 }
 
+#include "futex.h"
+
 /* Runs only after exec has independently issued THREAD_CREATE and VFS_READ.
  * New-stack thread bodies use globals, never the creator's local frame. */
 static void lifecycle_child(int mode, int fd)
 {
     g_tg_rfd = fd;
     g_lifecycle_mode = mode;
+    if (mode == 9) sys3(SYS_exit_group, futex_threads(), 0, 0);
+    if (mode == 8) {
+        /* Reuse one stack only after CLONE_CHILD_CLEARTID signals exit.
+         * The child must have observed its own ID before it was cleared. */
+        long stack = sys6(SYS_mmap, 0, 65536, PROT_RW, MAP_ANON_PRIV, -1, 0);
+        long flags = 0x100 | 0x200 | 0x400 | 0x800 | 0x10000 |
+                     0x01000000 | 0x00200000; /* CHILD_SETTID | CHILD_CLEARTID */
+        if (stack <= 0) sys3(SYS_exit_group, 91, 0, 0);
+        for (int i = 0; i < 2 * AEGIS_MAX_PROCESSES; i++) {
+            __atomic_store_n(&join_tid, ~0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&worker_tid, 0, __ATOMIC_RELEASE);
+            long tid = k_clone(flags, stack + 65536 - 4096, 0, (long)&join_tid, 0);
+            if (!tid) {
+                unsigned id = __atomic_load_n(&join_tid, __ATOMIC_ACQUIRE);
+                __atomic_store_n(&worker_tid, id, __ATOMIC_RELEASE);
+                sys3(SYS_exit, 0, 0, 0);
+                for (;;) { }
+            }
+            if (tid < 0) {
+                out_num("[KTEST] completed joins: ", i);
+                sys3(SYS_exit_group, 92, 0, 0);
+            }
+            for (int spins = 0; __atomic_load_n(&join_tid, __ATOMIC_ACQUIRE); spins++) {
+                if (spins == 100000) sys3(SYS_exit_group, 93, 0, 0);
+                sys3(SYS_sched_yield, 0, 0, 0);
+            }
+            if (__atomic_load_n(&worker_tid, __ATOMIC_ACQUIRE) != (unsigned)tid)
+                sys3(SYS_exit_group, 94, 0, 0);
+        }
+        struct test_sysinfo si = {0};
+        /* init, this leader and at most a few workers finishing teardown */
+        int ok = sys3(SYS_sysinfo, (long)&si, 0, 0) == 0 && si.procs >= 2 && si.procs <= 8;
+        sys3(SYS_exit_group, ok ? 0 : 95, 0, 0);
+    }
     if (mode == 4) {
         /* Fresh exec, then spawn into a new POSIX session. Leave both
          * children for init to adopt, one with a blocked worker. */
@@ -546,19 +472,73 @@ static int login_scopes(void)
     return sys3(AEGIS_SYS_LOGIN_SCOPE, AEGIS_SCOPE_TERM, controls[0] >> 32, 0) == 0;
 }
 
-/* Capture argv before a C prologue changes the initial ABI stack. */
-#ifdef __aarch64__
-__asm__(".global _start\n_start:\nmov x0, sp\nbl test_main\n1: b 1b\n");
-#else
-__asm__(".global _start\n_start:\nmov %rsp, %rdi\nand $-16, %rsp\ncall test_main\n1: jmp 1b\n");
-#endif
+#include "fp_context.h"
+
+/* Grow only AFTER clone. A copied break can look right at thread creation.
+ * The fresh-stack worker uses globals until it exits. */
+static __attribute__((noinline)) int check_shared_brk(void)
+{
+    static _Alignas(16) char stack[16384];
+    static long published;
+    static unsigned joined = ~0u, grew;
+    long base = sys3(SYS_brk, 0, 0, 0);
+    if (base <= 0) return 1;
+    /* CLONE_VM | FILES | SIGHAND | THREAD | CHILD_CLEARTID */
+    const long flags = 0x100 | 0x400 | 0x800 | 0x10000 | 0x200000;
+    long tid = k_clone(flags, (long)(stack + sizeof(stack)), 0, (long)&joined, 0);
+    if (tid < 0) return 2;
+    if (!tid) {
+        for (int i = 0; i < 100000; i++) {
+            long b = __atomic_load_n(&published, __ATOMIC_ACQUIRE);
+            if (!b) { sys3(SYS_sched_yield, 0, 0, 0); continue; }
+            volatile unsigned char *heap = (volatile unsigned char *)b;
+            if (sys3(SYS_brk, 0, 0, 0) == b + 4096 &&
+                sys3(SYS_brk, b + 8192, 0, 0) == b + 8192 && heap[4095] == 0x31) {
+                heap[8191] = 0x62;
+                __atomic_store_n(&grew, 1, __ATOMIC_RELEASE);
+            }
+            break;
+        }
+        sys3(SYS_exit, 0, 0, 0);
+        for (;;) { }
+    }
+
+    volatile unsigned char *heap = (volatile unsigned char *)base;
+    if (sys3(SYS_brk, base + 4096, 0, 0) != base + 4096) return 3;
+    heap[4095] = 0x31;
+    __atomic_store_n(&published, base, __ATOMIC_RELEASE);
+    for (int i = 0; __atomic_load_n(&joined, __ATOMIC_ACQUIRE); i++) {
+        if (i >= 100000) return 4;
+        sys3(SYS_sched_yield, 0, 0, 0);
+    }
+    if (!__atomic_load_n(&grew, __ATOMIC_ACQUIRE)) return 5;
+    if (sys3(SYS_brk, 0, 0, 0) != base + 8192 ||
+        sys3(SYS_brk, base + 12288, 0, 0) != base + 12288 ||
+        heap[4095] != 0x31 || heap[8191] != 0x62) return 6;
+
+    /* Fork copies the current break. Its next growth and writes are private. */
+    heap[12287] = 0x93;
+    long pid = k_clone(SIGCHLD, 0, 0, 0, 0);
+    if (!pid) {
+        int copied = sys3(SYS_brk, 0, 0, 0) == base + 12288 &&
+                     sys3(SYS_brk, base + 16384, 0, 0) == base + 16384 &&
+                     heap[12287] == 0x93;
+        if (copied) heap[12287] = 0;
+        sys3(SYS_exit, !copied, 0, 0);
+        for (;;) { }
+    }
+    int status = -1;
+    if (pid < 0 || sys3(SYS_wait4, pid, (long)&status, 0) != pid || status) return 7;
+    return sys3(SYS_brk, 0, 0, 0) == base + 12288 && heap[12287] == 0x93 ? 0 : 8;
+}
 
 __attribute__((used)) static void test_main(const unsigned long *stack)
 {
     if (stack[0] == 4) {
         const char *arg = (const char *)stack[2];
         const char *m = (const char *)stack[3], *f = (const char *)stack[4];
-        if (arg[0] == 'l' && m[0] >= '1' && m[0] <= '7' && !m[1]) {
+        if (arg[0] == 'l' && m[0] >= '0' && m[0] <= '9' && !m[1]) {
+            if (m[0] == '0') sys3(SYS_exit_group, check_shared_brk(), 0, 0);
             int fd = 0;
             for (unsigned i = 0; i < 10 && f[i]; i++) {
                 if (f[i] < '0' || f[i] > '9' || fd > 1000000)
@@ -573,6 +553,8 @@ __attribute__((used)) static void test_main(const unsigned long *stack)
         }
     }
     int pass = 0, total = 0;
+    int init_secure;
+    int init_auxv_ok = static_elf_auxv(stack, &init_secure) && init_secure == -1;
 
     out("[KTEST] init running\n");
 
@@ -581,10 +563,36 @@ __attribute__((used)) static void test_main(const unsigned long *stack)
     if (sys3(SYS_getpid, 0, 0, 0) == 1) { pass++; out("[KTEST] PASS getpid==1\n"); }
     else out("[KTEST] FAIL getpid\n");
 
+    total++;
+    {
+        static const char init[] = "/bin/vigil";
+        char path[sizeof(init)] = { [sizeof(init) - 1] = '!' };
+        int ok = k_readlink("/proc/self/exe", path, sizeof(path)) == sizeof(init) - 1 &&
+                 path[sizeof(init) - 1] == '!'; /* readlink adds no terminator */
+        for (unsigned i = 0; ok && i < sizeof(init) - 1; i++)
+            ok = path[i] == init[i];
+        if (ok) { pass++; out("[KTEST] PASS init executable path\n"); }
+        else out("[KTEST] FAIL init executable path\n");
+    }
+
     /* 2. write() returns the byte count it wrote */
     total++;
     if (sys3(SYS_write, 1, (long)"ok\n", 3) == 3) { pass++; out("[KTEST] PASS write\n"); }
     else out("[KTEST] FAIL write\n");
+
+    /* Check the Linux LP64 byte layout independently of the kernel type.
+     * Before the first fork the only user task is this init. */
+    total++;
+    {
+        struct test_sysinfo si = { .tail = ~0u, .guard = 0x1122334455667788ULL };
+        int ok = sys3(SYS_sysinfo, (long)&si, 0, 0) == 0 &&
+                 si.guard == 0x1122334455667788ULL && si.tail == 0 && si.unit == 1 &&
+                 si.procs == 1 && si.free > 0 && si.free < si.total &&
+                 (si.total | si.free) % 4096 == 0;
+        out_num("[KTEST] managed KiB: ", (long)(si.total / 1024));
+        if (ok) { pass++; out("[KTEST] PASS sysinfo layout and live counts\n"); }
+        else out("[KTEST] FAIL sysinfo layout and live counts\n");
+    }
 
     /* Before forking (no pending SIGCHLD), time an empty read on the
      * first PTY, then verify that an available byte is returned. */
@@ -599,26 +607,109 @@ __attribute__((used)) static void test_main(const unsigned long *stack)
         k_termios_t term = {0};
         term.c_cc[K_VTIME] = 1; /* VMIN=0, wait up to 100 ms */
         ok = slave >= 0 && sys3(SYS_ioctl, slave, TCSETS, (long)&term) == 0;
-        long start[2], end[2];
-        char byte;
+        k_winsize_t set = { 37, 91, 910, 740 }, got = {0};
+        ok = ok && sys3(SYS_ioctl, master, TIOCSWINSZ, (long)&set) == 0 &&
+             sys3(SYS_ioctl, slave, TIOCGWINSZ, (long)&got) == 0 &&
+             got.rows == 37 && got.cols == 91 && got.xpixel == 910 && got.ypixel == 740 &&
+             sys3(SYS_ioctl, master, TIOCGWINSZ, (long)&got) == 0 &&
+             got.rows == 37 && got.cols == 91 && got.xpixel == 910 && got.ypixel == 740 &&
+             sys3(SYS_write, master, (long)"stale", 5) == 5 &&
+             sys3(SYS_ioctl, slave, TCSETSF, (long)&term) == 0;
+        long start[2] = {-1, -1}, end[2] = {-1, -1};
+        char byte = 0;
         ok = ok && sys3(SYS_clock_gettime, 1, (long)start, 0) == 0 &&
-             sys3(SYS_read, slave, (long)&byte, 1) == 0 &&
+             sys3(SYS_read, slave, (long)&byte, 1) == 0 && byte == 0 &&
              sys3(SYS_clock_gettime, 1, (long)end, 0) == 0 &&
+             start[0] >= 0 && end[0] >= start[0] &&
+             (unsigned long)start[1] < 1000000000 && (unsigned long)end[1] < 1000000000 &&
              (end[0] - start[0]) * 1000000000L + end[1] - start[1] >= 100000000L &&
              sys3(SYS_write, master, (long)"x", 1) == 1 &&
              sys3(SYS_read, slave, (long)&byte, 1) == 1 && byte == 'x';
-        if (master >= 0) sys3(SYS_close, master, 0, 0);
-        if (slave >= 0) sys3(SYS_close, slave, 0, 0);
         if (ok) { pass++; out("[KTEST] PASS PTY first-byte timeout and data\n"); }
         else out("[KTEST] FAIL PTY first-byte timeout and data\n");
+
+        /* A short read leaves a readable suffix. An unfinished line must
+         * survive repeated nonblocking reads until the newline arrives. */
+        total++;
+        term.c_lflag = K_ICANON;
+        struct { int fd; short events, revents; } pfd = { slave, 1 /* POLLIN */, 0 };
+        long zero[2] = {0};
+        _Alignas(4) char line[4] = {0};
+        ok = slave >= 0 && sys3(SYS_ioctl, slave, TCSETSF, (long)&term) == 0 &&
+             sys3(SYS_fcntl, slave, 4 /* F_SETFL */, 0x800 /* O_NONBLOCK */) == 0 &&
+             sys3(SYS_write, master, (long)"xy\n", 3) == 3 &&
+             sys3(SYS_read, slave, (long)line, 1) == 1 && line[0] == 'x' &&
+             sys6(SYS_ppoll, (long)&pfd, 1, (long)zero, 0, 0, 0) == 1 && pfd.revents == 1 &&
+             sys3(SYS_read, slave, (long)line, 4) == 2 && line[0] == 'y' && line[1] == '\n' &&
+             sys6(SYS_ppoll, (long)&pfd, 1, (long)zero, 0, 0, 0) == 0 && !pfd.revents &&
+             sys3(SYS_write, master, (long)"a", 1) == 1 &&
+             sys3(SYS_read, slave, (long)line, 4) == -EAGAIN &&
+             sys3(SYS_read, slave, (long)line, 4) == -EAGAIN &&
+             sys3(SYS_write, master, (long)"b\n", 2) == 2 &&
+             sys3(SYS_read, slave, (long)line, 4) == 3 &&
+             line[0] == 'a' && line[1] == 'b' && line[2] == '\n';
+        if (master >= 0) sys3(SYS_close, master, 0, 0);
+        if (slave >= 0) sys3(SYS_close, slave, 0, 0);
+        if (ok) { pass++; out("[KTEST] PASS PTY line readiness and nonblocking retry\n"); }
+        else out("[KTEST] FAIL PTY line readiness or nonblocking retry\n");
+    }
+
+    /* Leave the default ONLCR conversion enabled. A full queue must not
+     * acknowledge a dropped byte or emit half a CRLF on a failed retry. */
+    total++;
+    {
+        enum { NONBLOCK = 0x800, NOCTTY = 0400, POLLOUT = 4 };
+        long master = sys6(SYS_openat, AT_FDCWD, (long)"/dev/ptmx", 2 | NONBLOCK, 0, 0, 0);
+        unsigned locked = 0;
+        long slave = master >= 0 &&
+                     sys3(SYS_ioctl, master, 0x40045431, (long)&locked) == 0
+                   ? sys6(SYS_openat, AT_FDCWD, (long)"/dev/pts/0",
+                          2 | NOCTTY | NONBLOCK, 0, 0, 0) : -1;
+        struct { int fd; short events, revents; } pfd = { slave, POLLOUT, -1 };
+        long zero[2] = {0};
+        /* sys_read can return short at a user page boundary. */
+        _Alignas(4096) static char bytes[4096];
+        for (unsigned i = 0; i < sizeof(bytes); i++) bytes[i] = 'a' + i % 26;
+        long n = slave < 0 ? -1 : sys3(SYS_write, slave, (long)bytes, sizeof(bytes));
+        int ok = n == 4095 && /* 4 KiB ring with one reserved slot */
+                 sys6(SYS_ppoll, (long)&pfd, 1, (long)zero, 0, 0, 0) == 0 && !pfd.revents &&
+                 sys3(SYS_write, slave, (long)"Z", 1) == -EAGAIN &&
+                 sys3(SYS_read, master, (long)bytes, 1) == 1 && bytes[0] == 'a' &&
+                 sys6(SYS_ppoll, (long)&pfd, 1, (long)zero, 0, 0, 0) == 1 && pfd.revents == POLLOUT &&
+                 sys3(SYS_write, slave, (long)"\n", 1) == -EAGAIN &&
+                 sys3(SYS_write, slave, (long)"Z", 1) == 1 &&
+                 sys3(SYS_read, master, (long)bytes, sizeof(bytes)) == n && bytes[n-1] == 'Z';
+        for (long i = 0; ok && i < n-1; i++) ok = bytes[i] == 'a' + (i+1) % 26;
+        ok = ok && sys3(SYS_write, slave, (long)"\n", 1) == 1 &&
+             sys3(SYS_read, master, (long)bytes, sizeof(bytes)) == 2 &&
+             bytes[0] == '\r' && bytes[1] == '\n' &&
+             sys3(SYS_read, master, (long)bytes, 1) == -EAGAIN;
+        /* Blocking writev must make the same progress as writing "B\n"
+         * with two slots left. The newline needs two slots of its own. */
+        struct { const char *base; unsigned long len; } parts[] = {{"B", 1}, {"\n", 1}};
+        ok = ok && sys3(SYS_fcntl, slave, 4 /* F_SETFL */, 0) == 0 &&
+             sys3(SYS_write, slave, (long)bytes + 2, n - 2) == n - 2 &&
+             sys3(SYS_writev, slave, (long)parts, 2) == 1 &&
+             sys3(SYS_fcntl, slave, 3 /* F_GETFL */, 0) == 2 &&
+             sys3(SYS_read, master, (long)bytes, sizeof(bytes)) == n - 1 &&
+             bytes[n-2] == 'B' && sys3(SYS_read, master, (long)bytes, 1) == -EAGAIN;
+        if (slave >= 0) sys3(SYS_close, slave, 0, 0);
+        if (master >= 0) sys3(SYS_close, master, 0, 0);
+        if (ok) { pass++; out("[KTEST] PASS PTY backpressure and newline retry\n"); }
+        else out("[KTEST] FAIL PTY backpressure and newline retry\n");
     }
 
     total++;
     {
-        char random[16];
-        long got = sys3(SYS_getrandom, (long)random, sizeof(random), 0);
-        long bad = sys3(SYS_getrandom, (long)random, sizeof(random), 0x80000000);
-        if (got == (long)sizeof(random) && bad == -22) {
+        /* Check copy-out as well as the count. Invalid flags must leave
+         * the destination untouched, and nonblocking reads must be ready. */
+        uint64_t a[2] = {0}, b[2] = {0};
+        int ok = sys3(SYS_getrandom, (long)a, sizeof(a), 0x80000000) == -EINVAL &&
+                 !a[0] && !a[1] &&
+                 sys3(SYS_getrandom, (long)a, sizeof(a), 0) == sizeof(a) &&
+                 sys3(SYS_getrandom, (long)b, sizeof(b), 1 /* GRND_NONBLOCK */) == sizeof(b) &&
+                 (a[0] || a[1]) && (b[0] || b[1]) && (a[0] != b[0] || a[1] != b[1]);
+        if (ok) {
             pass++; out("[KTEST] PASS getrandom ready + flags validated\n");
         } else out("[KTEST] FAIL getrandom\n");
     }
@@ -628,39 +719,212 @@ __attribute__((used)) static void test_main(const unsigned long *stack)
      * data the caller asked to leave queued. */
     total++;
     {
-        char byte;
-        long ino = sys3(SYS_inotify_init1, 0, 0, 0);
-        long add = sys3(SYS_inotify_add_watch, -1, 0, 0);
-        long rm = sys3(SYS_inotify_rm_watch, -1, -1, 0);
-        long peek = sys6(SYS_recvfrom, -1, (long)&byte, 1, 0x2, 0, 0);
-        long waitall = sys6(SYS_recvfrom, -1, (long)&byte, 1, 0x100, 0, 0);
-        if (ino == -38 && add == -38 && rm == -38 &&
-            peek == -95 && waitall == -95) {
+        enum { AF_UNIX = 1, SOCK_STREAM = 1, MSG_PEEK = 2,
+               MSG_DONTWAIT = 0x40, MSG_WAITALL = 0x100 };
+        int pair[2] = {-1, -1};
+        char byte = 0;
+        int ok = sys3(SYS_inotify_init1, 0, 0, 0) == -ENOSYS &&
+                 sys3(SYS_inotify_add_watch, -1, (long)"/tmp", 1) == -ENOSYS &&
+                 sys3(SYS_inotify_rm_watch, -1, 1, 0) == -ENOSYS &&
+                 sys6(SYS_socketpair, AF_UNIX, SOCK_STREAM, 0, (long)pair, 0, 0) == 0 &&
+                 pair[0] >= 3 && pair[1] >= 3 && pair[0] != pair[1] &&
+                 sys6(SYS_sendto, pair[0], (long)"x", 1, 1 /* MSG_OOB */, 0, 0) == -EOPNOTSUPP &&
+                 sys6(SYS_sendto, pair[0], (long)"q", 1, MSG_DONTWAIT, 0, 0) == 1 &&
+                 (sys3(SYS_fcntl, pair[0], 3 /* F_GETFL */, 0) & 0x800) == 0 &&
+                 sys6(SYS_recvfrom, pair[1], (long)&byte, 1, MSG_PEEK, 0, 0) == -EOPNOTSUPP &&
+                 byte == 0 &&
+                 sys6(SYS_recvfrom, pair[1], (long)&byte, 1, MSG_WAITALL, 0, 0) == -EOPNOTSUPP &&
+                 byte == 0 &&
+                 sys6(SYS_recvfrom, pair[1], (long)&byte, 1, MSG_DONTWAIT, 0, 0) == 1 &&
+                 byte == 'q' &&
+                 sys6(SYS_recvfrom, pair[1], (long)&byte, 1, MSG_DONTWAIT, 0, 0) == -EAGAIN;
+        for (int i = 0; i < 2; i++)
+            if (pair[i] >= 3) ok &= sys3(SYS_close, pair[i], 0, 0) == 0;
+        if (ok) {
             pass++; out("[KTEST] PASS unsupported syscall semantics fail honestly\n");
         } else out("[KTEST] FAIL unsupported syscall semantics accepted\n");
     }
 
-    /* 3. POSITIVE control: sethostname needs CAP_KIND_POWER, which init DOES
-     *    hold, so it must SUCCEED — proving granted capabilities actually work
-     *    (the model isn't just "deny everything"). */
     total++;
-    if (sys3(SYS_sethostname, (long)"aegis", 5, 0) == 0) { pass++; out("[KTEST] PASS power-held\n"); }
-    else out("[KTEST] FAIL power-should-be-held\n");
+    {
+        uint32_t gid = 123;
+        long outbuf[20] = { 123 };
+        long robust[3] = { (long)robust, 0, 0 };
+        int ok = sys3(SYS_getgroups, 0, 0, 0) == 0 &&
+                 sys3(SYS_setgroups, 0, 0, 0) == 0 &&
+                 sys3(SYS_setgroups, 1, (long)&gid, 0) == -EOPNOTSUPP &&
+                 sys3(SYS_getgroups, 1, (long)&gid, 0) == 0 && gid == 123 &&
+                 sys3(SYS_membarrier, 0, 0, 0) == 0 &&
+                 sys3(SYS_membarrier, 1, 0, 0) == -EINVAL &&
+                 sys3(SYS_membarrier, 0, 1, 0) == -EINVAL &&
+                 sys3(SYS_set_robust_list, (long)robust, sizeof(robust), 0) == -ENOSYS &&
+                 sys3(SYS_get_mempolicy, (long)outbuf, 0, 0) == -ENOSYS &&
+                 sys3(SYS_prctl, 16 /* PR_GET_NAME */, (long)outbuf, 0) == -ENOSYS &&
+                 sys3(SYS_getrusage, 0, (long)outbuf, 0) == -ENOSYS && outbuf[0] == 123;
+        if (ok) { pass++; out("[KTEST] PASS process controls and unsupported accounting\n"); }
+        else out("[KTEST] FAIL process controls or accounting\n");
+    }
 
-    /* 4. NEGATIVE control — the whole point: blkdev_list needs CAP_KIND_DISK_ADMIN,
-     *    which init does NOT hold (and admin_session=0), so the kernel must refuse
-     *    it. No ambient authority: not even pid 1 gets raw disk access for free. */
+    /* A loader often reads program headers into an unaligned stack buffer.
+     * The destination page boundary must not truncate a small file read. */
     total++;
-    if (sys3(SYS_blkdev_list, 0, 0, 0) < 0) { pass++; out("[KTEST] PASS diskadmin-denied\n"); }
-    else out("[KTEST] FAIL diskadmin-NOT-denied (privesc!)\n");
+    {
+        static unsigned char pages[8192] __attribute__((aligned(4096)));
+        unsigned char *buf = pages + 4094;
+        const char *exe = "/bin/vigil";
+        long fd = sys6(SYS_openat, AT_FDCWD, (long)exe, 0, 0, 0, 0);
+        unsigned long st[20] = {0};
+        int ok = fd >= 0 &&
+            sys6(SYS_newfstatat, AT_FDCWD, (long)exe, (long)st, 0, 0, 0) == 0 &&
+            (k_stat_mode(st) & 0170000) == 0100000 &&
+            sys6(SYS_pread64, fd, (long)buf, 1024, 0, 0, 0) == 1024 &&
+            buf[0] == 127 && buf[1] == 'E' && buf[2] == 'L' && buf[3] == 'F';
+        buf[3] = 0;
+        ok &= sys3(SYS_read, fd, (long)buf, 1024) == 1024 && buf[3] == 'F';
+        if (fd >= 0) sys3(SYS_close, fd, 0, 0);
+#ifdef __x86_64__
+        long tv[2] = {-1,-1};
+        ok &= !sys3(SYS_gettimeofday, (long)tv, 0, 0) &&
+              tv[0] >= 0 && tv[1] >= 0 && tv[1] < 1000000;
+        long stored = -1;
+        long seconds = sys3(SYS_time, (long)&stored, 0, 0);
+        ok &= seconds == stored && seconds >= tv[0] && seconds <= tv[0] + 1 &&
+              sys3(SYS_time, 0, 0, 0) >= seconds && sys3(SYS_time, 1, 0, 0) == -14;
+#endif
+        if (ok) { pass++; out("[KTEST] PASS loader file reads across pages and metadata\n"); }
+        else out("[KTEST] FAIL loader reads or metadata\n");
+    }
 
-    /* 4b. NEGATIVE control — mount needs CAP_KIND_MOUNT, which init does NOT
-     *     hold, so the kernel must refuse sys_mount (fail closed): a filesystem
-     *     mounted over /etc would be a privilege-escalation primitive. */
+    /* Ask for a real lock on a writable regular file. A failed F_GETLK
+     * must not report that the file is unlocked by overwriting l_type. */
     total++;
-    if (sys6(SYS_mount, 0, (long)"/mnt/x", (long)"tmpfs", 0, 0, 0) < 0)
-        { pass++; out("[KTEST] PASS mount-denied\n"); }
-    else out("[KTEST] FAIL mount-NOT-denied (privesc!)\n");
+    {
+        enum { F_GETFL = 3, F_SETFL = 4, O_RDWR = 2, O_APPEND = 0x400 };
+#ifdef __aarch64__
+        enum { O_DIRECT = 0x10000 };
+#else
+        enum { O_DIRECT = 0x4000 };
+#endif
+        const char *path = "/tmp/.kt-fcntl";
+        long fd = sys6(SYS_openat, AT_FDCWD, (long)path, 0x242, 0600, 0, 0);
+        struct { short type, whence; long start, len; int pid; } lock = { .type = 1 };
+        char data[2];
+        int ok = fd >= 3 &&
+                 sys3(SYS_fcntl, fd, 6, (long)&lock) == -EOPNOTSUPP &&
+                 sys3(SYS_fcntl, fd, 5, (long)&lock) == -EOPNOTSUPP && lock.type == 1 &&
+                 sys3(SYS_write, fd, (long)"a", 1) == 1 &&
+                 sys3(SYS_lseek, fd, 0, 0) == 0 &&
+                 sys3(SYS_fcntl, fd, F_SETFL, O_APPEND) == 0 &&
+                 sys3(SYS_fcntl, fd, F_SETFL, O_DIRECT) == -EOPNOTSUPP &&
+                 sys3(SYS_fcntl, fd, F_GETFL, 0) == (O_RDWR | O_APPEND) &&
+                 sys3(SYS_write, fd, (long)"b", 1) == 1 &&
+                 sys6(SYS_pread64, fd, (long)data, 2, 0, 0, 0) == 2 &&
+                 data[0] == 'a' && data[1] == 'b';
+        if (fd >= 0) ok &= sys3(SYS_close, fd, 0, 0) == 0;
+        ok &= k_unlink(path) == 0;
+        if (ok) { pass++; out("[KTEST] PASS record locks refused and append applied\n"); }
+        else out("[KTEST] FAIL record locks or append\n");
+    }
+
+    total++;
+    {
+        long ts[2] = { 0, 0 }, mask = 1, sigarg[2] = { (long)&mask, 8 };
+        long ep = sys3(SYS_epoll_create1, 0x80000 /* EPOLL_CLOEXEC */, 0, 0);
+        int ok = ep >= 3 && sys3(SYS_fcntl, ep, 1 /* F_GETFD */, 0) == 1 &&
+                 sys3(SYS_epoll_create1, 1, 0, 0) == -EINVAL &&
+                 sys6(SYS_ppoll, 0, 0, (long)ts, (long)&mask, 8, 0) == -ENOSYS &&
+                 sys6(SYS_pselect6, 0, 0, 0, 0, (long)ts, (long)sigarg) == -ENOSYS &&
+                 sys6(SYS_clock_nanosleep, 1, 2, (long)ts, 0, 0, 0) == -EINVAL;
+        sigarg[0] = 0;  /* musl can wrap a null mask */
+        ok &= sys6(SYS_pselect6, 0, 0, 0, 0, (long)ts, (long)sigarg) == 0;
+        if (ep >= 0) ok &= sys3(SYS_close, ep, 0, 0) == 0;
+        if (ok) { pass++; out("[KTEST] PASS wait masks and creation flags\n"); }
+        else out("[KTEST] FAIL wait masks or creation flags\n");
+    }
+
+    total++;
+    {
+        enum { NONBLOCK = 0x800, CLOEXEC = 0x80000, FIONREAD = 0x541b };
+        int pf[2] = {-1, -1}, queued = -1;
+        k_winsize_t ws = {0};
+        char data = 0;
+        int ok = sys3(SYS_pipe2, (long)pf, 1, 0) == -EINVAL &&
+                 pf[0] == -1 && pf[1] == -1 &&
+                 sys3(SYS_pipe2, (long)pf, NONBLOCK | CLOEXEC, 0) == 0 &&
+                 pf[0] >= 3 && pf[1] >= 3 && pf[0] != pf[1] &&
+                 sys3(SYS_fcntl, pf[0], 3, 0) == NONBLOCK &&
+                 sys3(SYS_fcntl, pf[1], 3, 0) == (NONBLOCK | 1) &&
+                 sys3(SYS_fcntl, pf[1], 1, 0) == 1 &&
+                 sys3(SYS_ioctl, pf[0], TIOCGWINSZ, (long)&ws) == -ENOTTY && !ws.rows &&
+                 sys3(SYS_read, pf[0], (long)&data, 1) == -EAGAIN &&
+                 sys3(SYS_write, pf[1], (long)"q", 1) == 1 &&
+                 sys3(SYS_ioctl, pf[0], FIONREAD, (long)&queued) == 0 && queued == 1 &&
+                 sys3(SYS_read, pf[0], (long)&data, 1) == 1 && data == 'q' &&
+                 sys3(SYS_ioctl, pf[0], FIONREAD, (long)&queued) == 0 && queued == 0;
+        for (int i = 0; i < 2; i++)
+            if (pf[i] >= 3) ok &= sys3(SYS_close, pf[i], 0, 0) == 0;
+        if (ok) { pass++; out("[KTEST] PASS nonblocking pipe and descriptor probes\n"); }
+        else out("[KTEST] FAIL nonblocking pipe or descriptor probes\n");
+    }
+
+    total++;
+    {
+        long name = (long)"kt-memfd";
+        long fd = sys3(SYS_memfd_create, name, 1 /* MFD_CLOEXEC */, 0);
+        long plain = sys3(SYS_memfd_create, name, 0, 0);
+        int ok = fd >= 3 && plain >= 3 && fd != plain &&
+                 sys3(SYS_fcntl, fd, 1, 0) == 1 && sys3(SYS_fcntl, plain, 1, 0) == 0 &&
+                 sys3(SYS_memfd_create, name, 2 /* MFD_ALLOW_SEALING */, 0) == -EINVAL &&
+                 sys3(SYS_memfd_create, 0, 0, 0) == -EFAULT &&
+                 sys3(SYS_memfd_create, (long)"01234567890123456789012345678901", 0, 0) == -ENAMETOOLONG;
+        if (fd >= 0) ok &= sys3(SYS_close, fd, 0, 0) == 0;
+        if (plain >= 0) ok &= sys3(SYS_close, plain, 0, 0) == 0;
+        if (ok) { pass++; out("[KTEST] PASS memfd names and close-on-exec\n"); }
+        else out("[KTEST] FAIL memfd names or close-on-exec\n");
+    }
+
+    /* 3–4b. Check the actual bootstrap grants and exercise their effects
+     * with valid inputs. A bad buffer or absent mountpoint proves nothing. */
+    {
+        static cap_slot_t caps[CAP_TABLE_SIZE];
+        int queried = sys3(SYS_cap_query, 0, (long)caps, sizeof(caps)) == CAP_TABLE_SIZE &&
+                      sys3(SYS_admin_session_active, 0, 0, 0) == 0;
+        int power = 0, disk = 0, mount = 0;
+        for (unsigned i = 0; i < CAP_TABLE_SIZE; i++) {
+            power |= caps[i].kind == CAP_KIND_POWER && (caps[i].rights & CAP_RIGHTS_WRITE);
+            disk |= caps[i].kind == CAP_KIND_DISK_ADMIN;
+            mount |= caps[i].kind == CAP_KIND_MOUNT;
+        }
+
+        total++;
+        /* Read back two distinct names so the default cannot hide a no-op. */
+        static const char names[][6] = {"ktest", "aegis"};
+        int ok = queried && power;
+        for (unsigned i = 0; i < 2; i++) {
+            static char uts[6][65];
+            uts[1][5] = '!';
+            ok &= sys3(SYS_sethostname, (long)names[i], 5, 0) == 0 &&
+                  sys3(SYS_uname, (long)uts, 0, 0) == 0;
+            for (unsigned j = 0; j < sizeof(names[i]); j++)
+                ok &= uts[1][j] == names[i][j];
+        }
+        if (ok) { pass++; out("[KTEST] PASS power-held\n"); }
+        else out("[KTEST] FAIL power grant or hostname round-trip\n");
+
+        total++;
+        unsigned char info[32] = {0}; /* one blkdev_info_t */
+        ok = queried && !disk && sys3(SYS_blkdev_list, (long)info, sizeof(info), 0) == -EPERM;
+        for (unsigned i = 0; i < sizeof(info); i++) ok &= info[i] == 0;
+        if (ok) { pass++; out("[KTEST] PASS diskadmin-denied\n"); }
+        else out("[KTEST] FAIL diskadmin denial or output changed\n");
+
+        total++;
+        ok = queried && !mount && k_mkdir("/mnt") == 0 && k_mkdir("/mnt/x") == 0 &&
+             sys6(SYS_mount, 0, (long)"/mnt/x", (long)"tmpfs", 0, 0, 0) == -EPERM &&
+             k_rmdir("/mnt/x") == 0 && k_rmdir("/mnt") == 0;
+        if (ok) { pass++; out("[KTEST] PASS mount-denied\n"); }
+        else out("[KTEST] FAIL mount denial or mountpoint setup/cleanup\n");
+    }
 
     /* 4c. The old process-wide path scope followed in-scope symlinks outside
      * its root. It is retired until every operation uses the inode-rooted dirfd
@@ -677,7 +941,7 @@ __attribute__((used)) static void test_main(const unsigned long *stack)
         int ok = before_count == CAP_TABLE_SIZE && denied_admin_issuance();
         long pid = k_clone(SIGCHLD, 0, 0, 0, 0);
         if (pid == 0) sys3(SYS_exit, denied_admin_issuance() ? 0 : 98, 0, 0);
-        int status = 0;
+        int status = -1;
         ok &= pid > 0 && sys6(SYS_wait4, pid, (long)&status, 0, 0, 0, 0) == pid &&
               status == 0;
         /* The child's invalid selectors must not elevate its direct parent,
@@ -692,29 +956,113 @@ __attribute__((used)) static void test_main(const unsigned long *stack)
         else out("[KTEST] FAIL admin issuance denial or authority changed\n");
     }
 
-    /* 5. FP/SIMD state survives a context switch (arm64 only — this
-     *    test-init is built -mno-sse on x86, where the FXSAVE path is
-     *    already proven by the real LoricaOS userland). Load a sentinel
-     *    into an FP register and spin long enough that the 100 Hz timer
-     *    preempts us (ctx_switch to idle and back); the whole thing lives
-     *    in one asm block so the register stays live across the
-     *    preemption. A wrong FP save/restore (bad offset, corruption)
-     *    brings the value back changed. */
+    /* 5. A vfork child must run before its parent resumes. Check the
+     * inherited FP register, clear it in the child and verify the parent's
+     * copy survived. Keep the entire child off the shared user stack. */
 #ifdef __aarch64__
     total++;
     {
-        unsigned long sent = 0x123456789ABCDEF0UL, got = 0;
+        unsigned long sent = 0x123456789ABCDEF0UL, got;
+        register long result __asm__("x0") = 0x100 | 0x4000 | SIGCHLD; /* VM | VFORK */
         __asm__ volatile(
-            "fmov d0, %1\n"
-            "mov  x9, #0x2000000\n"
-            "1: subs x9, x9, #1\n"
-            "b.ne 1b\n"
-            "fmov %0, d0\n"
-            : "=r"(got) : "r"(sent) : "x9", "v0", "memory");
-        if (got == sent) { pass++; out("[KTEST] PASS fp-survives-switch\n"); }
+            "fmov d0, %[sent]\n"
+            "mov x1, xzr\n" /* child_stack = 0, no TLS or TID flags */
+            "mov x8, %[clone]\n"
+            "svc #0\n"
+            "fmov %[got], d0\n"
+            "cbnz x0, 1f\n"
+            "fmov d0, xzr\n"
+            "cmp %[got], %[sent]\n"
+            "cset x0, ne\n"
+            "mov x8, %[exit]\n"
+            "svc #0\n"
+            "1:\n"
+            : "+&r"(result), [got] "=&r"(got)
+            : [sent] "r"(sent), [clone] "i"(SYS_clone), [exit] "i"(SYS_exit)
+            : "x1", "x8", "v0", "cc", "memory");
+        long pid = result; /* preserve before wait4 reuses x0 */
+        int status = -1;
+        if (pid > 0 && sys3(SYS_wait4, pid, (long)&status, 0) == pid &&
+            status == 0 && got == sent) { pass++; out("[KTEST] PASS fp-survives-switch\n"); }
         else out("[KTEST] FAIL fp-corrupted-across-switch\n");
     }
 #endif
+
+    total++;
+    if (check_epoll_abi()) { pass++; out("[KTEST] PASS epoll event layout\n"); }
+    else out("[KTEST] FAIL epoll event layout\n");
+
+    /* dup takes one argument. An unused register must never select the
+     * destination slot as it would with dup2. Check the new descriptor. */
+    total++;
+    {
+        long fd = sys3(SYS_dup, 1, -1, 0);
+        int ok = fd >= 3 && sys3(SYS_close, fd, 0, 0) == 0;
+        if (ok) { pass++; out("[KTEST] PASS dup allocates a descriptor\n"); }
+        else out("[KTEST] FAIL dup\n");
+    }
+
+    /* A failed open must not create or empty a file. With only one slot
+     * freed, even the intervening ENOENT must leave that slot reusable. */
+    total++;
+    {
+        enum { CREATE = 0x40, EXCL = 0x80, TRUNC = 0x200, RDWR = 2 };
+        long dir = sys6(SYS_openat, AT_FDCWD, (long)"/", 0, 0, 0, 0);
+        long file = sys6(SYS_openat, AT_FDCWD, (long)"/kept", RDWR | CREATE, 0600, 0, 0);
+        char ch = 0;
+        int ok = dir >= 0 && file >= 0 && sys3(SYS_write, file, (long)"K", 1) == 1;
+        if (file >= 0) ok &= sys3(SYS_close, file, 0, 0) == 0;
+        int held[AEGIS_PROC_MAX_FDS], count = 0;
+        while (ok && count < AEGIS_PROC_MAX_FDS) {
+            long fd = sys3(SYS_dup, 1, 0, 0);
+            if (fd < 0) { ok = fd == -24; break; } /* EMFILE */
+            held[count++] = (int)fd;
+        }
+        if (ok) {
+            ok = count > 0 && sys6(SYS_openat, AT_FDCWD, (long)"/new",
+                                   RDWR | CREATE, 0600, 0, 0) == -24;
+            ok &= sys6(SYS_openat, dir, (long)"kept", RDWR | TRUNC, 0, 0, 0) == -24;
+        }
+        if (count > 0) ok &= sys3(SYS_close, held[--count], 0, 0) == 0;
+        file = sys6(SYS_openat, AT_FDCWD, (long)"/new", 0, 0, 0, 0);
+        ok &= file == -2; /* ENOENT */
+        if (file >= 0) sys3(SYS_close, file, 0, 0);
+        file = sys6(SYS_openat, dir, (long)"kept", 0, 0, 0, 0);
+        ok &= file >= 0 && sys3(SYS_read, file, (long)&ch, 1) == 1 && ch == 'K';
+        if (file >= 0) sys3(SYS_close, file, 0, 0);
+        file = sys6(SYS_openat, dir, (long)"kept", RDWR | TRUNC, 0, 0, 0);
+        ok &= file >= 0 && sys3(SYS_read, file, (long)&ch, 1) == 0;
+        if (file >= 0) sys3(SYS_close, file, 0, 0);
+        file = sys6(SYS_openat, AT_FDCWD, (long)"/new", RDWR | CREATE | EXCL, 0600, 0, 0);
+        ok &= file >= 0;
+        if (file >= 0) sys3(SYS_close, file, 0, 0);
+        while (count > 0) sys3(SYS_close, held[--count], 0, 0);
+        if (dir >= 0) sys3(SYS_close, dir, 0, 0);
+        k_unlink("/kept");
+        k_unlink("/new");
+        if (ok) { pass++; out("[KTEST] PASS open retry preserves files at descriptor limit\n"); }
+        else out("[KTEST] FAIL open retry at descriptor limit\n");
+    }
+
+    /* Job control in a fresh child must leave the supervisor's group alone. */
+    total++;
+    {
+        long group = sys3(SYS_getpgid, 0, 0, 0);
+        long child = k_clone(SIGCHLD, 0, 0, 0, 0);
+        if (!child) {
+            long self = sys3(SYS_getpid, 0, 0, 0);
+            int ok = sys3(SYS_setpgid, 0, 0, 0) == 0 &&
+                     sys3(SYS_getpgid, 0, 0, 0) == self &&
+                     sys3(SYS_getpgid, self, 0, 0) == self &&
+                     sys3(SYS_setsid, 0, 0, 0) == -1; /* EPERM for group leader */
+            sys3(SYS_exit, ok ? 0 : 1, 0, 0);
+        }
+        int status = -1;
+        int ok = child > 0 && sys3(SYS_wait4, child, (long)&status, 0) == child &&
+                 status == 0 && group >= 0 && sys3(SYS_getpgid, 0, 0, 0) == group;
+        if (ok) { pass++; out("[KTEST] PASS process group lifecycle\n"); }
+        else out("[KTEST] FAIL process group lifecycle\n");
+    }
 
     /* 6. fork (via clone(SIGCHLD)) + copy-on-write isolation + wait/reap.
      *    A stack variable is COW-shared with the child; the child writes it
@@ -761,6 +1109,7 @@ __attribute__((used)) static void test_main(const unsigned long *stack)
             if (addr <= 0) { ok = 0; break; }
             volatile unsigned *p = (volatile unsigned *)addr;
             if (mode != 2) p[0] = 17;
+            else ok = maps_has_perms(addr, "---s");
             long pid = k_clone(SIGCHLD, 0, 0, 0, 0);
             if (pid == 0) {
                 if (mode == 2 && sys3(SYS_mprotect, addr, 8192, PROT_RW))
@@ -772,8 +1121,9 @@ __attribute__((used)) static void test_main(const unsigned long *stack)
                 sys3(SYS_exit, 0, 0, 0);
             }
             int status = -1;
-            ok = pid > 0 && sys6(SYS_wait4, pid, (long)&status, 0, 0, 0, 0) == pid && !status;
+            ok &= pid > 0 && sys6(SYS_wait4, pid, (long)&status, 0, 0, 0, 0) == pid && !status;
             if (mode == 2) ok &= sys3(SYS_mprotect, addr, 8192, PROT_RW) == 0;
+            ok &= maps_has_perms(addr, shared ? "rw-s" : "rw-p");
             if (ok) ok = p[0] == (shared ? 111u : 17u) && p[1024] == (shared ? 222u : 0u);
             ok &= sys3(SYS_munmap, addr, 8192, 0) == 0;
         }
@@ -814,6 +1164,25 @@ __attribute__((used)) static void test_main(const unsigned long *stack)
         else out("[KTEST] FAIL mprotect COW isolation or revocation\n");
     }
 
+    /* Grow a single arena in page-sized increments, like glibc's secondary
+     * heaps. The committed prefix and untouched suffix need only two VMAs. */
+    total++;
+    {
+        enum { pages = 3072, bytes = pages * 4096 };
+        long arena = sys6(SYS_mmap, 0, bytes, 0, MAP_ANON_PRIV, -1, 0);
+        int ok = arena > 0;
+        for (int i = 0; i < pages && ok; ++i) {
+            long addr = arena + i * 4096;
+            ok = sys3(SYS_mprotect, addr, 4096, PROT_RW) == 0;
+            if (ok) *(volatile unsigned *)addr = (unsigned)i + 1;
+        }
+        for (int i = 0; i < pages && ok; ++i)
+            ok = *(volatile unsigned *)(arena + i * 4096) == (unsigned)i + 1;
+        if (arena > 0) ok &= sys3(SYS_munmap, arena, bytes, 0) == 0;
+        if (ok) { pass++; out("[KTEST] PASS incremental anonymous arena growth\n"); }
+        else out("[KTEST] FAIL incremental anonymous arena growth\n");
+    }
+
     /* Exit clear_child_tid must neither bypass read-only permission nor
      * modify another process's still-shared private frame. */
     total++;
@@ -852,7 +1221,12 @@ __attribute__((used)) static void test_main(const unsigned long *stack)
         ok &= fd >= 0 && sys6(SYS_mmap, 0, 4096, PROT_RW, 1, fd, 0) == -13;
         long page = fd >= 0 ? sys6(SYS_mmap, 0, 4096, 1, 1, fd, 0) : -1;
         ok &= page > 0;
-        if (page > 0) { ok &= *(volatile char *)page == 'm'; sys3(SYS_munmap, page, 4096, 0); }
+        if (page > 0) {
+            ok &= *(volatile char *)page == 'm';
+            ok &= sys3(SYS_madvise, page, 4096, 4) == -EOPNOTSUPP;
+            ok &= *(volatile char *)page == 'm';
+            sys3(SYS_munmap, page, 4096, 0);
+        }
         if (fd >= 0) sys3(SYS_close, fd, 0, 0);
         k_unlink(path);
         if (ok) { pass++; out("[KTEST] PASS mmap fd read/write authority\n"); }
@@ -1044,10 +1418,81 @@ __attribute__((used)) static void test_main(const unsigned long *stack)
         else if (cs == 43) out("[KTEST] FAIL svc-tier-DISK_ADMIN-granted (privesc!)\n");
         else if (cs == 44) out("[KTEST] FAIL procfs-unreachable (gate untestable)\n");
         else if (cs == 45) out("[KTEST] FAIL proc-stackshot-ungated (freeze+leak!)\n");
+        else if (cs == 46) out("[KTEST] FAIL exec startup stack\n");
         else if (cs == 47) out("[KTEST] FAIL exec AT_SECURE\n");
         else if (cs == 48) out("[KTEST] FAIL exec fresh-policy cap table\n");
         else if (cs >= 49 && cs <= 51) out("[KTEST] FAIL spawn/exec authority regression\n");
         else out("[KTEST] FAIL exec\n");
+
+        /* exectest returns 42 only after checking its own entry stack and
+         * those of its spawned and re-exec'd children. */
+        total++;
+        if (init_auxv_ok && pid > 0 && status == (42 << 8)) {
+            pass++;
+            out("[KTEST] PASS static ELF auxv for init, exec and spawn\n");
+        } else out("[KTEST] FAIL static ELF auxv for init, exec and spawn\n");
+    }
+
+    /* A private discard must survive a fork without clearing the other
+     * process's bytes. A rejected range must leave its valid prefix intact. */
+    total++;
+    {
+        enum { DONTNEED = 4, FREE = 8 };
+        long p = sys6(SYS_mmap, 0, 12288, PROT_RW, MAP_ANON_PRIV, -1, 0);
+        int ok = p > 0;
+        if (ok) {
+            volatile unsigned char *b = (volatile unsigned char *)p;
+            b[0] = 42; b[4096] = 77; b[8191] = 88; b[8192] = 99;
+            long pid = k_clone(SIGCHLD, 0, 0, 0, 0);
+            if (pid == 0) {
+                int good = b[4096] == 77 && sys3(SYS_madvise, p+4096, 1, DONTNEED) == 0 &&
+                           !b[4096] && !b[8191] && b[0] == 42 && b[8192] == 99;
+                b[4096] = 7;
+                sys3(SYS_exit, good && b[4096] == 7 ? 23 : 98, 0, 0);
+            }
+            int status = 0;
+            long usage[20] = { 123 };
+            ok &= pid > 0 && sys6(SYS_wait4, pid, (long)&status, 0, (long)usage, 0, 0) == -EOPNOTSUPP;
+            ok &= pid > 0 && sys3(SYS_wait4, pid, (long)&status, 0) == pid && status == (23 << 8);
+            ok &= usage[0] == 123 && b[4096] == 77 && b[8191] == 88;
+            ok &= sys3(SYS_madvise, p, 4096, 3) == 0 && b[0] == 42;
+            ok &= sys3(SYS_madvise, p+1, 1, DONTNEED) == -EINVAL;
+            ok &= sys3(SYS_madvise, p, 1, -1) == -EINVAL;
+            ok &= sys3(SYS_madvise, p+8192, 4096, FREE) == 0 && b[8192] == 0;
+            ok &= sys3(SYS_munlock, p+1, 1, 0) == 0 && sys3(SYS_munlockall, 0, 0, 0) == 0;
+            ok &= sys3(SYS_mlock, p, 4096, 0) == -ENOSYS && sys3(SYS_mlockall, 1, 0, 0) == -ENOSYS;
+            ok &= sys3(SYS_munmap, p+8192, 4096, 0) == 0;
+            ok &= sys3(SYS_madvise, p, 12288, DONTNEED) == -ENOMEM && b[0] == 42 && b[4096] == 77;
+            ok &= sys3(SYS_munlock, p+8192, 4096, 0) == -ENOMEM;
+            ok &= sys3(SYS_munmap, p, 8192, 0) == 0;
+        }
+        if (ok) { pass++; out("[KTEST] PASS private discard and fork isolation\n"); }
+        else out("[KTEST] FAIL private discard or fork isolation\n");
+    }
+
+    /* The kernel must actually deliver every byte before reporting a result. */
+    total++;
+    {
+        long p = sys6(SYS_mmap, 0, 4096, PROT_RW, MAP_ANON_PRIV, -1, 0);
+        int ok = p > 0;
+        if (ok) {
+            ok &= sys3(SYS_sched_getaffinity, 0, 8, p) == 8 && (*(volatile long *)p & 1);
+            ok &= sys3(SYS_sched_getaffinity, 0x7fffffff, 8, p) == -ESRCH;
+            ok &= sys3(SYS_getrlimit, 7, p, 0) == 0 && *(volatile long *)p > 0;
+            ok &= sys3(SYS_getcwd, p, 4096, 0) > 0 && *(volatile char *)p == '/';
+            ok &= sys3(SYS_mprotect, p, 4096, 1) == 0;
+            ok &= sys3(SYS_uname, p, 0, 0) == -EFAULT;
+            ok &= sys3(SYS_clock_gettime, 1, p, 0) == -EFAULT;
+            ok &= sys3(SYS_cap_query, 0, p, sizeof(cap_slot_t)) == -EFAULT;
+            ok &= sys3(SYS_sched_getaffinity, 0, 8, p) == -EFAULT;
+            ok &= sys3(SYS_getrlimit, 7, p, 0) == -EFAULT;
+            ok &= sys3(SYS_getcwd, p, 4096, 0) == -EFAULT;
+            ok &= sys3(SYS_pipe2, p, 0, 0) == -EFAULT;
+            ok &= *(volatile char *)p == '/';
+            ok &= sys3(SYS_munmap, p, 4096, 0) == 0;
+        }
+        if (ok) { pass++; out("[KTEST] PASS query results require writable output\n"); }
+        else out("[KTEST] FAIL queries accepted unwritable output\n");
     }
 
     /* 8b. mremap: grow a lazy anon mapping in place (data preserved + new area
@@ -1207,75 +1652,51 @@ __attribute__((used)) static void test_main(const unsigned long *stack)
                 if (sys3(SYS_brk, b0, 0, 0) != b0) ok = 0;
             }
         }
+        if (ok) {
+            /* Run in a fresh group so wait4 also reaps the worker. */
+            long pid = k_clone(SIGCHLD, 0, 0, 0, 0);
+            if (!pid) exec_lifecycle(0, 0);
+            int status = -1;
+            ok = pid > 0 && sys3(SYS_wait4, pid, (long)&status, 0) == pid && !status;
+            if (!ok) out_num("[KTEST] CLONE_VM and fork brk worker status: ", status);
+        }
         if (ok) { pass++; out("[KTEST] PASS brk (grow/shrink + heap VMA)\n"); }
         else out("[KTEST] FAIL brk (grow/shrink + heap VMA)\n");
     }
 
-    /* 8e. poll/select/epoll must hold a REFERENCE on each polled object for as
-     *     long as their (stack-allocated) waitq entry is linked into that
-     *     object's queue — see kernel/syscall/fd_waitq.h.
-     *
-     *     The pin calls ops->dup on register and ops->close on unregister, so an
-     *     UNBALANCED pair corrupts the refcount: too many closes frees the pipe
-     *     early (the very UAF the pin prevents), too few leaks it. Either
-     *     bankrupts the pipe pool within a few dozen cycles.
-     *
-     *     A NON-ZERO timeout is essential: sys_poll returns at
-     *     `if (ready > 0 || timeout_ms == 0)` BEFORE the registration block, so a
-     *     zero-timeout poll never reaches the pinned path at all. Poll a pipe
-     *     with nothing to read so the call actually blocks and registers.
-     *
-     *     Honest scope: proves the refcounting is balanced and the path runs. It
-     *     does NOT reproduce the cross-thread free — that needs a CLONE_FILES
-     *     sibling closing mid-block, and the resulting UAF is silent without
-     *     heap poisoning (KASAN's shadow covers the kernel image, not kva). */
+    /* An empty pipe must time out, clear stale revents and remain usable.
+     * Even a delayed timer interrupt that accounts for multiple ticks
+     * must not shorten the requested interval. */
     total++;
     {
-        int ok = 1, step = 0;
-        struct { int fd; short events; short revents; } pfds[2];
-        struct { long tv_sec; long tv_nsec; } ts = { 0, 20000000L };  /* 20 ms */
-
+        int ok = 1;
         for (int iter = 0; iter < 40 && ok; iter++) {
-            /* pipe2 writes int fd[2] — NOT long[2]. Declaring it long packs
-             * both fds into pf[0] and leaves pf[1] as stack garbage, which
-             * polls as POLLNVAL: nonzero (so it counts as "ready") but not the
-             * event asked for. That cost me two debug cycles; keep it int. */
-            int pf[2];
-            if (sys3(SYS_pipe2, (long)pf, 0, 0) != 0) { step = 1; ok = 0; break; }
-
-            /* Read end has no data -> POLLIN not ready -> the call BLOCKS and
-             * therefore registers (and pins) on the pipe's read waitq, then
-             * times out after 20 ms and unregisters (and unpins). */
-            pfds[0].fd = pf[0]; pfds[0].events = 0x001; pfds[0].revents = 0;
-            long r = sys6(SYS_ppoll, (long)pfds, 1, (long)&ts, 0, 0, 0);
-            if (r < 0) { step = 2; ok = 0; break; }
-
-            /* Zero-timeout probe on the same pipe: sys_poll returns at the
-             * `ready > 0 || timeout_ms == 0` early exit, which must still have
-             * written revents back. The write end of an empty pipe is always
-             * POLLOUT-ready, so a 0 here means the non-blocking path reported a
-             * count without populating the array. */
-            pfds[0].fd = pf[1]; pfds[0].events = 0x004; pfds[0].revents = 0;
-            struct { long tv_sec; long tv_nsec; } z = { 0, 0 };
-            long r0 = sys6(SYS_ppoll, (long)pfds, 1, (long)&z, 0, 0, 0);
-            if (r0 < 0)                        { step = 3; ok = 0; break; }
-            if (!(pfds[0].revents & 0x004))    { step = 4; ok = 0; break; }
-
-            sys3(SYS_close, pf[0], 0, 0);
-            sys3(SYS_close, pf[1], 0, 0);
+            int pf[2] = { -1, -1 };
+            if (sys3(SYS_pipe2, (long)pf, 0, 0) != 0) { ok = 0; break; }
+            struct { int fd; short events, revents; } pfd = { pf[0], 1, -1 };
+            const long wait_ns = 20000000L;
+            long start[2], end[2], timeout[2] = { 0, wait_ns }, zero[2] = {0};
+            ok = sys3(SYS_clock_gettime, 1, (long)start, 0) == 0 &&
+                 sys6(SYS_ppoll, (long)&pfd, 1, (long)timeout, 0, 0, 0) == 0 &&
+                 pfd.revents == 0 && sys3(SYS_clock_gettime, 1, (long)end, 0) == 0 &&
+                 (end[0] - start[0]) * 1000000000L + end[1] - start[1] >= wait_ns;
+            pfd.fd = pf[1]; pfd.events = 4; pfd.revents = -1;
+            ok = ok && sys6(SYS_ppoll, (long)&pfd, 1, (long)zero, 0, 0, 0) == 1 &&
+                 pfd.revents == 4 && sys3(SYS_write, pf[1], (long)"p", 1) == 1;
+            pfd.fd = pf[0]; pfd.events = 1; pfd.revents = -1;
+            char byte = 0;
+            ok = ok && sys6(SYS_ppoll, (long)&pfd, 1, (long)zero, 0, 0, 0) == 1 &&
+                 pfd.revents == 1 && sys3(SYS_read, pf[0], (long)&byte, 1) == 1 && byte == 'p';
+            if (sys3(SYS_close, pf[0], 0, 0) || sys3(SYS_close, pf[1], 0, 0)) ok = 0;
         }
-
-        if (ok) { pass++; out("[KTEST] PASS poll pin/unpin balance (40 blocking cycles)\n"); }
-        else if (step == 1) out("[KTEST] FAIL poll pin/unpin: pipe2 failed (pool exhausted?)\n");
-        else if (step == 3) out("[KTEST] FAIL poll pin/unpin: zero-timeout ppoll errored\n");
-        else if (step == 4) out("[KTEST] FAIL poll: zero-timeout returned a count but no revents\n");
-        else out("[KTEST] FAIL poll pin/unpin: ppoll returned an error\n");
+        if (ok) { pass++; out("[KTEST] PASS ppoll timeout and pipe readiness (40 cycles)\n"); }
+        else out("[KTEST] FAIL ppoll timeout or pipe readiness\n");
     }
 
     /* Init's stdin is the console keyboard, which has no write path. */
     total++;
     {
-        struct { int fd; short events; short revents; } pfd = { 0, 0x004 /* POLLOUT */, 0 };
+        struct { int fd; short events; short revents; } pfd = { 0, 0x004 /* POLLOUT */, -1 };
         struct { long tv_sec; long tv_nsec; } zero = { 0, 0 };
         long ready = sys6(SYS_ppoll, (long)&pfd, 1, (long)&zero, 0, 0, 0);
         if (ready == 0 && pfd.revents == 0 &&
@@ -1313,73 +1734,92 @@ __attribute__((used)) static void test_main(const unsigned long *stack)
         else out("[KTEST] FAIL ptmx slot release — pool exhausted (leak)\n");
     }
 
-    /* 8g. getdents64 caps the ENTRIES it returns per call (GETDENTS_MAX_ENTRIES,
-     *     512) so one syscall cannot run unbounded at IF=0 over a huge
-     *     directory. That cap is only safe if it is transparent — getdents64 is
-     *     specified to return short and callers loop — so build a directory
-     *     LARGER than the cap and prove a full listing still enumerates every
-     *     entry across multiple calls.
-     *
-     *     This is the regression that matters: a cap that silently truncated a
-     *     listing would break every directory read on the system, and no
-     *     existing test has a directory anywhere near 512 entries. */
+    /* A short buffer must leave the first entry pending. /dev is a
+     * virtual directory, so its byte size says nothing about seekability. */
     total++;
     {
-        int ok = 1;
-        const int NFILES = 600;          /* > GETDENTS_MAX_ENTRIES */
-        char nm[32];
-        if (k_mkdir("/gd") != 0) ok = 0;
+        struct {
+            unsigned long ino, off;
+            unsigned short reclen;
+            unsigned char type;
+            char name[13];
+        } first, second, replay;
+        long fd = sys6(SYS_openat, AT_FDCWD, (long)"/dev", 0, 0, 0, 0);
+        int ok = fd >= 0 &&
+                 sys3(SYS_getdents64, fd, (long)&first, 23) == -22 /* EINVAL */;
+        long n = sys3(SYS_getdents64, fd, (long)&first, sizeof(first));
+        long m = sys3(SYS_getdents64, fd, (long)&second, sizeof(second));
+        ok &= n >= 24 && n <= (long)sizeof(first) && n == first.reclen &&
+              m >= 24 && m <= (long)sizeof(second) && m == second.reclen &&
+              first.off != second.off && first.name[0] && second.name[0];
+        if (ok) ok = sys3(SYS_lseek, fd, first.off, 0) == (long)first.off &&
+                     sys3(SYS_getdents64, fd, (long)&replay, sizeof(replay)) == m &&
+                     replay.off == second.off;
+        for (long i = 0; ok && i < m - 19; i++) ok = replay.name[i] == second.name[i];
+        if (ok) ok = sys3(SYS_lseek, fd, 0, 0) == 0 &&
+                     sys3(SYS_getdents64, fd, (long)&replay, sizeof(replay)) == n &&
+                     replay.off == first.off;
+        for (long i = 0; ok && i < n - 19; i++) ok = replay.name[i] == first.name[i];
+        if (fd >= 0) ok &= sys3(SYS_close, fd, 0, 0) == 0;
+        if (ok) { pass++; out("[KTEST] PASS directory short buffer and seek cookies\n"); }
+        else out("[KTEST] FAIL directory short buffer or seek cookies\n");
+    }
+
+    /* 8g. Give getdents64 room for the entire directory so only the
+     * 512-entry cap can split the listing. Every name fits a 24-byte
+     * record. Require each name exactly once, in any order, then EOF. */
+    total++;
+    {
+        enum { NFILES = 600, ENTRIES = NFILES + 2, LIMIT = 512 };
+        static struct {
+            unsigned long ino, off;
+            unsigned short reclen;
+            unsigned char type;
+            char name[5];
+        } dbuf[ENTRIES];
+        _Static_assert(sizeof(dbuf[0]) == 24, "dirent64 record size");
+        static unsigned char seen[ENTRIES];
+        static char paths[NFILES][9];
+        int ok = k_mkdir("/gd") == 0, created = 0;
         for (int i = 0; i < NFILES && ok; i++) {
-            int p2 = 0;
-            nm[p2++]='/'; nm[p2++]='g'; nm[p2++]='d'; nm[p2++]='/'; nm[p2++]='f';
-            int v = i, d[4], nd = 0;
-            do { d[nd++] = v % 10; v /= 10; } while (v && nd < 4);
-            while (nd > 0) nm[p2++] = (char)('0' + d[--nd]);
-            nm[p2] = '\0';
+            char *nm = paths[i];
+            __builtin_memcpy(nm, "/gd/f000", sizeof(paths[i]));
+            nm[5] += i / 100;
+            nm[6] += i / 10 % 10;
+            nm[7] += i % 10;
             long fd = sys6(SYS_openat, AT_FDCWD, (long)nm, 0x40 /*O_CREAT*/ | 1, 0644, 0, 0);
-            if (fd < 0) ok = 0; else sys3(SYS_close, fd, 0, 0);
+            if (fd < 0) { ok = 0; break; }
+            created++;
+            ok = sys3(SYS_close, fd, 0, 0) == 0;
         }
 
-        long seen = 0, calls = 0;
-        if (ok) {
-            long dfd = sys6(SYS_openat, AT_FDCWD, (long)"/gd", 0, 0, 0, 0);
-            if (dfd < 0) ok = 0;
-            else {
-                static char dbuf[8192];
-                for (;;) {
-                    long n = sys3(SYS_getdents64, dfd, (long)dbuf, sizeof(dbuf));
-                    if (n <= 0) break;
-                    calls++;
-                    /* Walk the returned records: d_reclen is at offset 16. */
-                    for (long off = 0; off + 19 <= n; ) {
-                        unsigned short rl = *(unsigned short *)(dbuf + off + 16);
-                        if (rl == 0) break;
-                        seen++;
-                        off += rl;
-                    }
-                    if (calls > 20) break;   /* runaway guard */
-                }
-                sys3(SYS_close, dfd, 0, 0);
+        long dfd = ok ? sys6(SYS_openat, AT_FDCWD, (long)"/gd", 0, 0, 0, 0) : -1;
+        ok = dfd >= 0;
+        for (int batch = 0; batch < 2 && ok; batch++) {
+            int count = batch == 0 ? LIMIT : ENTRIES - LIMIT;
+            long n = sys3(SYS_getdents64, dfd, (long)dbuf, sizeof(dbuf));
+            if (n != count * (long)sizeof(dbuf[0])) { ok = 0; break; }
+            for (int j = 0; j < count && ok; j++) {
+                const char *s = dbuf[j].name;
+                int id;
+                if (s[0] == '.' && !s[1]) id = NFILES;
+                else if (s[0] == '.' && s[1] == '.' && !s[2]) id = NFILES + 1;
+                else if (s[0] == 'f' && s[1] >= '0' && s[1] <= '5' &&
+                         s[2] >= '0' && s[2] <= '9' && s[3] >= '0' && s[3] <= '9' && !s[4])
+                    id = (s[1] - '0') * 100 + (s[2] - '0') * 10 + s[3] - '0';
+                else { ok = 0; break; }
+                ok = dbuf[j].reclen == sizeof(dbuf[0]) &&
+                     dbuf[j].type == (id < NFILES ? 8 : 4) && !seen[id];
+                seen[id] = 1;
             }
         }
-        /* Every file must be enumerated, and it must have taken more than one
-         * call — otherwise the cap did not actually engage and proves nothing. */
-        if (ok && seen < NFILES) ok = 0;
-        if (ok && calls < 2)     ok = 0;
-
-        for (int i = 0; i < NFILES; i++) {
-            int p2 = 0;
-            nm[p2++]='/'; nm[p2++]='g'; nm[p2++]='d'; nm[p2++]='/'; nm[p2++]='f';
-            int v = i, d[4], nd = 0;
-            do { d[nd++] = v % 10; v /= 10; } while (v && nd < 4);
-            while (nd > 0) nm[p2++] = (char)('0' + d[--nd]);
-            nm[p2] = '\0';
-            k_unlink(nm);
-        }
-        k_rmdir("/gd");
+        if (ok) ok = sys3(SYS_getdents64, dfd, (long)dbuf, sizeof(dbuf)) == 0;
+        if (dfd >= 0) ok &= sys3(SYS_close, dfd, 0, 0) == 0;
+        for (int i = 0; i < created; i++) ok &= k_unlink(paths[i]) == 0;
+        ok &= k_rmdir("/gd") == 0;
 
         if (ok) { pass++; out("[KTEST] PASS getdents64 cap is transparent (600 entries)\n"); }
-        else out("[KTEST] FAIL getdents64 cap truncated a listing\n");
+        else out("[KTEST] FAIL getdents64 cap or directory contents\n");
     }
 
     /* 9. Concurrent multi-core scheduling: fork 4 children that each spin
@@ -1421,29 +1861,42 @@ __attribute__((used)) static void test_main(const unsigned long *stack)
      *    delete built on those primitives escapes the tree it was given, so
      *    these are correctness AND safety checks. */
     {
-        char st[256];
+        /* st_ino and st_size have the same offsets in both LP64 ABIs. */
+        enum { ST_INO = 8 / sizeof(long), ST_SIZE = 48 / sizeof(long) };
+        long st[32];
         int ok = 1;
 
         /* Empty vs non-empty on the ext2 root. */
         ok &= (k_mkdir("/ktdir") == 0);
         ok &= (k_mkdir("/ktdir/sub") == 0);
-        ok &= (k_rmdir("/ktdir") < 0);            /* not empty → must refuse */
+        ok &= (k_rmdir("/ktdir") == -39);         /* ENOTEMPTY */
         ok &= (k_rmdir("/ktdir/sub") == 0);
+        ok &= (k_stat_at("/ktdir/sub", st, 1) == -2);  /* ENOENT */
+        ok &= (k_rmdir("/ktdir") == 0);
+        ok &= (k_stat_at("/ktdir", st, 1) == -2);
         total++;
         if (ok) { pass++; out("[KTEST] PASS rmdir (empty vs non-empty)\n"); }
         else out("[KTEST] FAIL rmdir\n");
 
         /* A symlink is its own object: lstat must not follow it, stat must,
          * and unlink must remove the LINK, leaving the target alone. */
-        ok = 1;
+        ok = k_mkdir("/ktdir") == 0;
         ok &= (k_mkdir("/ktdir/tgt") == 0);
+        st[ST_INO] = 0;
+        ok &= k_stat_at("/ktdir/tgt", st, 1) == 0 && st[ST_INO] != 0 &&
+              (k_stat_mode(st) & K_IFMT) == K_IFDIR;
+        long target = st[ST_INO];
         ok &= (k_symlink("/ktdir/tgt", "/ktdir/lnk") == 0);
-        ok &= (k_stat_at("/ktdir/lnk", st, 1) == 0);
-        ok &= ((k_stat_mode(st) & K_IFMT) == K_IFLNK);   /* lstat: the link  */
-        ok &= (k_stat_at("/ktdir/lnk", st, 0) == 0);
-        ok &= ((k_stat_mode(st) & K_IFMT) == K_IFDIR);   /* stat: the target */
+        ok &= (k_rmdir("/ktdir/lnk") == -20);     /* ENOTDIR */
+        ok &= k_stat_at("/ktdir/lnk", st, 1) == 0 && st[ST_INO] != target &&
+              (k_stat_mode(st) & K_IFMT) == K_IFLNK;
+        ok &= k_stat_at("/ktdir/lnk", st, 0) == 0 && st[ST_INO] == target &&
+              (k_stat_mode(st) & K_IFMT) == K_IFDIR;
         ok &= (k_unlink("/ktdir/lnk") == 0);
-        ok &= (k_stat_at("/ktdir/tgt", st, 1) == 0);     /* target survived  */
+        ok &= (k_stat_at("/ktdir/lnk", st, 1) == -2);
+        st[ST_INO] = 0;
+        ok &= k_stat_at("/ktdir/tgt", st, 1) == 0 && st[ST_INO] == target &&
+              (k_stat_mode(st) & K_IFMT) == K_IFDIR;
         ok &= (k_rmdir("/ktdir/tgt") == 0);
         ok &= (k_rmdir("/ktdir") == 0);
         total++;
@@ -1456,11 +1909,13 @@ __attribute__((used)) static void test_main(const unsigned long *stack)
                         0x40 /*O_CREAT*/ | 1 /*O_WRONLY*/, 0644, 0, 0);
         ok &= (bfd >= 0);
         if (bfd >= 0) {
+            ok &= k_stat_at("/kt-blocks", st, 0) == 0 && st[ST_SIZE] == 0 &&
+                  k_stat_blocks(st) == 0;
             ok &= (sys3(SYS_write, bfd, (long)"x", 1) == 1);
             ok &= (sys3(SYS_close, bfd, 0, 0) == 0);
         }
-        ok &= (k_stat_at("/kt-blocks", st, 0) == 0);
-        ok &= (k_stat_blocks(st) == 8); /* one 4 KiB block */
+        ok &= k_stat_at("/kt-blocks", st, 0) == 0 && st[ST_SIZE] == 1 &&
+              k_stat_blocks(st) == 8; /* one 4 KiB block */
         ok &= (k_unlink("/kt-blocks") == 0);
         total++;
         if (ok) { pass++; out("[KTEST] PASS ext2 block accounting\n"); }
@@ -1480,18 +1935,23 @@ __attribute__((used)) static void test_main(const unsigned long *stack)
             ok &= sys6(SYS_pwrite64, bfd, (long)"xy", 2, (1L << 32)-1, 0, 0) == 2;
             ok &= sys3(SYS_lseek, bfd, 0, 1) == high + 1;
             ok &= sys3(SYS_lseek, bfd, -2, 2) == high - 1;
+            sample[0] = '?';  /* a hole must overwrite existing bytes with zero */
             ok &= sys3(SYS_read, bfd, (long)sample, 2) == 2 && !sample[0] && sample[1] == 'H';
             ok &= sys3(SYS_write, bfd, (long)"!", 1) == 1;
             ok &= sys3(SYS_fsync, bfd, 0, 0) == 0;
             ok &= sys3(SYS_close, bfd, 0, 0) == 0;
             bfd = sys6(SYS_openat, AT_FDCWD, (long)large, 0x402, 0, 0, 0);
             ok &= bfd >= 0 && sys3(SYS_write, bfd, (long)"+", 1) == 1;
+            ok &= k_stat_at(large, st, 0) == 0 && st[ST_SIZE] == high + 3;
             ok &= sys3(SYS_lseek, bfd, 0, 2) == high + 3;
-            ok &= sys6(SYS_pread64, bfd, (long)sample, 3, high, 0, 0) == 3;
-            ok &= sample[0] == 'H' && sample[1] == '!' && sample[2] == '+';
-            ok &= sys6(SYS_pread64, bfd, (long)sample, 2, (1L << 32)-1, 0, 0) == 2;
-            ok &= sample[0] == 'x' && sample[1] == 'y';
+            sample[3] = '?';
+            ok &= sys6(SYS_pread64, bfd, (long)sample, 4, high, 0, 0) == 3;
+            ok &= sample[0] == 'H' && sample[1] == '!' && sample[2] == '+' && sample[3] == '?';
+            ok &= sys6(SYS_pread64, bfd, (long)sample, 4, (1L << 32)-2, 0, 0) == 4;
+            ok &= !sample[0] && sample[1] == 'x' && sample[2] == 'y' && !sample[3];
             ok &= sys6(SYS_pread64, bfd, (long)sample, 1, 0, 0, 0) == 1 && sample[0] == 'L';
+            ok &= sys3(SYS_lseek, bfd, 0, 1) == high + 3;
+            ok &= sys3(SYS_read, bfd, (long)sample, 1) == 0;
             ok &= sys3(SYS_close, bfd, 0, 0) == 0;
             ok &= k_unlink(large) == 0;
         }
@@ -1535,12 +1995,64 @@ __attribute__((used)) static void test_main(const unsigned long *stack)
         ok = 1;
         ok &= (k_mkdir("/tmp/ktdir") == 0);
         ok &= (k_mkdir("/tmp/ktdir/sub") == 0);
-        ok &= (k_rmdir("/tmp/ktdir") < 0);        /* not empty → must refuse */
+        ok &= (k_rmdir("/tmp/ktdir") == -39);     /* ENOTEMPTY */
         ok &= (k_rmdir("/tmp/ktdir/sub") == 0);
+        ok &= (k_stat_at("/tmp/ktdir/sub", st, 1) == -2);
         ok &= (k_rmdir("/tmp/ktdir") == 0);
+        ok &= (k_stat_at("/tmp/ktdir", st, 1) == -2);
         total++;
         if (ok) { pass++; out("[KTEST] PASS ramfs mkdir/rmdir (/tmp)\n"); }
         else out("[KTEST] FAIL ramfs mkdir/rmdir\n");
+
+        const char *roots[] = {"/tmp", "/run"};
+        const char *files[] = {"/tmp/kt-pos", "/run/kt-pos"};
+        ok = 1;
+        for (unsigned i = 0; i < 2; i++) {
+            long fst[32];
+            dfd = sys6(SYS_openat, AT_FDCWD, (long)roots[i], 0, 0, 0, 0);
+            ok &= dfd >= 0 && k_stat_at(roots[i], st, 0) == 0 &&
+                  (k_stat_mode(st) & K_IFMT) == K_IFDIR &&
+                  sys3(SYS_fstat, dfd, (long)fst, 0) == 0 &&
+                  k_stat_mode(fst) == k_stat_mode(st) &&
+                  fst[0] == st[0] && fst[ST_INO] == st[ST_INO];
+            if (dfd >= 0) ok &= sys3(SYS_close, dfd, 0, 0) == 0;
+        }
+        total++;
+        if (ok) { pass++; out("[KTEST] PASS ramfs directory stat and fstat\n"); }
+        else out("[KTEST] FAIL ramfs directory stat and fstat\n");
+
+        /* Keep two descriptions open to distinguish live EOF from the size
+         * cached at open, and pwrite's explicit position from O_APPEND. */
+        ok = 1;
+        for (unsigned i = 0; i < 2; i++) {
+            long fd = sys6(SYS_openat, AT_FDCWD, (long)files[i], 0x242, 0600, 0, 0);
+            long app = sys6(SYS_openat, AT_FDCWD, (long)files[i], 0x402, 0, 0, 0);
+            ok &= fd >= 0 && app >= 0 &&
+                  sys3(SYS_write, fd, (long)"abc", 3) == 3 &&
+                  sys3(SYS_lseek, fd, 0, 2) == 3 &&
+                  sys3(SYS_lseek, fd, 1, 0) == 1 &&
+                  sys3(SYS_write, fd, (long)"X", 1) == 1 &&
+                  sys3(SYS_lseek, fd, 0, 1) == 2 &&
+                  sys6(SYS_pread64, fd, (long)sample, 4, 0, 0, 0) == 3 &&
+                  sample[0] == 'a' && sample[1] == 'X' && sample[2] == 'c' &&
+                  sys3(SYS_lseek, app, 0, 0) == 0 &&
+                  sys3(SYS_write, app, (long)"!", 1) == 1 &&
+                  sys3(SYS_lseek, app, 0, 1) == 4 &&
+                  sys6(SYS_pwrite64, app, (long)"Y", 1, 1, 0, 0) == 1 &&
+                  sys3(SYS_lseek, app, 0, 1) == 4 &&
+                  sys3(SYS_lseek, fd, 0, 2) == 4 &&
+                  sys6(SYS_pread64, fd, (long)sample, 4, 0, 0, 0) == 4 &&
+                  sample[0] == 'a' && sample[1] == 'Y' && sample[2] == 'c' && sample[3] == '!';
+            if (app >= 0) ok &= sys3(SYS_close, app, 0, 0) == 0;
+            app = sys6(SYS_openat, AT_FDCWD, (long)files[i], 0x201 /* O_TRUNC | O_WRONLY */, 0, 0, 0);
+            ok &= app >= 0 && sys3(SYS_lseek, fd, 0, 2) == 0;
+            if (app >= 0) ok &= sys3(SYS_close, app, 0, 0) == 0;
+            if (fd >= 0) ok &= sys3(SYS_close, fd, 0, 0) == 0;
+            ok &= k_unlink(files[i]) == 0;
+        }
+        total++;
+        if (ok) { pass++; out("[KTEST] PASS ramfs positioned writes and append\n"); }
+        else out("[KTEST] FAIL ramfs positioned writes and append\n");
 
         /* Start one byte into a page. Each writev adds one page until
          * ramfs reaches its file limit partway through the second vector.
@@ -1564,63 +2076,74 @@ __attribute__((used)) static void test_main(const unsigned long *stack)
         else out("[KTEST] FAIL writev partial vector count and offset\n");
     }
 
-    /* 10. clock_nanosleep honors TIMER_ABSTIME. Read monotonic t0, sleep until
-     *     an absolute deadline ~50 ms out, confirm we actually waited, and that a
-     *     deadline already in the past returns immediately. Was aliased to
-     *     nanosleep(req) discarding clk_id+flags → ABSTIME silently became a
-     *     relative sleep of the whole deadline's magnitude. */
+    /* 10. Use a fresh child so pending SIGCHLD cannot interrupt the sleep.
+     * Sleep twice to the same deadline. The second call must not sleep for
+     * the timestamp as a relative duration, even on a slow emulator. */
     total++;
     {
-        /* Run in a fresh child: interruptible sleeps return early on ANY pending
-         * signal, and the smp-fork test above leaves a SIGCHLD pending on some
-         * arches — a clean child isolates the timing check from that. Child exits
-         * 0 iff the absolute-deadline sleep actually waited (~50 ms) AND a past
-         * deadline returned immediately. */
-        long cp = sys6(SYS_clone, SIGCHLD, 0, 0, 0, 0, 0);
+        long cp = k_clone(SIGCHLD, 0, 0, 0, 0);
         if (cp == 0) {
-            long ts0[2] = {0,0}, ts1[2] = {0,0};
-            sys3(SYS_clock_gettime, 1 /*MONOTONIC*/, (long)ts0, 0);
-            long tgt[2] = { ts0[0], ts0[1] + 50L*1000000L };   /* +50 ms */
-            if (tgt[1] >= 1000000000L) { tgt[0]++; tgt[1] -= 1000000000L; }
-            long r  = sys6(SYS_clock_nanosleep, 1, 1 /*TIMER_ABSTIME*/, (long)tgt, 0, 0, 0);
-            sys3(SYS_clock_gettime, 1, (long)ts1, 0);
-            long elapsed_ms = (ts1[0]-ts0[0])*1000L + (ts1[1]-ts0[1])/1000000L;
-            long past[2] = { ts0[0], ts0[1] };                 /* already-past deadline */
-            long r2 = sys6(SYS_clock_nanosleep, 1, 1, (long)past, 0, 0, 0);
-            sys3(SYS_exit, (r == 0 && r2 == 0 && elapsed_ms >= 30) ? 0 : 1, 0, 0);
+            enum { MONOTONIC = 1, ABSTIME = 1, NS = 1000000000 };
+            long target[2] = {0, 0};
+            int ok = sys3(SYS_clock_nanosleep, -1, ABSTIME, (long)target) == -EINVAL;
+            uint64_t time[3] = {0}, deadline = 0;
+            for (int i = 0; ok && i < 3; i++) {
+                long ts[2] = {-1, -1};
+                ok = sys3(SYS_clock_gettime, MONOTONIC, (long)ts, 0) == 0 &&
+                     ts[0] >= 0 && (unsigned long)ts[1] < NS;
+                if (!ok) break;
+                time[i] = (uint64_t)ts[0] * NS + ts[1];
+                if (i == 0) {
+                    deadline = time[0] + 50000000; /* +50 ms */
+                    target[0] = deadline / NS;
+                    target[1] = deadline % NS;
+                }
+                if (i < 2)
+                    ok = sys3(SYS_clock_nanosleep, MONOTONIC, ABSTIME, (long)target) == 0;
+            }
+            /* Bound both calls together. Interpreting either as a relative
+             * sleep adds roughly a full uptime, far beyond this allowance. */
+            ok = ok && deadline > time[0] && time[1] >= deadline &&
+                 time[2] >= time[1] && time[2] - deadline < deadline / 2;
+            sys3(SYS_exit, ok ? 0 : 1, 0, 0);
         }
-        int st = 0;
-        sys6(SYS_wait4, cp, (long)&st, 0, 0, 0, 0);
-        if (cp > 0 && ((st >> 8) & 0xff) == 0) {
+        int st = -1;
+        if (cp > 0 && sys3(SYS_wait4, cp, (long)&st, 0) == cp && st == 0) {
             pass++; out("[KTEST] PASS clock_nanosleep (ABSTIME honored)\n");
         } else out("[KTEST] FAIL clock_nanosleep\n");
     }
 
-    /* 11. tgkill delivers a thread-directed signal (tid==pid in Aegis). Install a
-     *     SIGUSR1 handler, tgkill(pid,pid,SIGUSR1), confirm it ran. Was aliased on
-     *     arm64 to rt_sigaction — a lying syscall that broke raise()/abort(). */
+    /* 11. A bad TID must leave the handler untouched. Targeting this
+     * single-threaded init's own TID must run it before returning. */
     total++;
     {
-        struct ksigaction act;
-        act.sa_handler  = sig_handler;
-        act.sa_flags    = 0;
-        act.sa_restorer = sig_restorer;
-        act.sa_mask     = 0;
-        g_sig_got = 0;
-        sys6(SYS_rt_sigaction, SIGUSR1, (long)&act, 0, 8, 0, 0);
+        struct ksigaction act = { sig_handler, 0, sig_restorer, 0 };
         long mypid = sys3(SYS_getpid, 0, 0, 0);
-        sys3(SYS_tgkill, mypid, mypid, SIGUSR1);           /* tgid, tid, sig */
-        if (g_sig_got == SIGUSR1) { pass++; out("[KTEST] PASS tgkill (thread-directed)\n"); }
+        g_sig_got = 0;
+        int ok = mypid == 1 && sys6(SYS_rt_sigaction, SIGUSR1, (long)&act, 0, 8, 0, 0) == 0 &&
+                 sys3(SYS_tgkill, mypid, 0, SIGUSR1) == -EINVAL && g_sig_got == 0 &&
+                 sys3(SYS_tgkill, mypid, mypid, SIGUSR1) == 0 && g_sig_got == SIGUSR1;
+        if (ok) { pass++; out("[KTEST] PASS tgkill (thread-directed)\n"); }
         else out("[KTEST] FAIL tgkill\n");
     }
 
-    /* 12. sched_yield returns cleanly (was a no-op nanosleep(0) alias on arm64;
-     *     now a real scheduler yield). Single-threaded we assert it returns 0
-     *     without hanging. */
+    /* 12. Both tasks must progress while the parent polls without blocking.
+     * Yield takes no arguments, so unused registers must be ignored even
+     * when they would be invalid pointers for the old nanosleep alias. */
     total++;
     {
-        if (sys3(SYS_sched_yield, 0, 0, 0) == 0) { pass++; out("[KTEST] PASS sched_yield\n"); }
-        else out("[KTEST] FAIL sched_yield\n");
+        long pid = k_clone(SIGCHLD, 0, 0, 0, 0);
+        if (pid == 0)
+            sys3(SYS_exit, sys3(SYS_sched_yield, -1, -1, -1) == 0 ? 42 : 1, 0, 0);
+        int ok = pid > 0, status = -1;
+        long reaped = 0;
+        while (ok && reaped == 0) {
+            ok = sys3(SYS_sched_yield, -1, -1, -1) == 0;
+            reaped = sys3(SYS_wait4, pid, (long)&status, ok ? 1 /* WNOHANG */ : 0);
+        }
+        if (ok && reaped == pid && status == (42 << 8)) {
+            pass++; out("[KTEST] PASS sched_yield\n");
+        } else out("[KTEST] FAIL sched_yield\n");
     }
 
     /* 13. uaccess boundary: a stat-family destination in the KERNEL half must be
@@ -1648,13 +2171,7 @@ __attribute__((used)) static void test_main(const unsigned long *stack)
         /* stat() and lstat() into kernel memory → must fail */
         ok &= (k_stat_at("/", (void *)kdst, 0) < 0);
         ok &= (k_stat_at("/", (void *)kdst, 1) < 0);
-#ifndef __aarch64__
-        /* fstat(fd 1) into kernel memory → must fail. Nothing gates fstat at
-         * all (not even an fd capability), so this was the cheapest route to
-         * the primitive. x86 only: aarch64 reaches fstat via newfstatat and
-         * would need AT_EMPTY_PATH, which this kernel does not implement. */
-        ok &= (sys3(5 /*SYS_fstat*/, 1, kdst, 0) < 0);
-#endif
+        ok &= (sys3(SYS_fstat, 1, kdst, 0) < 0);
         /* A valid destination must still work — this is a range check, not a
          * blanket refusal. Guards against "fixing" it by breaking stat. */
         {
@@ -1765,27 +2282,9 @@ __attribute__((used)) static void test_main(const unsigned long *stack)
         else out("[KTEST] FAIL exit_group-from-thread\n");
     }
 
-    /* 16. Reaping a group leader must also free its thread zombies. A thread is
-     *     waitable by nobody — sys_clone sets ppid to the CREATING thread, so a
-     *     sibling's ppid names another thread of the same group and no waitpid
-     *     can ever match it. They used to stay in the task list for the rest of
-     *     the boot, each holding a PCB, a kernel stack and one of the 256
-     *     process slots.
-     *
-     *     Asserting on "fork eventually fails" does NOT discriminate, which is
-     *     worth recording because it is the obvious test to write. Leaked slots
-     *     plateau just below the ceiling: once the count is high enough that the
-     *     child's thread clones fail, the iteration stops leaking, the leader is
-     *     still reaped for -1, and the parent's fork keeps succeeding forever. A
-     *     test built on it passes on the broken kernel.
-     *
-     *     So assert what the leak actually destroys: the ability to CREATE
-     *     threads. Each child reports whether all three of its clones succeeded,
-     *     and one failure fails the case. Each child execs for fresh policy
-     *     before creating threads; fork itself deliberately grants none.
-     *     At three leaked slots per iteration
-     *     that ceiling is reached around iteration 83, so 100 iterations clear
-     *     it with margin while staying well inside the harness timeout. */
+    /* Reaping a child and its three threads must return the live count
+     * to one. A hundred successful launches alone cannot prove this with
+     * a process table larger than the number of threads created here. */
     total++;
     {
         int ok = 1;
@@ -1795,12 +2294,40 @@ __attribute__((used)) static void test_main(const unsigned long *stack)
             if (pid == 0) exec_lifecycle(3, 0);
             int st = 0;
             if (sys6(SYS_wait4, pid, (long)&st, 0, 0, 0, 0) != pid) { ok = 0; break; }
-            /* Non-zero == the child could not create its threads, i.e. the slots
-             * from earlier iterations were never returned. */
-            if (st != 0) { ok = 0; break; }
+            struct test_sysinfo si = {0};
+            ok = st == 0 && sys3(SYS_sysinfo, (long)&si, 0, 0) == 0 && si.procs == 1;
         }
         if (ok) { pass++; out("[KTEST] PASS thread-zombie reap (slots returned)\n"); }
         else out("[KTEST] FAIL thread-zombie reap\n");
+    }
+
+    /* Keep one leader alive for more joins than the entire task table. */
+    total++;
+    {
+        long pid = k_clone(SIGCHLD, 0, 0, 0, 0);
+        if (!pid) exec_lifecycle(8, 0);
+        int status = -1;
+        struct test_sysinfo si = {0};
+        int ok = pid > 0 && sys3(SYS_wait4, pid, (long)&status, 0) == pid && !status &&
+                 sys3(SYS_sysinfo, (long)&si, 0, 0) == 0 && si.procs == 1;
+        if (ok) { pass++; out("[KTEST] PASS thread joins reuse slots in a live process\n"); }
+        else {
+            out_num("[KTEST] join worker status: ", status);
+            out("[KTEST] FAIL thread joins in a live process\n");
+        }
+    }
+
+    total++;
+    {
+        long pid = k_clone(SIGCHLD, 0, 0, 0, 0);
+        if (!pid) exec_lifecycle(9, 0);
+        int status = -1;
+        if (pid > 0 && sys3(SYS_wait4, pid, (long)&status, 0) == pid && !status) {
+            pass++; out("[KTEST] PASS futex wait, wake and compare-requeue\n");
+        } else {
+            out_num("[KTEST] futex worker status: ", status);
+            out("[KTEST] FAIL futex wait, wake and compare-requeue\n");
+        }
     }
 
     total++;
@@ -1859,137 +2386,91 @@ __attribute__((used)) static void test_main(const unsigned long *stack)
         out("[KTEST] PASS hostile-syscall battery (kernel survived)\n");
     }
 
-    /* Per-parent fork cap — regression guard: a filler process must bind at
-     * its OWN per-parent budget (AEGIS_MAX_CHILDREN_PER_PROC), well below the
-     * global table, and the table must recover once its zombies are drained. */
+    /* Only the parent that filled its budget proves recovery. Check
+     * the precise bound and errno, reap one slot and use it again. */
     total++;
     {
-        int ok = 1;
-        long B = k_clone(SIGCHLD, 0, 0, 0, 0);
-        if (B == 0) {
-            int nB = 0;
-            for (;;) {
-                long c = k_clone(SIGCHLD, 0, 0, 0, 0);
-                if (c < 0) break;
-                if (c == 0) sys3(SYS_exit, 0, 0, 0);
-                nB++;
-                if (nB >= 250) break;
+        long pid = k_clone(SIGCHLD, 0, 0, 0, 0);
+        if (pid == 0) {
+            int st = -1, count = 0;
+            for (; count < AEGIS_MAX_CHILDREN_PER_PROC; count++) {
+                long child = k_clone(SIGCHLD, 0, 0, 0, 0);
+                if (child == 0) sys3(SYS_exit, 0, 0, 0);
+                if (child < 0) break;
             }
-            sys3(SYS_exit, nB, 0, 0);
+            int ok = count == AEGIS_MAX_CHILDREN_PER_PROC;
+            long extra = k_clone(SIGCHLD, 0, 0, 0, 0);
+            if (extra == 0) sys3(SYS_exit, 0, 0, 0);
+            ok = ok && extra == -11 /* EAGAIN */ &&
+                 sys3(SYS_wait4, -1, (long)&st, 0) > 0 && st == 0;
+            if (ok) {
+                long replacement = k_clone(SIGCHLD, 0, 0, 0, 0);
+                if (!replacement) sys3(SYS_exit, 0, 0, 0);
+                ok = replacement > 0;
+            }
+            while (ok && count-- > 0) {
+                st = -1;
+                ok = sys3(SYS_wait4, -1, (long)&st, 0) > 0 && st == 0;
+            }
+            ok = ok && sys3(SYS_wait4, -1, 0, 1) == -10 /* ECHILD */;
+            sys3(SYS_exit, !ok, 0, 0);
         }
-        int bst = 0;
-        if (B > 0) sys6(SYS_wait4, B, (long)&bst, 0, 0, 0, 0);
-        int heldB = (bst >> 8) & 0xff;
-        ok = (heldB > 0) && (heldB < 200);
-        for (;;) {
-            int st = 0;
-            if (sys6(SYS_wait4, -1, (long)&st, 1, 0, 0, 0) <= 0) break;
-        }
-        long P = k_clone(SIGCHLD, 0, 0, 0, 0);
-        if (P == 0) sys3(SYS_exit, 0, 0, 0);
-        if (P > 0) { int st = 0; sys6(SYS_wait4, P, (long)&st, 0, 0, 0, 0); }
-        ok = ok && (P > 0);
-        out_num("[ISOLATION] filler B held: ", (long)heldB);
-        out_num("[ISOLATION] recovery fork: ", P);
-        if (ok) { pass++; out("[KTEST] PASS per-parent fork cap (bounded fill + recovery)\n"); }
-        else    { out("[KTEST] FAIL per-parent fork cap\n"); }
+        int st = -1;
+        if (pid > 0 && sys3(SYS_wait4, pid, (long)&st, 0) == pid && st == 0) {
+            pass++; out("[KTEST] PASS per-parent fork cap (bounded fill + recovery)\n");
+        } else out("[KTEST] FAIL per-parent fork cap\n");
     }
 
-    /* eventfd close-under-parked-reader UAF (audit follow-up). Two threads
-     * share one fd table (CLONE_FILES): the reader dup's its OWN slot onto the
-     * shared eventfd and parks in a blocking read() of the empty counter; the
-     * parent then closes its original slot under the parked reader. Without a
-     * reference held across the park (the pin inside eventfd_read_fn — the
-     * pipe_read_fn / sock_vfs_read pattern), a close that drops the last
-     * fd-side reference kva_free_pages's the page while the reader's
-     * kernel-stack waitq entry is still linked into &e->read_waiters, and the
-     * waitq_remove on wake writes through freed memory (ring 0 from baseline
-     * caps: THREAD_CREATE is baseline, no other cap needed). Regression shape:
-     * the reader's dup lands BEFORE it bumps "parked", so the parent's close
-     * can never race the reader's slot lookup; the parent then deposits the
-     * wake value through its own dup slot and asserts read==8, write==8, and
-     * that the kernel survived. A regression shows up as a panic/hang (the old
-     * behaviour deserved no clean FAIL). The test also pins the fd's access
-     * mode: without VFS_O_RDWR on the slot, sys_write's ACCMODE guard rejects
-     * EVERY eventfd write with EBADF (this test caught that one as a clean
-     * FAIL). */
+    /* The reader signals after dup. It may or may not be asleep when the
+     * original descriptor closes. Both duplicates must still share a counter. */
     total++;
     {
-        int ok = 1;
-        long efd = sys3(SYS_eventfd2, 0, 0, 0);   /* blocking mode, count==0 */
-        if (efd < 0) ok = 0;
-        /* A second slot for the WAKE write: the fd table is shared, so the
-         * parent needs a live fd to deposit the wake value while the reader's
-         * slot is the one being closed — the fd-side counterpart of the
-         * object-side lifetime the read pin protects. */
-        long wakefd = sys3(SYS_dup, efd, 0, 0);
-        if (wakefd < 0) ok = 0;
+        g_efd_fd = sys3(SYS_eventfd2, 0, 0, 0);
+        long wakefd = g_efd_fd < 0 ? -1 : sys3(SYS_dup, g_efd_fd, 0, 0);
+        int ok = wakefd >= 0 && wakefd != g_efd_fd;
+        long stk = sys6(SYS_mmap, 0, 65536, PROT_RW, MAP_ANON_PRIV, -1, 0);
+        if (stk <= 0) ok = 0;
         if (ok) {
-            g_efd_uaf_fd     = efd;
-            g_efd_uaf_parked = 0;
-            g_efd_uaf_done   = 0;
-            g_efd_uaf_result = 0;
-            /* Reader: block on the empty eventfd until the signal lands. */
-            long stk = sys6(SYS_mmap, 0, 65536, PROT_RW, MAP_ANON_PRIV, -1, 0);
-            if (stk <= 0) ok = 0;
-            if (ok) {
-                long t = k_clone(0x100 /*VM*/ | 0x400 /*FILES*/ |
-                                 0x800 /*SIGHAND*/ | 0x10000 /*THREAD*/,
-                                 (stk + 65536 - 4096) & ~15L, 0, 0, 0);
-                if (t == 0) {
-                    /* Reader body (own stack): claim a slot FIRST, so the
-                     * parent's close of the original can never race the slot
-                     * lookup; then bump parked, block in read(), record the
-                     * result, drop the slot, bump done, exit. */
-                    long myfd = sys3(SYS_dup, g_efd_uaf_fd, 0, 0);
-                    if (myfd < 0) { sys3(SYS_exit, 98, 0, 0); for (;;) { } }
-                    __atomic_fetch_add(&g_efd_uaf_parked, 1, __ATOMIC_SEQ_CST);
-                    g_efd_uaf_result =
-                        sys6(SYS_read, myfd, (long)g_efd_uaf_buf, 8, 0, 0, 0);
-                    sys3(SYS_close, myfd, 0, 0);
-                    __atomic_fetch_add(&g_efd_uaf_done, 1, __ATOMIC_SEQ_CST);
-                    sys3(SYS_exit, 0, 0, 0);
-                    for (;;) { }
-                }
-                if (t < 0) ok = 0;
+            long t = k_clone(0x100 /*VM*/ | 0x400 /*FILES*/ |
+                             0x800 /*SIGHAND*/ | 0x10000 /*THREAD*/,
+                             (stk + 65536 - 4096) & ~15L, 0, 0, 0);
+            if (t == 0) {
+                long myfd = sys3(SYS_dup, g_efd_fd, 0, 0);
+                __atomic_store_n(&g_efd_ready, 1, __ATOMIC_RELEASE);
+                g_efd_result = sys3(SYS_read, myfd, (long)&g_efd_value, 8);
+                if (sys3(SYS_close, myfd, 0, 0) != 0) g_efd_result = -1;
+                __atomic_store_n(&g_efd_done, 1, __ATOMIC_RELEASE);
+                sys3(SYS_exit, 0, 0, 0);
+                for (;;) { }
             }
-            /* Let the reader reach its park (a bound, not a hang). */
-            {
-                long spins = 0;
-                while (ok && !__atomic_load_n(&g_efd_uaf_parked, __ATOMIC_SEQ_CST)) {
-                    if (++spins > 200000000L) { ok = 0; break; }
-                    sys3(SYS_sched_yield, 0, 0, 0);
-                }
-            }
-            /* Closer: drop the parent's original slot while the reader is
-             * parked. The reader's park — its kernel-stack waitq entry linked
-             * into &e->read_waiters — must survive this close; that lifetime
-             * is what the read_fn pin guarantees independently of any fd. */
-            sys3(SYS_close, efd, 0, 0);
-            /* Wake: deposit the signal the parked read is waiting for, through
-             * the dup slot. Returns 8 on the fixed kernel; a slot that lost
-             * its object would surface as EBADF here. */
-            unsigned long w = 1;
-            g_efd_uaf_wr = sys6(SYS_write, wakefd, (long)&w, 8, 0, 0, 0);
-            /* Drain: wait for the reader to unwind and exit. */
-            {
-                long spins = 0;
-                while (ok && !__atomic_load_n(&g_efd_uaf_done, __ATOMIC_SEQ_CST)) {
-                    if (++spins > 200000000L) { ok = 0; break; }  /* wedged */
-                }
-            }
-            ok = ok && (g_efd_uaf_wr == 8) && (g_efd_uaf_result == 8);
-            sys3(SYS_close, wakefd, 0, 0);
+            if (t < 0) ok = 0;
         }
-        out_num("[EFD-UAF] wake-write result: ", g_efd_uaf_wr);
-        out_num("[EFD-UAF] read result: ", g_efd_uaf_result);
-        if (ok) { pass++; out("[KTEST] PASS eventfd close-under-parked-reader (pin held)\n"); }
-        else    { out("[KTEST] FAIL eventfd close-under-parked-reader\n"); }
+        for (long i = 0; ok && !__atomic_load_n(&g_efd_ready, __ATOMIC_ACQUIRE); i++) {
+            if (i >= 100000) ok = 0;
+            sys3(SYS_sched_yield, 0, 0, 0);
+        }
+        if (sys3(SYS_close, g_efd_fd, 0, 0) != 0) ok = 0;
+        uint64_t value = 0x123456789ULL;
+        if (sys3(SYS_write, wakefd, (long)&value, 8) != 8) ok = 0;
+        for (long i = 0; ok && !__atomic_load_n(&g_efd_done, __ATOMIC_ACQUIRE); i++) {
+            if (i >= 100000) ok = 0;
+            sys3(SYS_sched_yield, 0, 0, 0);
+        }
+        if (sys3(SYS_close, wakefd, 0, 0) != 0) ok = 0;
+        if (ok && g_efd_result == 8 && g_efd_value == value) {
+            pass++;
+            out("[KTEST] PASS eventfd duplicates deliver value after close\n");
+        } else out("[KTEST] FAIL eventfd duplicates deliver value after close\n");
     }
+
+    total++;
+    if (check_fp_context()) {
+        pass++; out("[KTEST] PASS floating-point and SIMD state across fork, yield and signals\n");
+    } else out("[KTEST] FAIL floating-point and SIMD state across fork, yield and signals\n");
 
     if (pass == total) out("[KTEST] DONE all-pass\n");
     else                out("[KTEST] DONE FAIL\n");
 
-    sys3(SYS_exit, 0, 0, 0);
+    sys3(SYS_exit, pass != total, 0, 0);
     for (;;) { }
 }

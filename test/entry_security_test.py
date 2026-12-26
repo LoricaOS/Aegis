@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Run production ELF/exec/TLS checks with host stubs; check trap-frame offsets."""
 from pathlib import Path
-import re
 import subprocess
 import tempfile
+
+from c_source import kernel_function as function
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -12,14 +13,6 @@ def read(path):
     return (ROOT / path).read_text()
 
 
-def function(path, name):
-    text = read(path)
-    match = re.search(r"(?m)^(?:static )?[\w *]+\s*" + name + r"\([^;]*?\)\n\{", text)
-    assert match, name
-    return text[match.start():text.index("\n}", match.end()) + 2] + "\n"
-
-
-elf = read("kernel/proc/elf.c")
 code = r'''
 #include <assert.h>
 #include <stdint.h>
@@ -30,6 +23,10 @@ code = r'''
 #include "kernel/proc/elf.h"
 #include "kernel/arch/x86_64/idt.h"
 #include "kernel/cap/cap.c"
+#undef __unused
+#define AEGIS_SPINLOCK_H
+typedef unsigned long irqflags_t;
+#include "kernel/fs/fs_ops.h"
 void serial_write_string(const char *s) { (void)s; }
 #define printk(...) ((void)0)
 #define USER_ADDR_MAX 0x7fffffffffffULL
@@ -38,13 +35,14 @@ void serial_write_string(const char *s) { (void)s; }
 #define VMM_FLAG_NX (1ULL << 63)
 #define VMA_ELF_TEXT 1
 #define VMA_ELF_DATA 2
-typedef struct aegis_process { void *vma_table; } aegis_process_t;
+typedef struct aegis_process { void *vma_table; uint64_t pml4_phys; } aegis_process_t;
 static unsigned allocations, mappings;
 static uint64_t mapped[16];
 static void *kva_alloc_pages(uint64_t n) {
     assert(n && n < 16); allocations++; return calloc(n, 4096);
 }
 static void kva_unmap_keep_frames(void *p, uint64_t n) { (void)n; free(p); }
+static void kva_free_pages(void *p, uint64_t n) { assert(n == 1); free(p); }
 static uint64_t kva_page_phys(void *p) { return (uintptr_t)p; }
 static uint64_t vmm_phys_of_user_raw(uint64_t p, uint64_t a) {
     (void)p;
@@ -58,9 +56,43 @@ static void arch_sync_icache_range(void *p, uint64_t n) { (void)p; (void)n; }
 static int vma_insert(aegis_process_t *p, uint64_t a, uint64_t n, uint32_t prot, uint8_t t) {
     (void)p; (void)a; (void)n; (void)prot; (void)t; return 0;
 }
+
+/* Test the loader against a real VFS handle with a memory-backed inode. */
+static ext2_inode_t inode;
+static uint32_t flags, ino;
+static int execute, reads, closes, bytes;
+static uint32_t file_id(const void *ops, void *priv) {
+    assert(ops && priv == &inode); return ino;
+}
+static int check_perm(uint32_t id, uint16_t uid, uint16_t gid, int want) {
+    assert(id == ino && uid == 10 && gid == 20 && want == 1);
+    return execute ? 0 : -EACCES;
+}
+static int read_inode(uint32_t id, ext2_inode_t *out) {
+    assert(id == ino); *out = inode; return 0;
+}
+static const fs_ops_t fs = {
+    .ino_of = file_id, .check_perm = check_perm, .read_inode = read_inode
+};
+const fs_ops_t *g_rootfs = &fs;
+static int read_image(void *priv, void *buf, uint64_t off, uint64_t len) {
+    assert(priv == &inode && !off && len == 4);
+    reads++;
+    memcpy(buf, "ELF!", bytes);
+    return bytes;
+}
+static void close_image(void *priv) { assert(priv == &inode); closes++; }
+int vfs_open(const char *path, int mode, uint16_t create, vfs_file_t *file) {
+    static const vfs_ops_t ops = { .read = read_image, .close = close_image };
+    assert(mode == VFS_O_RDONLY && !create);
+    if (!strcmp(path, "/missing")) return -ENOENT;
+    *file = (vfs_file_t){.ops=&ops, .priv=&inode, .size=4, .kflags=flags};
+    return 0;
+}
 '''
-code += elf[elf.index("/* ELF64 header */"):elf.index("/* elf_interp_trusted")]
-code += function("kernel/proc/elf.c", "elf_load")
+# Keep the complete ELF translation unit. Only its kernel headers need stubs.
+code += "\n".join(line for line in read("kernel/proc/elf.c").splitlines()
+                  if not line.startswith("#include")) + "\n"
 code += function("kernel/syscall/sys_exec.c", "exec_gains_caps")
 code += r'''
 typedef struct { uint64_t fs_base, clear_child_tid; int is_user; } aegis_task_t;
@@ -75,6 +107,46 @@ static void arch_set_fs_base(uint64_t a) { installed_tls=a; }
 code += function("kernel/syscall/sys_identity.c", "sys_arch_prctl")
 code += r'''
 static struct { Elf64_Ehdr eh; Elf64_Phdr ph[2]; } image;
+static void check_image(enum elf_image_kind kind, int expected) {
+    void *buf = NULL;
+    uint64_t pages = 0;
+    reads = closes = 0;
+    assert(elf_read_image("/file", 10, 20, kind, &buf, &pages) == expected);
+    assert(closes == 1 && reads == (expected == 4 || expected == -EIO));
+    if (expected == 4) {
+        assert(pages == 1 && !memcmp(buf, "ELF!", 4));
+        kva_free_pages(buf, pages);
+    } else {
+        assert(!buf && !pages);
+    }
+}
+static void check_executable_files(void) {
+    void *buf = NULL;
+    uint64_t pages = 0;
+    assert(elf_read_image("/missing",10,20,ELF_PROGRAM,&buf,&pages) == -ENOENT);
+    assert(!closes);
+    ino = 1; bytes = 4; execute = 1;
+    inode.i_mode = S_IFREG | 0755;
+    check_image(ELF_PROGRAM, 4);
+    check_image(ELF_INTERPRETER, 4);
+    check_image(ELF_PROTECTED_INTERPRETER, -EACCES);
+    flags = VFS_KF_PROTECTED;
+    check_image(ELF_PROTECTED_INTERPRETER, 4);
+    inode.i_uid = 10;
+    check_image(ELF_PROTECTED_INTERPRETER, -EACCES);
+    inode.i_uid = 0; inode.i_mode |= 0020;
+    check_image(ELF_INTERPRETER, -EACCES);
+    flags = VFS_KF_NOEXEC;
+    check_image(ELF_PROGRAM, -ENOEXEC);
+    flags = 0; execute = 0;
+    check_image(ELF_PROGRAM, -EACCES);
+    execute = 1; bytes = 3;
+    check_image(ELF_PROGRAM, -EIO);
+    inode.i_mode = S_IFDIR | 0755;
+    check_image(ELF_PROGRAM, -EACCES);
+    ino = 0;
+    check_image(ELF_PROGRAM, -EACCES);
+}
 static int load_at(uint64_t address, uint64_t bytes, uint64_t base) {
     memset(&image,0,sizeof(image));
     memcpy(image.eh.e_ident,"\177ELF",4); image.eh.e_ident[4]=2;
@@ -88,6 +160,7 @@ static int load_at(uint64_t address, uint64_t bytes, uint64_t base) {
     return elf_load(0,4096,(const uint8_t *)&image,sizeof(image),base,&out);
 }
 int main(void) {
+    check_executable_files();
     uint64_t bad[]={AEGIS_USER_STACK_BASE, AEGIS_USER_STACK_BASE+1,
                     AEGIS_USER_STACK_TOP-1};
     for (unsigned i=0;i<sizeof(bad)/sizeof(bad[0]);i++) {
@@ -129,7 +202,8 @@ with tempfile.TemporaryDirectory(prefix="aegis-entry-test-") as tmp:
     path.write_text(code)
     binary = Path(tmp) / "entry"
     subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
-                    "-fsanitize=address,undefined", "-I", str(ROOT), str(path),
+                    "-fsanitize=address,undefined", "-I", str(ROOT),
+                    "-iquote", str(ROOT / "kernel/core"), str(path),
                     "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True, timeout=10)
 

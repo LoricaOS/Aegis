@@ -74,14 +74,21 @@ void net_get_config(netdev_t *dev, ip4_addr_t *ip, ip4_addr_t *mask,
     spin_unlock_irqrestore(&ip_lock, fl);
 }
 
+netdev_t *ip_route(ip4_addr_t dst, ip4_addr_t source, ip4_addr_t *selected_ip)
+{
+    netdev_t *devices[NETDEV_MAX];
+    unsigned count = netdev_list(devices);
+    return ip_route_from(devices, count, dst, source, selected_ip);
+}
+
 /* Local address > longest connected prefix > default gateway. Equal
  * prefixes use the lowest metric, then registration order. For status
  * (dst == 0) prefer an actual default, then a configured local network,
  * then a carrier without an address, then any registered adapter. */
-netdev_t *ip_route(ip4_addr_t dst, ip4_addr_t source, ip4_addr_t *selected_ip)
+netdev_t *ip_route_from(netdev_t *const *devices, unsigned count,
+                        ip4_addr_t dst, ip4_addr_t source, ip4_addr_t *selected_ip)
 {
-    netdev_t *devices[NETDEV_MAX], *best = NULL;
-    unsigned count = netdev_list(devices);
+    netdev_t *best = NULL;
     int loop = (ntohl(dst) >> 24) == 127;
     if (selected_ip) *selected_ip = loop ? dst : 0;
     if (loop) {

@@ -24,7 +24,7 @@ static spinlock_t mouse_lock = SPINLOCK_INIT;
 
 /* g_mouse_waiters — the single wake queue for ALL waiters on mouse events:
  * blocking mouse_read_blocking() (registered via wait_event) AND sys_poll /
- * sys_epoll_wait pollers (the /dev/mouse VFS ops in initrd.c extern it for
+ * sys_epoll_wait pollers (the /dev/mouse VFS ops in dev_table.c extern it for
  * get_waitq).  One mechanism, not two — the old bespoke single-task s_waiter
  * pointer was removed (it could only remember ONE blocked reader, losing a
  * wakeup if two blocked).  Woken from buf_push() in HID dispatch context
@@ -62,13 +62,9 @@ usb_mouse_process_report(const uint8_t *data, uint32_t len)
 {
     if (len < 3) return;
 
-    mouse_event_t evt;
-    evt.buttons = data[0];
-    evt.dx      = (int16_t)(int8_t)data[1];
-    evt.dy      = (int16_t)(int8_t)data[2];
-    evt.scroll  = 0;
-
-    buf_push(&evt);
+    /* HID boot mice define three buttons and two signed axes. Any
+     * remaining bits and bytes are device-specific (HID 1.11 B.2). */
+    mouse_inject(data[0] & 0x07u, (int8_t)data[1], (int8_t)data[2]);
 }
 
 int

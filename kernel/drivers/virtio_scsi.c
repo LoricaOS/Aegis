@@ -16,7 +16,9 @@
 #include "arch.h"
 #include "kva.h"
 #include "printk.h"
+#include "scsi.h"
 #include "spinlock.h"
+#include "../limits.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -27,12 +29,9 @@
 #define SCSI_STATUS_GOOD    0u      /* status byte */
 #define SCSI_REQUESTQ       2u      /* first request queue index */
 
-#define SCSI_SECTOR         512u
 #define SCSI_BOUNCE_PAGES   8u
-#define SCSI_MAX_SECTORS    (SCSI_BOUNCE_PAGES * 4096u / SCSI_SECTOR)
+#define SCSI_BOUNCE_BYTES   (SCSI_BOUNCE_PAGES * AEGIS_PAGE_SIZE)
 #define SCSI_POLL_BUDGET    100000000u
-
-#include "scsi.h"  /* SCSI CDB opcodes */
 
 typedef struct __attribute__((packed)) {
     uint8_t  lun[8];
@@ -61,48 +60,30 @@ static uint64_t  s_bounce_pa[SCSI_BOUNCE_PAGES];
 static spinlock_t s_lock;
 static blkdev_t  s_blk;
 
-static void
-_memcpy(void *d, const void *s, uint32_t n)
-{
-    uint8_t *dd = d; const uint8_t *ss = s;
-    while (n--) *dd++ = *ss++;
-}
-static void
-_memset(void *d, int v, uint32_t n)
-{
-    uint8_t *dd = d;
-    while (n--) *dd++ = (uint8_t)v;
-}
-
 #define REQ ((virtio_scsi_req_cmd_t *)s_req_va)
 #define RESP ((virtio_scsi_resp_cmd_t *)(s_req_va + 256))
 #define RESP_PA (s_req_pa + 256)
 
 static void
-scsi_set_lun(void)
+scsi_prepare(uint8_t opcode)
 {
-    _memset(REQ->lun, 0, 8);
+    __builtin_memset(REQ, 0, sizeof(*REQ));
     REQ->lun[0] = 1;       /* addressing method + bus 0 */
-    REQ->lun[1] = 0;       /* target 0 */
     REQ->lun[2] = 0x40;    /* LUN 0 (single-level) */
-    REQ->lun[3] = 0;
-    REQ->id = 0;
-    REQ->task_attr = 0;
-    REQ->prio = 0;
-    REQ->crn = 0;
+    REQ->cdb[0] = opcode;
 }
 
-/* Execute one SCSI command. data!=NULL transfers nbytes via the bounce pages
+/* Execute one SCSI command. Transfer nbytes via the bounce pages
  * (is_write picks direction). Returns 0 on GOOD status, -1 otherwise.
  * Caller holds s_lock. */
 static int
 scsi_exec(uint32_t nbytes, int is_write)
 {
-    uint32_t npages = (nbytes + 4095u) / 4096u;
-    if (npages > SCSI_BOUNCE_PAGES)
+    if (nbytes > SCSI_BOUNCE_BYTES)
         return -1;
 
-    _memset(RESP, 0, sizeof(virtio_scsi_resp_cmd_t));
+    __builtin_memset(RESP, 0, sizeof(*RESP));
+    RESP->response = 0xff;
 
     /* Chain: req(OUT) [+ data-out] resp(IN) [+ data-in]. */
     virtq_buf_t segs[2 + SCSI_BOUNCE_PAGES];
@@ -113,7 +94,7 @@ scsi_exec(uint32_t nbytes, int is_write)
     uint32_t remaining = nbytes, pg = 0;
     if (is_write) {
         while (remaining) {
-            uint32_t seg = remaining < 4096u ? remaining : 4096u;
+            uint32_t seg = remaining < AEGIS_PAGE_SIZE ? remaining : AEGIS_PAGE_SIZE;
             segs[n].phys = s_bounce_pa[pg]; segs[n].len = seg; segs[n].write = 0;
             n++; remaining -= seg; pg++;
         }
@@ -123,7 +104,7 @@ scsi_exec(uint32_t nbytes, int is_write)
     if (!is_write) {
         remaining = nbytes; pg = 0;
         while (remaining) {
-            uint32_t seg = remaining < 4096u ? remaining : 4096u;
+            uint32_t seg = remaining < AEGIS_PAGE_SIZE ? remaining : AEGIS_PAGE_SIZE;
             segs[n].phys = s_bounce_pa[pg]; segs[n].len = seg; segs[n].write = 1;
             n++; remaining -= seg; pg++;
         }
@@ -137,52 +118,60 @@ scsi_exec(uint32_t nbytes, int is_write)
     uint16_t cid; uint32_t len; int done = 0;
     for (uint32_t b = 0; b < SCSI_POLL_BUDGET; b++) {
         if (virtq_poll_used(&s_reqq, &cid, &len)) {
-            virtq_free_chain(&s_reqq, cid); done = 1; break;
+            done = cid == head;
+            break;
         }
         arch_pause();
     }
-    if (!done)
+    if (!done) {
+        /* With one outstanding command, only its head returns ownership
+         * of the shared request, response and bounce pages. Keep them pinned. */
+        blkdev_disconnect(&s_blk);
         return -1;
-    if (RESP->response != VIRTIO_SCSI_S_OK || RESP->status != SCSI_STATUS_GOOD)
+    }
+    virtq_free_chain(&s_reqq, head);
+    if (len < sizeof(*RESP) + (is_write ? 0 : nbytes) ||
+        RESP->response != VIRTIO_SCSI_S_OK || RESP->status != SCSI_STATUS_GOOD ||
+        RESP->residual)
         return -1;
     return 0;
 }
 
 static int
-scsi_rw(uint64_t lba, uint32_t nsec, int is_write)
+scsi_rw(uint64_t lba, uint32_t nsec, uint32_t nbytes, int is_write)
 {
-    scsi_set_lun();
-    _memset(REQ->cdb, 0, 32);
-    REQ->cdb[0] = is_write ? SCSI_WRITE10 : SCSI_READ10;
+    scsi_prepare(is_write ? SCSI_WRITE10 : SCSI_READ10);
     REQ->cdb[2] = (uint8_t)(lba >> 24);
     REQ->cdb[3] = (uint8_t)(lba >> 16);
     REQ->cdb[4] = (uint8_t)(lba >> 8);
     REQ->cdb[5] = (uint8_t)(lba);
     REQ->cdb[7] = (uint8_t)(nsec >> 8);
     REQ->cdb[8] = (uint8_t)(nsec);
-    return scsi_exec(nsec * SCSI_SECTOR, is_write);
+    return scsi_exec(nbytes, is_write);
 }
 
 static int
 virtio_scsi_read(blkdev_t *dev, uint64_t lba, uint32_t count, void *buf)
 {
-    (void)dev;
-    if (count == 0) return 0;
+    if (!scsi_in_range(dev, lba, count)) return -1;
+    uint32_t max_blocks = SCSI_BOUNCE_BYTES / dev->block_size;
     uint8_t *out = buf;
     while (count > 0) {
-        uint32_t chunk = count < SCSI_MAX_SECTORS ? count : SCSI_MAX_SECTORS;
+        uint32_t chunk = count < max_blocks ? count : max_blocks;
+        uint32_t nbytes = chunk * dev->block_size;
         irqflags_t fl = spin_lock_irqsave(&s_lock);
-        int rc = scsi_rw(lba, chunk, 0);
+        int rc = blkdev_online(dev) ? scsi_rw(lba, chunk, nbytes, 0) : -1;
         if (rc == 0) {
-            uint32_t nbytes = chunk * SCSI_SECTOR, off = 0, pg = 0;
+            uint32_t off = 0, pg = 0;
             while (off < nbytes) {
-                uint32_t seg = (nbytes - off) < 4096u ? (nbytes - off) : 4096u;
-                _memcpy(out + off, s_bounce[pg], seg); off += seg; pg++;
+                uint32_t seg = nbytes - off < AEGIS_PAGE_SIZE ? nbytes - off : AEGIS_PAGE_SIZE;
+                __builtin_memcpy(out + off, s_bounce[pg], seg);
+                off += seg; pg++;
             }
         }
         spin_unlock_irqrestore(&s_lock, fl);
         if (rc < 0) return -1;
-        out += chunk * SCSI_SECTOR; lba += chunk; count -= chunk;
+        out += nbytes; lba += chunk; count -= chunk;
     }
     return 0;
 }
@@ -190,21 +179,27 @@ virtio_scsi_read(blkdev_t *dev, uint64_t lba, uint32_t count, void *buf)
 static int
 virtio_scsi_write(blkdev_t *dev, uint64_t lba, uint32_t count, const void *buf)
 {
-    (void)dev;
-    if (count == 0) return 0;
+    if (!scsi_in_range(dev, lba, count)) return -1;
+    uint32_t max_blocks = SCSI_BOUNCE_BYTES / dev->block_size;
     const uint8_t *in = buf;
     while (count > 0) {
-        uint32_t chunk = count < SCSI_MAX_SECTORS ? count : SCSI_MAX_SECTORS;
+        uint32_t chunk = count < max_blocks ? count : max_blocks;
+        uint32_t nbytes = chunk * dev->block_size;
         irqflags_t fl = spin_lock_irqsave(&s_lock);
-        uint32_t nbytes = chunk * SCSI_SECTOR, off = 0, pg = 0;
-        while (off < nbytes) {
-            uint32_t seg = (nbytes - off) < 4096u ? (nbytes - off) : 4096u;
-            _memcpy(s_bounce[pg], in + off, seg); off += seg; pg++;
+        if (!blkdev_online(dev)) {
+            spin_unlock_irqrestore(&s_lock, fl);
+            return -1;
         }
-        int rc = scsi_rw(lba, chunk, 1);
+        uint32_t off = 0, pg = 0;
+        while (off < nbytes) {
+            uint32_t seg = nbytes - off < AEGIS_PAGE_SIZE ? nbytes - off : AEGIS_PAGE_SIZE;
+            __builtin_memcpy(s_bounce[pg], in + off, seg);
+            off += seg; pg++;
+        }
+        int rc = scsi_rw(lba, chunk, nbytes, 1);
         spin_unlock_irqrestore(&s_lock, fl);
         if (rc < 0) return -1;
-        in += chunk * SCSI_SECTOR; lba += chunk; count -= chunk;
+        in += nbytes; lba += chunk; count -= chunk;
     }
     return 0;
 }
@@ -235,40 +230,37 @@ virtio_scsi_init(void)
     s_lock = (spinlock_t)SPINLOCK_INIT;
     virtio_driver_ok(&s_dev);
 
-    /* TEST UNIT READY clears the power-on UNIT ATTENTION; ignore its result. */
+    /* TEST UNIT READY may report power-on UNIT ATTENTION, but it must complete. */
     irqflags_t fl = spin_lock_irqsave(&s_lock);
-    scsi_set_lun();
-    _memset(REQ->cdb, 0, 32);
-    REQ->cdb[0] = SCSI_TEST_UNIT_READY;
+    scsi_prepare(SCSI_TEST_UNIT_READY);
     (void)scsi_exec(0, 0);
+    if (!blkdev_online(&s_blk)) {
+        spin_unlock_irqrestore(&s_lock, fl);
+        goto fail;
+    }
 
     /* READ CAPACITY(10): 8-byte reply = last LBA + block size (big-endian). */
-    scsi_set_lun();
-    _memset(REQ->cdb, 0, 32);
-    REQ->cdb[0] = SCSI_READ_CAPACITY10;
+    scsi_prepare(SCSI_READ_CAPACITY10);
     int rc = scsi_exec(8, 0);
-    uint64_t sectors = 0;
-    if (rc == 0) {
-        uint8_t *c = s_bounce[0];
-        uint32_t last_lba = ((uint32_t)c[0] << 24) | ((uint32_t)c[1] << 16) |
-                            ((uint32_t)c[2] << 8) | c[3];
-        sectors = (uint64_t)last_lba + 1u;
-    }
+    if (rc == 0)
+        rc = scsi_capacity10(&s_blk, s_bounce[0]);
     spin_unlock_irqrestore(&s_lock, fl);
-    if (rc < 0)
+    if (rc < 0) {
+        printk("[SCSI] failed or unsupported READ CAPACITY(10)\n");
         goto fail;
+    }
 
     s_blk.name[0]='s'; s_blk.name[1]='c'; s_blk.name[2]='s';
     s_blk.name[3]='i'; s_blk.name[4]='0'; s_blk.name[5]='\0';
-    s_blk.block_count = sectors;
-    s_blk.block_size  = SCSI_SECTOR;
     s_blk.lba_offset  = 0;
     s_blk.read  = virtio_scsi_read;
     s_blk.write = virtio_scsi_write;
     s_blk.priv  = NULL;
-    blkdev_register(&s_blk);
+    if (blkdev_register(&s_blk) < 0)
+        goto fail;
 
-    printk("[SCSI] OK: virtio-scsi scsi0 %u sectors\n", (uint32_t)sectors);
+    printk("[SCSI] OK: virtio-scsi scsi0 %u sectors (%u-byte blocks)\n",
+           (uint32_t)s_blk.block_count, s_blk.block_size);
     return;
 
 free_buffers:

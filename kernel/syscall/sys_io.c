@@ -3,19 +3,20 @@
 #include "sched.h"
 #include "proc.h"
 #include "vfs.h"
+#include "pipe.h"
 #include "fs_ops.h"
 #include "kva.h"
 #include "mount.h"
 /* EISDIR comes from aegis_errno.h via sys_impl.h. */
 #ifdef __x86_64__
-#include "hda.h"      /* hda_set_volume — output volume (HDA only) */
+#include "hda.h"
 #endif
 
 /*
  * sys_audio_volume — syscall 503.  arg1 = output volume percent (0..100).
  *
  * Requires AUDIO_CONTROL|WRITE because this mutates global device state.
- * Clamped to 0..100. No-op when there is no HDA codec.
+ * Clamped to 0..100. Returns -ENODEV without a playback device.
  */
 uint64_t
 sys_audio_volume(uint64_t pct)
@@ -24,19 +25,18 @@ sys_audio_volume(uint64_t pct)
     if (cap_check(proc->caps, CAP_TABLE_SIZE, CAP_KIND_AUDIO_CONTROL,
                   CAP_RIGHTS_WRITE) != 0)
         return SYS_ERR(ENOCAP);
-    int v = (int)pct;
-    if (v < 0)   v = 0;
-    if (v > 100) v = 100;
 #ifdef __x86_64__
-    hda_set_volume(v);
+    return hda_set_volume((int)pct);
+#else
+    (void)pct;
+    return SYS_ERR(ENODEV);
 #endif
-    return 0;
 }
 
 /*
  * sys_audio_stop — syscall 504.  Stop /dev/audio playback immediately and
  * discard the buffered tail (the Tunes Stop button). Requires
- * AUDIO_CONTROL|WRITE. No-op without HDA.
+ * AUDIO_CONTROL|WRITE. Returns -ENODEV without a playback device.
  */
 uint64_t
 sys_audio_stop(void)
@@ -46,9 +46,10 @@ sys_audio_stop(void)
                   CAP_RIGHTS_WRITE) != 0)
         return SYS_ERR(ENOCAP);
 #ifdef __x86_64__
-    hda_audio_stop();
+    return hda_audio_stop();
+#else
+    return SYS_ERR(ENODEV);
 #endif
-    return 0;
 }
 
 /*
@@ -66,12 +67,6 @@ sys_audio_position(void)
     return 0;
 #endif
 }
-
-/* vfs_read_nonblock — set by sys_read before calling f->ops->read() when the
- * fd has O_NONBLOCK set.  Blocking VFS read ops (PTY master, pipes) check this
- * global and return -EAGAIN instead of sleeping.  Reset to 0 after the call.
- * Safe on single-core: syscalls are non-preemptible. */
-int vfs_read_nonblock = 0;
 
 /* An fd is not ambient authority. Sensitive files remain capability-gated at
  * every content-write sink even after dup, inheritance, exec, or spawn. */
@@ -101,8 +96,22 @@ static int write_chunk(vfs_file_t *f, const void *buf, uint32_t len,
     if (f->ops->write_at)
         return f->ops->write_at(f->priv, buf, len, pos,
                                 !positioned && (f->flags & VFS_O_APPEND));
-    if (f->ops != g_rootfs->file_ops)
-        return positioned ? -ESPIPE : f->ops->write(f->priv, buf, len);
+    if (f->ops != g_rootfs->file_ops) {
+        if (positioned)
+            return -ESPIPE;
+        /* Both write and writev reach stream callbacks here. Keep the fd's
+         * nonblocking mode local to this task and this callback. */
+        aegis_task_t *task = sched_current();
+        task->write_nonblock = (f->flags & VFS_O_NONBLOCK) != 0;
+        int rc = f->ops->write(f->priv, buf, len);
+        task->write_nonblock = 0;
+        /* The pin is private to this syscall. A PTY that accepted data
+         * must not sleep on a later vector just because it starts a new
+         * callback. Leave the descriptor's actual flags unchanged. */
+        if (rc > 0 && f->ops->write_wait_first_only)
+            f->flags |= VFS_O_NONBLOCK;
+        return rc;
+    }
     uint32_t ino = g_rootfs->ino_of(f->ops, f->priv);
     if (!ino) return -EBADF;
     irqflags_t fl = g_rootfs->lock();
@@ -237,26 +246,18 @@ sys_write(uint64_t arg1, uint64_t arg2, uint64_t arg3)
         return SYS_ERR(EFAULT);
     }
 
-    /* Per-task O_NONBLOCK flag for the write path (mirrors read_nonblock): the
-     * ops->write callback only gets (priv, buf, len), so this is how the fd's
-     * O_NONBLOCK reaches blocking writers (pipe_write_fn). Without it an
-     * O_NONBLOCK write on a full pipe blocks forever instead of returning
-     * EAGAIN. Set before dispatch, cleared on every return path below. */
-    sched_current()->write_nonblock = (f->flags & VFS_O_NONBLOCK) ? 1 : 0;
     uint64_t total = 0;
     uint64_t pos = f->offset;
     while (total < arg3) {
         uint32_t chunk;
         int r = write_user_chunk(f, arg2 + total, arg3 - total, &pos, 0, &chunk);
         if (r <= 0) {
-            sched_current()->write_nonblock = 0;
             finish_write(proc, (int)arg1, &pin, total, pos);
             return total ? total : (uint64_t)(int64_t)r;
         }
         total += (uint64_t)r;
         if ((uint64_t)r < chunk) break;  /* short write — don't retry */
     }
-    sched_current()->write_nonblock = 0;
     /* Advance the file offset by the bytes written, mirroring sys_read. POSIX
      * requires write() to move the offset; without this a write-only fd keeps
      * f->offset==0, so a later lseek(SEEK_CUR) reports 0 and (via the fs seek
@@ -466,27 +467,18 @@ sys_read(uint64_t arg1, uint64_t arg2, uint64_t arg3)
      * After unblocking, f->ops->read() returns the byte count and we
      * copy to user space and return normally via sysret.
      *
-     * SYS_READ_BUF 4096: large enough for pipe PIPE_BUF_SIZE (4060) reads.
-     * Stack budget: 4096 bytes here; sys_write path has ~4060 in pipe_write_fn.
-     * These are separate syscall paths — they do not stack on each other.
-     * Kernel stack is 16 KB; both are within budget. */
+     * SYS_READ_BUF 4096: large enough for a full pipe. */
     #define SYS_READ_BUF 4096
     char kbuf[SYS_READ_BUF];
-    /* Cap request to current page boundary so copy_to_user never crosses
-     * into an unmapped page (e.g. the guard page just past USER_STACK_TOP).
-     * Mirrors the same pattern in console_write_fn.  The caller (musl libc)
-     * loops on short reads, so returning fewer bytes than requested is safe. */
-    uint64_t page_off = arg2 & 0xFFFULL;
-    uint64_t to_end   = 0x1000ULL - page_off;
+    /* The whole destination is checked above and the actual copy is
+     * checked again below. Cutting at the first virtual page boundary
+     * truncates even small ELF headers in a valid unaligned buffer. */
     uint64_t n = arg3;
     if (n > SYS_READ_BUF) n = SYS_READ_BUF;
-    if (n > to_end)       n = to_end;
-    /* Per-task nonblock flag — safe under preemption (unlike the global). */
+    /* Keep O_NONBLOCK local to this task across preemption. */
     sched_current()->read_nonblock = (f->flags & VFS_O_NONBLOCK) ? 1 : 0;
-    vfs_read_nonblock = sched_current()->read_nonblock;  /* compat: kept for non-PTY readers */
     int64_t got = (int64_t)f->ops->read(f->priv, kbuf, f->offset, n);
     sched_current()->read_nonblock = 0;
-    vfs_read_nonblock = 0;
     if (got < 0) {
         fd_table_unpin(&pin);
         return (uint64_t)got;
@@ -531,6 +523,10 @@ sys_pread64(uint64_t fd, uint64_t buf, uint64_t count, uint64_t off)
         fd_table_unpin(&pin);
         return SYS_ERR(EBADF);   /* fd not opened for reading */
     }
+    if (f->ops == &g_pipe_read_ops) {
+        fd_table_unpin(&pin);
+        return SYS_ERR(ESPIPE);
+    }
     /* AUTH-gated secret (see sys_read): re-check the caller holds AUTH so a
      * laundered /etc/shadow fd can't be pread by a capless process. */
     if ((f->kflags & VFS_KF_AUTH_GATED) &&
@@ -543,11 +539,7 @@ sys_pread64(uint64_t fd, uint64_t buf, uint64_t count, uint64_t off)
         return SYS_ERR(EFAULT);
     }
     char kbuf[4096];
-    uint64_t page_off = buf & 0xFFFULL;
-    uint64_t to_end   = 0x1000ULL - page_off;
-    uint64_t n = count;
-    if (n > 4096) n = 4096;
-    if (n > to_end) n = to_end;
+    uint64_t n = count < sizeof(kbuf) ? count : sizeof(kbuf);
     int64_t got = (int64_t)f->ops->read(f->priv, kbuf, off, n);
     if (got < 0) {
         fd_table_unpin(&pin);
@@ -557,8 +549,8 @@ sys_pread64(uint64_t fd, uint64_t buf, uint64_t count, uint64_t off)
         fd_table_unpin(&pin);
         return 0;
     }
-    /* Re-validate after a possibly-blocking read (pread on a pipe/socket fd
-     * blocks) and reject any fault-contained short copy — see sys_read. */
+    /* Re-validate after a possibly-blocking read and reject any fault-contained
+     * short copy — see sys_read. */
     if (!user_ptr_valid(buf, (uint64_t)got) ||
         copy_to_user((void *)(uintptr_t)buf, kbuf, (uint64_t)got) != 0) {
         fd_table_unpin(&pin);

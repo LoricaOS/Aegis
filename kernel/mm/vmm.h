@@ -22,26 +22,13 @@
  * Use VMM_FLAG_UCMINUS only where MTRR override is acceptable.
  *
  * On x86-64 these map to PTE bits 3 (PWT) and 4 (PCD). Other architectures
- * translate via arch_pte_from_flags().
- * vmm_map_page ORs flags into the PTE without masking, so these pass
- * through as-is to hardware. */
+ * translate via arch_pte_from_flags(). */
 #define VMM_FLAG_WC       (1UL << 3)   /* Write-Combining  (PWT=1, PCD=0) → PA1 */
 #define VMM_FLAG_UCMINUS  (1UL << 4)   /* UC-weak          (PWT=0, PCD=1) → PA2 */
-/*
- * Copy-on-write marker (P1 audit infrastructure).
- *
- * On x86-64 this maps to PTE bit 9, which is one of the three OS-available
- * bits (9/10/11) that the MMU ignores. The kernel uses it to remember
- * that a page fault on a present + user + read-only page should be
- * handled by allocating a fresh frame and copying, rather than by
- * delivering SIGSEGV.
- *
- * Today nothing sets this bit — it is infrastructure for the eventual
- * sys_fork rewrite that will mark writable user pages as RO+COW and
- * defer the frame copy until the first write fault.
- *
- * arch_pte_from_flags must forward this bit into the emitted PTE.
- */
+/* A private mapping may be written after a COW fault. Fork clears WRITABLE
+ * and sets COW in both mappings. The fault handler copies a shared frame
+ * or restores write access in place for a sole owner. arch_pte_from_flags
+ * must preserve this software bit (bit 9 on x86-64). */
 #define VMM_FLAG_COW      (1UL << 9)
 /* VMM_FLAG_SHARED — this user PTE maps a frame that the process does NOT own:
  * shared device/driver RAM (e.g. the virtio-gpu framebuffer backing published
@@ -105,9 +92,9 @@ void vmm_unmap_page(uint64_t virt);
  * stale translations (the SMP recycled-KVA corruption bug). */
 void vmm_unmap_page_noshoot(uint64_t virt);
 
-/* Allocate a new PML4 and copy kernel high entries [256..511] from the
- * master PML4. Returns physical address of the new PML4.
- * Valid while identity map [0..4MB) is active (Phase 5 constraint). */
+/* Create an empty user address space. x86-64 copies kernel entries
+ * [256..511] from the master PML4. Return its root physical address or 0
+ * if allocation fails. */
 uint64_t vmm_create_user_pml4(void);
 
 /* Map a single 4KB page in pml4_phys (NOT the active kernel PML4).
@@ -142,7 +129,7 @@ void vmm_switch_to(uint64_t pml4_phys);
 uint64_t vmm_get_master_pml4(void);
 
 /* vmm_phys_of — return the physical address of the 4KB page mapped at virt.
- * Uses the walk-overwrite window pattern. Panics if any level is not present. */
+ * Panics if any level is absent or the address uses a huge page on x86-64. */
 uint64_t vmm_phys_of(uint64_t virt);
 
 /* vmm_teardown_identity — clear pml4[0] (the [0..512GB) identity range)
@@ -152,7 +139,7 @@ uint64_t vmm_phys_of(uint64_t virt);
 void vmm_teardown_identity(void);
 
 /* vmm_free_user_pml4 — walk PML4 entries 0–255 (user half) and free:
- *   - all leaf physical frames (PT entries)
+ *   - mapping references to owned frames (skip driver-owned frames)
  *   - all intermediate page-table pages (PT, PD, PDPT)
  *   - the PML4 page itself
  *
@@ -160,19 +147,18 @@ void vmm_teardown_identity(void);
  * with the master PML4; freeing them corrupts every other process and the
  * kernel itself.
  *
- * Uses the mapped-window allocator for all page-table accesses.
- * Caller must have switched to the master PML4 before calling (sched_exit
- * does this at entry). Single-CPU only: no TLB shootdown. */
+ * Call only after the last user has switched away or for an unpublished
+ * address space. Teardown invalidates stale translations after unlocking. */
 void vmm_free_user_pml4(uint64_t pml4_phys);
 
 /* vmm_phys_of_user — walk pml4_phys to find the physical address mapped at virt.
  * Returns physical address, or 0 if not mapped (PRESENT bit must be set).
- * Uses the window allocator. Safe to call with any PML4 (not just active CR3). */
+ * Can walk an address space other than the current one. */
 uint64_t vmm_phys_of_user(uint64_t pml4_phys, uint64_t virt);
 
 /* vmm_user_range_mapped — 1 if every page of [addr, addr+len) has a present
- * leaf PTE in pml4_phys.  Backs user_ptr_valid's mapped-check (uaccess has
- * no fault fixup; unmapped user pointers would panic the kernel). */
+ * leaf PTE in pml4_phys. The result is a snapshot. Another thread can
+ * unmap pages before a copy, so use fault-tolerant uaccess for user data. */
 int vmm_user_range_mapped(uint64_t pml4_phys, uint64_t addr, uint64_t len);
 
 /* vmm_phys_of_user_raw — like vmm_phys_of_user but returns the physical address
@@ -196,16 +182,14 @@ void vmm_unmap_user_page(uint64_t pml4_phys, uint64_t virt);
  * is not mapped (caller should skip silently, matching Linux mprotect). */
 int vmm_set_user_prot(uint64_t pml4_phys, uint64_t virt, uint64_t flags);
 
-/* vmm_window_map — map a physical page into the kernel window slot.
- * Returns a pointer to the mapped VA. Not reentrant — only one mapping
- * active at a time (protected by vmm_window_lock internally).
- * Caller must call vmm_window_unmap() when done. */
+/* Return a kernel pointer through the permanent direct map. The caller
+ * must keep the physical frame alive for the duration of the access. */
 void *vmm_window_map(uint64_t phys);
 
-/* vmm_window_unmap — clear the window PTE and flush TLB. */
+/* Paired with vmm_window_map. Direct mappings need no teardown. */
 void vmm_window_unmap(void);
 
-/* vmm_zero_page — zero the physical page at phys using the mapped-window slot.
+/* vmm_zero_page — zero the physical page at phys.
  * Required for MAP_ANONYMOUS: musl's heap allocator depends on zeroed pages.
  * Uses the internal vmm_window_map/vmm_window_unmap pair. */
 void vmm_zero_page(uint64_t phys);
@@ -220,26 +204,16 @@ void vmm_write_phys_bytes(uint64_t phys, uint32_t off,
  * take the static window lock). off+len must be <= 4096. */
 void vmm_copy_from_phys(void *dst, uint64_t phys, uint32_t off, uint32_t len);
 
-/* vmm_copy_user_pages — full copy of all user-half (PML4 entries 0-255) pages
- * from src_pml4 to dst_pml4.
- * For each present user leaf PTE in src_pml4: allocates a new frame via pmm,
- * copies contents via the two-window-slot mechanism, maps into dst_pml4.
- * Returns 0 on success, -1 on OOM.
- * Kept for reference / fallback; sys_fork uses vmm_cow_user_pages below. */
+/* Eager fork (`nocow`) copies private frames and preserves shared mappings.
+ * Both fork walks skip device MMIO and retain saved PROT_NONE mappings.
+ * Both return 0 on success or -1 on failure. The caller frees a partially
+ * built destination with vmm_free_user_pml4. */
 int vmm_copy_user_pages(uint64_t src_pml4, uint64_t dst_pml4);
 
-/* vmm_cow_user_pages — share user-half pages using copy-on-write (P1).
- *
- * Clears the W bit and sets VMM_FLAG_COW on every writable user page in
- * both src_pml4 and dst_pml4, leaving them pointing at the same physical
- * frames. Read-only pages are shared directly. Per-page refcounts are
- * bumped via pmm_ref_page. The parent's TLB is invalidated for each
- * modified page so subsequent writes take a fault and are handled by
- * vmm_cow_fault_handle.
- * Returns 0 on success, -1 on OOM. On failure the caller discards
- * dst_pml4 via vmm_free_user_pml4 which will unref the partially
- * populated pages.
- */
+/* Default fork shares frames, write-protecting writable private mappings
+ * in both address spaces. See VMM_FLAG_SHARED and VMM_FLAG_SHARED_OWNED
+ * for refcount exceptions. On success the caller must flush stale writable
+ * translations on all CPUs before publishing the child. */
 int vmm_cow_user_pages(uint64_t src_pml4, uint64_t dst_pml4);
 
 /* vmm_cow_fault_handle — resolve a COW page fault.
@@ -251,20 +225,15 @@ int vmm_cow_user_pages(uint64_t src_pml4, uint64_t dst_pml4);
  */
 int vmm_cow_fault_handle(uint64_t pml4_phys, uint64_t fault_va);
 
-/* vmm_free_user_pages — free all leaf physical frames mapped in user half
- * (PML4 entries 0-255) of pml4_phys. Does NOT free PT/PD/PDPT pages and
- * does NOT free the PML4 itself. Zeros the leaf PTEs after freeing.
- *
- * Contrast with vmm_free_user_pml4 which also frees the page-table pages.
- * Use vmm_free_user_pages for sys_execve (process keeps its PML4 and
- * reloads new mappings). Use vmm_free_user_pml4 for waitpid zombie reap.
- *
- * Caller must reload CR3 after calling to flush stale TLB entries. */
+/* Clear user leaf entries and release owned frame references for exec.
+ * Retain the page-table structure and flush stale translations on all CPUs.
+ * Use vmm_free_user_pml4 to destroy an entire address space. */
 void vmm_free_user_pages(uint64_t pml4_phys);
 
 /* vmm_write_user_bytes — copy len bytes from kernel src into user VA range
  * [va, va+len) in pml4_phys.  Handles writes that cross page boundaries.
- * Uses the mapped-window allocator; caller must ensure pages are mapped.
+ * Direct physical writes bypass user write permissions and COW. Use only
+ * for pages the kernel is preparing, such as a new image's initial stack.
  * Returns 0 on success, -1 if a page is not mapped. */
 int vmm_write_user_bytes(uint64_t pml4_phys, uint64_t va,
                          const void *src, uint64_t len);

@@ -2,7 +2,7 @@
 import re
 import struct
 
-from journal_images import digest, edit, flip, fsck, run
+from journal_images import check_truncate, digest, edit, flip, fsck, run
 
 
 def group(image, number):
@@ -110,15 +110,14 @@ def extent_tree(root, exe):
         flip(image, block*1024+100)
         run(exe, image, 'modern-badread')
         flip(image, block*1024+100)
-    run(exe, image, 'modern-split-check')
-    fsck(image)
-    assert b'Blockcount: 0' in run('debugfs', '-R', 'stat /report', image)
+    check_truncate(exe, image)
     print('ext4 depth-two growth, checked index/leaf reads and cold truncate PASS')
 
 
 def existing_tree(root, exe):
     image = root/'ext4-existing'
     payload = root/'ext4-fragments'
+    (root/'ext4-payload').write_bytes(b'old')
     run('mke2fs', '-q', '-F', '-t', 'ext4', '-b', '1024', image, '32M')
     # Ask libext2fs for an independent, nearly full external index. Fill
     # the leading hole to lower the first key and split inside the tree.
@@ -136,8 +135,7 @@ def existing_tree(root, exe):
             block = int(run('debugfs', '-R', f'bmap /report {2880+2*i}', image))
             f.seek(block*1024)
             assert f.read(1024) == b'A'*1024
-    run(exe, image, 'modern-split-check')
-    fsck(image)
+    check_truncate(exe, image)
     print('ext4 libext2fs depth-two tree: lower first key, split index and reclaim PASS')
 
 
@@ -145,18 +143,23 @@ def indexed_directory(root, exe):
     image = root/'ext4-index'
     payload = root/'ext4-payload'
     payload.write_bytes(b'old')
+    replacement = root/'ext4-replacement'
+    replacement.write_bytes(b'new')
     run('mke2fs', '-q', '-F', '-t', 'ext4', '-b', '1024', image, '32M')
     # Four 252-byte records leave only four bytes of slack. Twenty new
     # names force leaf splits, promotion, and an internal index split.
     names = [f'{i:04d}'+'a'*239 for i in range(484)]
-    edit(image, f'write {payload} /report\nwrite {payload} /temp\n' +
+    edit(image, f'write {payload} /report\nwrite {replacement} /temp\n' +
          ''.join(f'write {payload} /{name}\n' for name in names))
     run('e2fsck', '-fyD', image)
     assert b'Indirect levels: 0' in run('debugfs', '-R', 'htree_dump /', image)
     run(exe, image, 'modern-groups')
     fsck(image)
+    assert run('debugfs', '-R', 'cat /report', image) == b'old'
+    assert run('debugfs', '-R', 'cat /temp', image) == b'new'
     run(exe, image, 'modern-replace')
-    run(exe, image, 'modern-recover')
+    assert run(exe, image, 'modern-recover-rename').strip() == b'new'
+    assert run('debugfs', '-R', 'cat /report', image) == b'new'
     dump = run('debugfs', '-R', 'htree_dump /', image)
     assert b'Indirect levels: 1' in dump and b'Number of entries (count): 2\n' in dump
     assert run('debugfs', '-R', 'cat /'+names[300], image) == b'old'

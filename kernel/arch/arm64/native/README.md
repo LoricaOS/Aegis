@@ -1,23 +1,97 @@
-# Native (non-Limine, non-UEFI) RPi5 boot
+# Native Raspberry Pi 5 boot
 
-This directory holds Aegis's from-scratch boot path for stock, unmodified
-Raspberry Pi 5 firmware — no Limine, no UEFI, no U-Boot. Entry is
-`boot_probe.S` (image-header parsing → EL2→EL1 drop → page tables/MMU →
-jump into C), landing in `native_entry.c`'s `kernel_main_native()`.
+Stock Pi 5 firmware loads the kernel image. `boot_probe.S` enters EL1,
+enables the MMU and calls `kernel_main_native()` in `native_entry.c`.
+The native and Limine paths then use `kernel_main_arm64()` in
+[`../main.c`](../main.c). Both builds use the source list and Kconfig
+filters in [`tools/arm64.mk`](../../../../tools/arm64.mk).
 
-**Status: working through PCIe/NVMe enumeration.** Phase A (native boot to a
-clean "no init found" panic on stock Pi 5 EEPROM firmware) works. Phase B
-(real NVMe storage via a from-scratch Broadcom PCIe root-complex driver,
-`pcie_brcmstb.c`) reached a milestone on 2026-07-17: the PCIe link trains and
-the NVMe SSD enumerates on real hardware:
+## Build and stage the kernel
 
+Run these commands from the repository root with GNU Make, Python 3,
+the AArch64 GNU toolchain and the same Kconfig setup as the main build.
+
+```sh
+make -f Makefile.pi5native kernel
+make -f Makefile.pi5native sdcard
 ```
-[PCIE-BRCM] OK: link up @ phys 0x1000110000
-[PCIE-BRCM] found 14e4:2712 class=6 at bus 0 dev 0    (the root complex)
-[PCIE-BRCM] found 15b7:5041 class=1 at bus 1 dev 0    (the NVMe SSD)
+
+The first command creates `build/pi5native/pi5-kernel.img`. The second
+stages `kernel_2712.img` and `config.txt` in `build/pi5native/sdcard/`.
+It leaves the SD card untouched. For a bare-metal cross toolchain, pass
+`CC=aarch64-elf-gcc LD=aarch64-elf-ld NM=aarch64-elf-nm OBJCOPY=aarch64-elf-objcopy`
+to either command. Use `BUILD=build/pi5-debug` to keep a separate image.
+
+Copy the staged files and a matching `bcm2712-rpi-5-b.dtb` to the FAT32
+boot partition. Keep `pciex4_reset=0` so the firmware leaves the RP1 link
+up. With only the kernel and device tree, expect the **no init found**
+panic. Read boot messages on the debug UART at 115200 8N1.
+
+For a full boot, provide an AArch64 ext2 image containing `/bin/vigil`
+as `rootfs.ext2` alongside the kernel. Use `CONFIG_FS_EXT2=y` and add
+this line to the boot partition's `config.txt` after staging.
+
+```ini
+initramfs rootfs.ext2 followkernel
 ```
 
-## The multi-session "PCIe wall" was never a PCIe bug
+The firmware records the image range in the device tree. Aegis exposes
+the image as `ramdisk0` and mounts it as root. The native command line
+defaults to `boot=graphical`.
+
+## Optional NVMe and diagnostics
+
+**The default boot skips the external PCIe slot because NVMe initialization
+can hang.** RP1 on pcie2 remains available for the fan, Ethernet and USB.
+To try the external slot, keep `dtparam=pciex1` in `config.txt`, use
+`CONFIG_NVME=y`, and build with the storage option.
+
+```sh
+make -f Makefile.pi5native sdcard NATIVE_STORAGE=1
+```
+
+This probes pcie1, configures DMA for the Broadcom controller and calls
+the shared NVMe driver. Success registers `nvme0`. Boot continues with
+the usual root selection and no automatic watchdog. NVMe is not a root
+candidate. A firmware module takes priority, followed by virtio-blk when
+there is no module. Repeat the same build options when staging an image.
+Omitting them rebuilds the default kernel.
+
+For serial diagnostics, use `NATIVE_TEST_STOP=N`. The kernel prints a
+marker and waits at the selected stage. For example, to inspect PCIe
+enumeration with verbose driver output, run
+
+```sh
+make -f Makefile.pi5native sdcard NATIVE_TEST_STOP=6 EXTRA_CFLAGS=-DAEGIS_DEBUG
+```
+
+| N | Last step before waiting |
+| --- | --- |
+| 1 | Device tree and memory region discovery |
+| 2 | Physical memory initialization and region dump |
+| 3 | Virtual memory initialization and UART remapping |
+| 4 | Kernel VA allocator, late PMM and user access self-test |
+| 5 | GIC and timer initialization |
+| 6 | Broadcom pcie1 probe, before NVMe driver initialization |
+| 7 | NVMe probe, LBA 0 and 1 reads, and GPT scan if a disk was found |
+
+Stage 7 implies `NATIVE_STORAGE=1`. Legacy values above 7 continue to
+boot with storage enabled unless explicitly set to `NATIVE_STORAGE=0`.
+These legacy boots disarm the watchdog before starting init. For a
+normal storage-enabled boot, use `NATIVE_STORAGE=1` alone.
+
+Diagnostic stops arm the watchdog after virtual memory initialization,
+so stops 1 and 2 wait indefinitely. A stalled board after that point
+resets in about 16 seconds. During a running boot, timer ticks refresh
+the watchdog for about three minutes. `NATIVE_WATCHDOG=1` enables this
+reset loop separately. `NATIVE_KVATEST=1` runs the allocator self-test.
+Reserve `NATIVE_REPRO=1` for a test root filesystem because it starts
+`/bin/sh` as init, injects commands and enables the watchdog.
+
+## Earlier PCIe investigation
+
+The external PCIe link trained and an NVMe SSD enumerated on a real
+Pi 5 on 2026-07-17. That milestone established discovery only.
 
 For a long stretch this looked like a Broadcom PCIe bring-up problem: every
 MMIO register read (rescal STATUS, RC vendor/device ID, MISC_CTRL, …) came
@@ -35,9 +109,9 @@ cached translation — a bit-perfect-correct PTE still returned garbage. The
 native RPi5 path was simply the first code in the tree to heavily use
 `kva_map_mmio()`, so the latent bug surfaced here first. Fixed in commit
 `d88ba23` with the full `STR → DSB ISHST → TLBI VAAE1IS → DSB ISH → ISB`
-sequence. See [[rpi5-pcie-driver-research]] for the full story.
+sequence.
 
-## Known-open secondary issue (not blocking)
+## Open GIC readback issue
 
 `GICD_IIDR` at phys `0x7fff9008` reads `0xffffffff` (real-Linux devmem:
 `0xEB010042`), through both `arch_dmap` and `kva_map_mmio`, even though the
@@ -47,32 +121,3 @@ alias because the DTB `memory` node doesn't strictly exclude MMIO holes.
 Fix would be to build the cacheable-RAM map from DRAM banks only and treat
 all `0x10_xxxx_xxxx` SoC/AXI ranges as Device. Does not currently block
 anything.
-
-## Next feature step
-
-Wire up the existing NVMe block driver (from the x86 port) on top of the
-now-working PCIe RC to actually read/write the disk.
-
-## Files
-
-- `Makefile.pi5native` (repo root) — `make -f Makefile.pi5native kernel`
-  builds `build/pi5native/pi5-kernel.img`; `NATIVE_TEST_STOP=N` gates
-  bring-up at stage N for one-subsystem-per-flash bisection (see the
-  Makefile's own header comment for what each stage means).
-- `boot_probe.S` / `linker-pi5-native.ld` — the entry stub + linker script.
-- `native_entry.c` — `kernel_main_native()`, this path's thin wrapper
-  around the shared `kernel_main_arm64()` in `../main.c`.
-- `pcie_brcmstb.c` — the Broadcom PCIe root-complex driver. Still carries
-  temporary `[PCIE-BRCM]` diagnostics + a `vmm_debug_raw_kernel_pte()`
-  helper (in `../vmm.c`) from the bring-up investigation, pending a cleanup
-  pass.
-
-None of this is referenced by the default `make`/`make iso`/`make dist`
-targets, so it cannot regress the shipped x86-64/Limine-arm64 build.
-
-To rebuild and test on real hardware exactly as this session did:
-`make -f Makefile.pi5native kernel NATIVE_TEST_STOP=6`, flash
-`build/pi5native/pi5-kernel.img` as `kernel_2712.img` on the boot partition
-alongside `config.txt` (`dtparam=pciex1` is required for pcie1 to be
-enabled), boot, and read the `[PCIE-BRCM]` diagnostic lines over serial
-(115200 8N1, `/dev/ttyACM0` via the Pi 5's USB-C debug port).

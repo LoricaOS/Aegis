@@ -6,6 +6,7 @@
 
 /* PIT-tick-driven timer waitq; see waitq.h for usage. */
 waitq_t g_timer_waitq = WAITQ_INIT;
+waitq_t g_realtime_waitq = WAITQ_INIT;
 
 void
 waitq_add(waitq_t *wq, waitq_entry_t *e)

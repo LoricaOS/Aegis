@@ -10,7 +10,6 @@
 #include "spinlock.h"
 #include "signal.h"
 #include "../sched/wait_event.h"
-#include "../fs/fd_resolve.h"
 #include "../include/aegis_errno.h"
 #include <stdint.h>
 
@@ -48,12 +47,19 @@ static void _strcpy(char *dst, const char *src, uint32_t max)
 
 static uint16_t ring_used(unix_sock_t *s)
 {
+    /* Separate record indices disambiguate a full from an empty ring. */
+    if (s->seqpacket) return (uint16_t)(s->ring_head - s->ring_tail);
     return (uint16_t)((s->ring_head - s->ring_tail) & (UNIX_BUF_SIZE - 1));
 }
 
 static uint16_t ring_free(unix_sock_t *s)
 {
-    return (uint16_t)(UNIX_BUF_SIZE - 1 - ring_used(s));
+    return (uint16_t)(UNIX_BUF_SIZE - !s->seqpacket - ring_used(s));
+}
+
+static int record_space(unix_sock_t *s)
+{
+    return (uint8_t)(s->record_head - s->record_tail) < UNIX_RECORD_SLOTS;
 }
 
 /* ── Name table ────────────────────────────────────────────────────────── */
@@ -142,30 +148,49 @@ static uint32_t name_lookup(const char *path)
 
 #include "uaccess.h"
 
+/* One VFS operation must transfer exactly one record. Keep this larger
+ * bounce buffer off the common stream read/write stack. */
+__attribute__((noinline))
+static int unix_vfs_record_io(uint32_t id, void *buf, uint64_t len, int writing)
+{
+    uint8_t data[UNIX_BUF_SIZE];
+    if (writing) {
+        if (len > sizeof(data)) return -EMSGSIZE;
+        if (len && copy_from_user(data, buf, len)) return -EFAULT;
+        return unix_sock_write(id, data, (uint32_t)len, 0);
+    }
+    uint32_t want = len < sizeof(data) ? (uint32_t)len : sizeof(data);
+    int n = unix_sock_read(id, data, want, 0);
+    if (n > 0 && copy_to_user(buf, data, (uint32_t)n)) return -EFAULT;
+    return n;
+}
+
 static int unix_vfs_read(void *priv, void *buf, uint64_t off, uint64_t len)
 {
     (void)off;
     uint32_t id = (uint32_t)(uintptr_t)priv;
+    unix_sock_t *us = unix_sock_get(id);
+    if (us && us->seqpacket) return unix_vfs_record_io(id, buf, len, 0);
     uint8_t kbuf[1024];
-    uint32_t want = (uint32_t)len;
-    if (want > 1024) want = 1024;
+    uint32_t want = len < sizeof(kbuf) ? (uint32_t)len : sizeof(kbuf);
     int n = unix_sock_read(id, kbuf, want, 0);  /* read() honors us->nonblocking */
-    if (n > 0)
-        copy_to_user(buf, kbuf, (uint32_t)n);
+    if (n > 0 && copy_to_user(buf, kbuf, (uint32_t)n))
+        return -EFAULT;
     return n;
 }
 
 static int unix_vfs_write(void *priv, const void *buf, uint64_t len)
 {
     uint32_t id = (uint32_t)(uintptr_t)priv;
+    unix_sock_t *us = unix_sock_get(id);
+    if (us && us->seqpacket) return unix_vfs_record_io(id, (void *)buf, len, 1);
     uint8_t kbuf[1024];
-    uint32_t want = (uint32_t)len;
-    if (want > 1024) want = 1024;
+    uint32_t want = len < sizeof(kbuf) ? (uint32_t)len : sizeof(kbuf);
     /* Never write an unfilled kbuf into the peer's ring — that is a straight
      * kernel-stack disclosure to the process on the other end. */
     if (copy_from_user(kbuf, buf, want) != 0)
         return -EFAULT;
-    return unix_sock_write(id, kbuf, want);
+    return unix_sock_write(id, kbuf, want, 0);
 }
 
 static void unix_vfs_close(void *priv)
@@ -216,7 +241,8 @@ static uint16_t unix_vfs_poll(void *priv)
     case UNIX_CONNECTED: {
         uint32_t peer_id = us->peer_id;
         unix_sock_t *peer = (peer_id != UNIX_NONE) ? unix_sock_get(peer_id) : (void *)0;
-        if (peer && peer->ring_head != peer->ring_tail)
+        if (peer && (us->seqpacket ? peer->record_head != peer->record_tail
+                                   : peer->ring_head != peer->ring_tail))
             events |= 1;  /* POLLIN: data in peer's tx ring */
         /* POLLOUT iff our tx ring has free space. The old test
          * `(uint16_t)(head - tail) < UNIX_BUF_SIZE` was always true: the
@@ -225,7 +251,8 @@ static uint16_t unix_vfs_poll(void *priv)
          * reported POLLOUT — a poller waiting to write spun on a false
          * "writable" or, worse, raced an EAGAIN after select said go.
          * Use ring_free() so a full ring correctly clears POLLOUT. */
-        if (peer && peer->state != UNIX_CLOSED && ring_free(us) > 0)
+        if (peer && peer->state != UNIX_CLOSED && ring_free(us) > 0 &&
+            (!us->seqpacket || record_space(us)))
             events |= 4;  /* POLLOUT: space in our tx ring */
         if (!peer || peer->state == UNIX_CLOSED)
             events |= 16; /* POLLHUP: peer disconnected */
@@ -346,7 +373,7 @@ int unix_sock_pair(uint32_t *a, uint32_t *b)
  * CPUs pile up on unix_lock. Same reason the ring kva_free_pages are deferred
  * past the unlock below. Callers detach the staging area under the lock and
  * pass the captured copy here. */
-static void unix_close_staged(const unix_passed_fd_t *staged, uint8_t n)
+void unix_close_staged(const unix_passed_fd_t *staged, uint8_t n)
 {
     for (uint8_t i = 0; i < n; i++)
         if (staged[i].file.ops && staged[i].file.ops->close)
@@ -677,13 +704,14 @@ static int unix_read_ready(uint32_t peer)
     unix_sock_t *p = (peer != UNIX_NONE && peer < UNIX_SOCK_MAX)
                      ? &s_unix[peer] : (void *)0;
     return !p || !p->in_use || !p->ring ||
-           p->state == UNIX_CLOSED || ring_used(p) > 0;
+           p->state == UNIX_CLOSED || ring_used(p) > 0 ||
+           (p->seqpacket && p->record_head != p->record_tail);
 }
 
 static int unix_sock_read_impl(uint32_t id, void *buf, uint32_t len, int force_nb,
-                               int wait_only)
+                               int wait_only, unix_record_recv_t *record)
 {
-    if (len == 0 && !wait_only) return 0;
+    if (len == 0 && !wait_only && !record) return 0;
     irqflags_t fl = spin_lock_irqsave(&unix_lock);
     unix_sock_t *us = unix_sock_get(id);
     if (!us || us->state != UNIX_CONNECTED) {
@@ -725,11 +753,32 @@ static int unix_sock_read_impl(uint32_t id, void *buf, uint32_t len, int force_n
         }
 
         uint16_t avail = ring_used(p);
-        if (avail > 0) {
+        if (avail > 0 || (p->seqpacket && p->record_head != p->record_tail)) {
             if (wait_only) {
                 spin_unlock_irqrestore(&unix_lock, fl);
                 unix_sock_free(id);
                 return 1;
+            }
+            if (p->seqpacket) {
+                if (!record || p->record_head == p->record_tail) {
+                    spin_unlock_irqrestore(&unix_lock, fl);
+                    unix_sock_free(id);
+                    return -EINVAL;
+                }
+                unix_record_t r = p->records[p->record_tail % UNIX_RECORD_SLOTS];
+                if (r.length > avail || r.rights > us->passed_fd_count) {
+                    spin_unlock_irqrestore(&unix_lock, fl);
+                    unix_sock_free(id);
+                    return -EIO;
+                }
+                record->record = r;
+                for (unsigned i = 0; i < r.rights; i++) record->fds[i] = us->passed_fds[i];
+                us->passed_fd_count -= r.rights;
+                if (r.rights)
+                    for (unsigned i = 0; i < us->passed_fd_count; i++)
+                        us->passed_fds[i] = us->passed_fds[i + r.rights];
+                p->record_tail++;
+                avail = r.length;
             }
             if (len > avail) len = avail;
             uint8_t *dst = (uint8_t *)buf;
@@ -739,10 +788,11 @@ static int unix_sock_read_impl(uint32_t id, void *buf, uint32_t len, int force_n
             uint32_t toff  = p->ring_tail & (UNIX_BUF_SIZE - 1);
             uint32_t first = UNIX_BUF_SIZE - toff;
             if (first > len) first = len;
-            __builtin_memcpy(dst, &p->ring[toff], first);
+            if (first) __builtin_memcpy(dst, &p->ring[toff], first);
             if (first < len)
                 __builtin_memcpy(dst + first, &p->ring[0], len - first);
-            p->ring_tail += len;
+            /* A short seqpacket read discards the rest of this record. */
+            p->ring_tail += p->seqpacket ? avail : len;
             /* Draining the peer's tx ring frees space in it, so the peer
              * becomes writable (POLLOUT). Wake a peer blocked in write() AND
              * any peer poll()/epoll_wait() waiting for POLLOUT — both live on
@@ -800,12 +850,26 @@ static int unix_sock_read_impl(uint32_t id, void *buf, uint32_t len, int force_n
 
 int unix_sock_read(uint32_t id, void *buf, uint32_t len, int force_nb)
 {
-    return unix_sock_read_impl(id, buf, len, force_nb, 0);
+    unix_sock_t *us = unix_sock_get(id);
+    if (us && us->seqpacket) {
+        unix_record_recv_t record;
+        int n = unix_sock_recv_record(id, buf, len, force_nb, &record);
+        unix_close_staged(record.fds, record.record.rights);
+        return n;
+    }
+    return unix_sock_read_impl(id, buf, len, force_nb, 0, NULL);
+}
+
+int unix_sock_recv_record(uint32_t id, void *buf, uint32_t len, int force_nb,
+                          unix_record_recv_t *out)
+{
+    out->record = (unix_record_t){0};
+    return unix_sock_read_impl(id, buf, len, force_nb, 0, out);
 }
 
 int unix_sock_wait_recv(uint32_t id, int force_nb)
 {
-    return unix_sock_read_impl(id, NULL, 0, force_nb, 1);
+    return unix_sock_read_impl(id, NULL, 0, force_nb, 1, NULL);
 }
 
 /* ── Write (to own tx_ring, peer reads from it) ────────────────────────── */
@@ -814,7 +878,7 @@ int unix_sock_wait_recv(uint32_t id, int force_nb)
  * true once our tx ring has free space, or the peer/connection is gone (EPIPE).
  * Stale reads only cost one extra loop; the authoritative re-check runs under
  * unix_lock at the top of the write loop. */
-static int unix_write_ready(uint32_t id, uint32_t peer)
+static int unix_write_ready(uint32_t id, uint32_t peer, uint32_t len, uint8_t count)
 {
     unix_sock_t *us = (id < UNIX_SOCK_MAX) ? &s_unix[id] : (void *)0;
     if (!us || !us->in_use || us->state != UNIX_CONNECTED || !us->ring)
@@ -823,12 +887,17 @@ static int unix_write_ready(uint32_t id, uint32_t peer)
                      ? &s_unix[peer] : (void *)0;
     if (!p || !p->in_use || p->state == UNIX_CLOSED)
         return 1;  /* peer gone/closed → unblock, loop returns EPIPE */
+    if (us->seqpacket)
+        return record_space(us) && ring_free(us) >= len &&
+               p->passed_fd_count + count <= UNIX_PASSED_FD_MAX;
     return ring_free(us) > 0;
 }
 
-int unix_sock_write(uint32_t id, const void *buf, uint32_t len)
+static int unix_stage_locked(uint32_t peer_id, unix_passed_fd_t *fds, uint8_t count);
+
+static int unix_write_impl(uint32_t id, const void *buf, uint32_t len, int force_nb,
+                           unix_passed_fd_t *fds, uint8_t count)
 {
-    if (len == 0) return 0;
     irqflags_t fl = spin_lock_irqsave(&unix_lock);
     unix_sock_t *us = unix_sock_get(id);
     if (!us || us->state != UNIX_CONNECTED || !us->ring) {
@@ -836,6 +905,14 @@ int unix_sock_write(uint32_t id, const void *buf, uint32_t len)
         return -EPIPE;
     }
 
+    if (us->seqpacket && (len > UNIX_BUF_SIZE || count > UNIX_PASSED_FD_MAX)) {
+        spin_unlock_irqrestore(&unix_lock, fl);
+        return -EMSGSIZE;
+    }
+    if (!us->seqpacket && count) {
+        spin_unlock_irqrestore(&unix_lock, fl);
+        return -EINVAL;
+    }
     uint32_t peer = us->peer_id;
     if (peer == UNIX_NONE) {
         spin_unlock_irqrestore(&unix_lock, fl);
@@ -845,7 +922,7 @@ int unix_sock_write(uint32_t id, const void *buf, uint32_t len)
     uint32_t written = 0;
     const uint8_t *src = (const uint8_t *)buf;
 
-    while (written < len) {
+    while (written < len || us->seqpacket) {
         /* Writing to a closed (lingering) peer is EPIPE — nobody will
          * ever drain our ring. */
         unix_sock_t *p = unix_sock_get(peer);
@@ -855,7 +932,19 @@ int unix_sock_write(uint32_t id, const void *buf, uint32_t len)
         }
 
         uint16_t space = ring_free(us);
-        if (space > 0) {
+        if (us->seqpacket ? (record_space(us) && space >= len &&
+                             p->passed_fd_count + count <= UNIX_PASSED_FD_MAX)
+                          : space > 0) {
+            if (us->seqpacket) {
+                /* No partial record or split publication of rights. */
+                int rc = unix_stage_locked(peer, fds, count);
+                if (rc < 0) {
+                    spin_unlock_irqrestore(&unix_lock, fl);
+                    return rc;
+                }
+                us->records[us->record_head++ % UNIX_RECORD_SLOTS] =
+                    (unix_record_t){ (uint16_t)len, count };
+            }
             uint32_t chunk = len - written;
             if (chunk > space) chunk = space;
             trace_emit(TRACE_UNIX_SEND, chunk, us->ring_head, us->ring_tail);
@@ -864,7 +953,7 @@ int unix_sock_write(uint32_t id, const void *buf, uint32_t len)
             uint32_t hoff  = us->ring_head & (UNIX_BUF_SIZE - 1);
             uint32_t first = UNIX_BUF_SIZE - hoff;
             if (first > chunk) first = chunk;
-            __builtin_memcpy(&us->ring[hoff], src + written, first);
+            if (first) __builtin_memcpy(&us->ring[hoff], src + written, first);
             if (first < chunk)
                 __builtin_memcpy(&us->ring[0], src + written + first, chunk - first);
             us->ring_head += chunk;
@@ -895,7 +984,7 @@ int unix_sock_write(uint32_t id, const void *buf, uint32_t len)
         }
 
         /* Ring full — block */
-        if (us->nonblocking) break;
+        if (force_nb || us->nonblocking) break;
         /* Block on OUR poll_waiters until a reader drains space (the peer's
          * read path wakes us via this queue) or the peer closes.  Drop
          * unix_lock first (unix_lock < sched_lock); wait_event registers BEFORE
@@ -907,7 +996,7 @@ int unix_sock_write(uint32_t id, const void *buf, uint32_t len)
         spin_unlock_irqrestore(&unix_lock, fl);
         int rc;
         wait_event_interruptible(&s_unix[id].poll_waiters,
-            unix_write_ready(id, peer), rc);
+            unix_write_ready(id, peer, len, count), rc);
         if (rc == BLOCK_EINTR)
             return written > 0 ? (int)written : -EINTR;
         fl = spin_lock_irqsave(&unix_lock);
@@ -920,7 +1009,22 @@ int unix_sock_write(uint32_t id, const void *buf, uint32_t len)
     }
 
     spin_unlock_irqrestore(&unix_lock, fl);
-    return (int)written;
+    return written > 0 ? (int)written : -EAGAIN;
+}
+
+int unix_sock_write(uint32_t id, const void *buf, uint32_t len, int force_nb)
+{
+    unix_sock_t *us = unix_sock_get(id);
+    if (!len && (!us || !us->seqpacket)) return 0;
+    return unix_write_impl(id, buf, len, force_nb, NULL, 0);
+}
+
+int unix_sock_send_record(uint32_t id, const void *buf, uint32_t len, int force_nb,
+                          unix_passed_fd_t *fds, uint8_t count)
+{
+    unix_sock_t *us = unix_sock_get(id);
+    if (!us || !us->seqpacket) return -EINVAL;
+    return unix_write_impl(id, buf, len, force_nb, fds, count);
 }
 
 /* ── Peer credentials ──────────────────────────────────────────────────── */
@@ -977,28 +1081,36 @@ static int unix_reaches_locked(uint32_t start, uint32_t target)
     return 0;
 }
 
-int unix_sock_stage_fds(uint32_t peer_id, unix_passed_fd_t *fds, uint8_t count)
+static int unix_stage_locked(uint32_t peer_id, unix_passed_fd_t *fds, uint8_t count)
 {
-    irqflags_t fl = spin_lock_irqsave(&unix_lock);
     unix_sock_t *p = unix_sock_get(peer_id);
     if (!p || p->state == UNIX_CLOSED || refcount_read(&p->refcount) == 0) {
-        spin_unlock_irqrestore(&unix_lock, fl);
         return p ? -32 : -9;  /* EPIPE (lingering peer) or EBADF */
     }
     if (p->passed_fd_count + count > UNIX_PASSED_FD_MAX) {
-        spin_unlock_irqrestore(&unix_lock, fl);
         return -105;  /* ENOBUFS */
     }
     for (uint8_t i = 0; i < count; i++) {
         vfs_file_t *f = &fds[i].file;
         if (f->ops == &g_unix_sock_ops &&
             unix_reaches_locked((uint32_t)(uintptr_t)f->priv, peer_id)) {
-            spin_unlock_irqrestore(&unix_lock, fl);
             return -ELOOP;
         }
     }
     for (uint8_t i = 0; i < count; i++)
         p->passed_fds[p->passed_fd_count++] = fds[i];
+    return 0;
+}
+
+int unix_sock_stage_fds(uint32_t peer_id, unix_passed_fd_t *fds, uint8_t count)
+{
+    irqflags_t fl = spin_lock_irqsave(&unix_lock);
+    unix_sock_t *p = unix_sock_get(peer_id);
+    int rc = p && p->seqpacket ? -EINVAL : unix_stage_locked(peer_id, fds, count);
+    if (rc < 0) {
+        spin_unlock_irqrestore(&unix_lock, fl);
+        return rc;
+    }
     refcount_inc(&p->refcount); /* keep the waitq alive until after wake */
     spin_unlock_irqrestore(&unix_lock, fl);
     waitq_wake_all(&p->poll_waiters);
@@ -1018,7 +1130,7 @@ int unix_sock_recv_fds(uint32_t id, int max_fds,
 
     irqflags_t fl = spin_lock_irqsave(&unix_lock);
     unix_sock_t *us = unix_sock_get(id);
-    if (!us || us->passed_fd_count == 0) {
+    if (!us || us->seqpacket || us->passed_fd_count == 0) {
         spin_unlock_irqrestore(&unix_lock, fl);
         return deliver(NULL, 0, 0, arg);
     }
@@ -1026,14 +1138,19 @@ int unix_sock_recv_fds(uint32_t id, int max_fds,
         take[ntake++] = us->passed_fds[i];
     us->passed_fd_count = 0;
     spin_unlock_irqrestore(&unix_lock, fl);
+    return unix_deliver_fds(take, ntake, max_fds, 0, deliver, arg);
+}
 
+int unix_deliver_fds(unix_passed_fd_t *take, uint8_t ntake, int max_fds, int cloexec,
+                     int (*deliver)(const int *, int, int, void *), void *arg)
+{
     aegis_process_t *proc = current_proc();
     int installed = 0;
     int fd_out[UNIX_PASSED_FD_MAX];
 
     irqflags_t ffl = spin_lock_irqsave(&proc->fd_table->lock);
     for (int f = 0; f < PROC_MAX_FDS && installed < max_fds && installed < ntake; f++) {
-        if (!proc->fd_table->fds[f].ops)
+        if (fd_slot_free_locked(proc->fd_table, f))
             fd_out[installed++] = f;
     }
     spin_unlock_irqrestore(&proc->fd_table->lock, ffl);
@@ -1044,7 +1161,7 @@ int unix_sock_recv_fds(uint32_t id, int max_fds,
         /* Validate ALL slots before publishing ANY. A failed optimistic
          * reservation must neither partially publish nor close a sibling's fd. */
         for (int i = 0; i < installed; i++) {
-            if (proc->fd_table->fds[fd_out[i]].ops) {
+            if (!fd_slot_free_locked(proc->fd_table, fd_out[i])) {
                 rc = -EAGAIN;
                 break;
             }
@@ -1055,6 +1172,7 @@ int unix_sock_recv_fds(uint32_t id, int max_fds,
                 incoming.offset = 0;
                 /* Preserve status flags, not the sender's FD_CLOEXEC. */
                 incoming.flags &= ~VFS_FD_CLOEXEC;
+                if (cloexec) incoming.flags |= VFS_FD_CLOEXEC;
                 proc->fd_table->fds[fd_out[i]] = incoming;
             }
         }
@@ -1080,27 +1198,18 @@ int unix_sock_open_fd(uint32_t sock_id, void *proc_ptr, uint32_t flags)
         .flags = VFS_O_RDWR | flags,
         .kflags = 0,
     };
-    irqflags_t fl = spin_lock_irqsave(&proc->fd_table->lock);
-    for (int i = 0; i < PROC_MAX_FDS; i++) {
-        if (!proc->fd_table->fds[i].ops) {
-            proc->fd_table->fds[i] = file;
-            spin_unlock_irqrestore(&proc->fd_table->lock, fl);
-            return i;
-        }
-    }
-    spin_unlock_irqrestore(&proc->fd_table->lock, fl);
-    return -1;
+    return fd_table_install(proc->fd_table, &file);
 }
 
 int
-unix_sock_open_pair_fds(uint32_t sid0, uint32_t sid1, void *proc_ptr,
+unix_sock_open_pair_fds(uint32_t sid0, uint32_t sid1, void *proc_ptr, uint32_t flags,
                         int *fd0_out, int *fd1_out)
 {
     aegis_process_t *proc = (aegis_process_t *)proc_ptr;
     irqflags_t fl = spin_lock_irqsave(&proc->fd_table->lock);
     int fd0 = -1, fd1 = -1;
     for (int fd = 0; fd < PROC_MAX_FDS; fd++) {
-        if (proc->fd_table->fds[fd].ops) continue;
+        if (!fd_slot_free_locked(proc->fd_table, fd)) continue;
         if (fd0 < 0) fd0 = fd;
         else { fd1 = fd; break; }
     }
@@ -1112,7 +1221,7 @@ unix_sock_open_pair_fds(uint32_t sid0, uint32_t sid1, void *proc_ptr,
         .ops = &g_unix_sock_ops,
         .offset = 0,
         .size = 0,
-        .flags = VFS_O_RDWR,
+        .flags = VFS_O_RDWR | flags,
         .kflags = 0,
     };
     file.priv = (void *)(uintptr_t)sid0;
@@ -1123,12 +1232,6 @@ unix_sock_open_pair_fds(uint32_t sid0, uint32_t sid1, void *proc_ptr,
     *fd0_out = fd0;
     *fd1_out = fd1;
     return 0;
-}
-
-uint32_t unix_sock_id_from_fd(int fd, void *proc_ptr)
-{
-    vfs_file_t *f = fd_resolve((aegis_process_t *)proc_ptr, fd, &g_unix_sock_ops);
-    return f ? (uint32_t)(uintptr_t)f->priv : UNIX_NONE;
 }
 
 uint32_t unix_sock_id_from_file(const vfs_file_t *file)

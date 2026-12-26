@@ -1,6 +1,6 @@
 # nano — the leanest bootable x86_64 kernel. Serial console only: no networking,
 # no block storage (NVMe/AHCI/PVSCSI), no USB, no framebuffer, no VirtIO, no
-# Hyper-V, no audio, no trace ring, no boot self-tests. Boots from initrd to the
+# Hyper-V, no audio, no trace ring, no boot self-tests. Boots directly to the
 # no-init smoke panic. The closest x86 proxy to an embedded target — everything
 # optional is off, and the security core is (as always) not optional.
 CONFIG_MMU=y
@@ -16,7 +16,7 @@ CONFIG_MMU=y
 # CONFIG_VMWARE is not set
 # CONFIG_PVPANIC is not set
 # CONFIG_KERNEL_TESTS is not set
-# no disk fs — initrd (RO) + tmpfs only (nullfs backend)
+# no disk root (nullfs backend)
 # CONFIG_FS_EXT2 is not set
 # arenas sized hard (a hair above pico2, still comfortable on a PC)
 CONFIG_MAX_CPUS=4

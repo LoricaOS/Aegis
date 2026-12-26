@@ -80,6 +80,7 @@ unsigned long arch_irq_save(void)
 void arch_irq_restore(unsigned long old) { irq_disabled = old; }
 void arch_disable_irq(void) { irq_disabled = 1; }
 void arch_pause(void) { sched_yield(); }
+void tlb_poll_incoming(void) { /* no virtual memory shootdowns on the host */ }
 void arch_halt(void)
 {
     assert(expect_halt && irq_disabled);
@@ -115,7 +116,7 @@ void *kva_alloc_pages(uint64_t pages)
 }
 
 static void
-setup(uint32_t width, uint32_t height, uint32_t pitch, int no_shadow)
+setup_mode(uint32_t width, uint32_t height, uint32_t pitch, int no_shadow, int sunrise)
 {
     teardown();
     /* Production init is boot-only. Reset the TU explicitly between simulated
@@ -132,7 +133,13 @@ setup(uint32_t width, uint32_t height, uint32_t pitch, int no_shadow)
     mock_shadow_failure = no_shadow;
     mock_map_calls = mock_alloc_calls = 0;
     mock_info = (arch_fb_info_t){0xE0000000u, pitch, width, height, 32, 1};
-    fb_init();
+    fb_init(sunrise);
+}
+
+static void
+setup(uint32_t width, uint32_t height, uint32_t pitch, int no_shadow)
+{
+    setup_mode(width,height,pitch,no_shadow,0);
 }
 
 static void
@@ -170,6 +177,34 @@ text_margins(void)
                 if (s_shadow)
                     assert(s_shadow[y * s_pitch_px + x] == 0);
             }
+}
+
+static void
+font_cases(void)
+{
+    /* The same 8x16 slashed zero should appear in the console, panic screen
+     * and boot tagline. Splash rendering leaves the background untouched. */
+    static const uint8_t zero[16] = {
+        0x00, 0x00, 0x38, 0x6c, 0xc6, 0xc6, 0xce, 0xd6,
+        0xe6, 0xc6, 0xc6, 0x6c, 0x38, 0x00, 0x00, 0x00,
+    };
+    setup(32, 16, 128, 0);
+    for (uint32_t i = 0; i < s_fb_pixels; i++)
+        s_fb_va[i] = SPLASH_BG;
+    _fb_draw_char(0, 0, '0');
+    _panic_draw_char(8, 0, '0', PANIC_FG);
+    _splash_draw_string(16, 0, "0", FB_FG);
+    _fb_draw_char(0, 3, (char)0xdb); /* CP437 full block, even on signed-char hosts */
+    for (uint32_t y = 0; y < 16; y++)
+        for (uint32_t x = 0; x < 8; x++) {
+            int lit = zero[y] & (0x80u >> x);
+            uint32_t i = y * s_pitch_px + x;
+            assert(s_fb_va[i] == (lit ? FB_FG : FB_BG));
+            assert(s_fb_va[i + 8] == (lit ? PANIC_FG : PANIC_BG));
+            assert(s_fb_va[i + 16] == (lit ? FB_FG : SPLASH_BG));
+            assert(s_fb_va[i + 24] == FB_FG);
+        }
+    invariant();
 }
 
 static void
@@ -396,13 +431,56 @@ takeover_and_panic_cases(void)
     }
 }
 
+static void
+sunrise_cases(void)
+{
+    for (int no_shadow = 0; no_shadow <= 1; no_shadow++) {
+        setup_mode(641,401,648*4,no_shadow,1);
+        uint32_t *pixels = (uint32_t *)hardware.data;
+        /* The disc begins behind the mountains, with dark sky above. */
+        assert(pixels[220*648+443] == 0xfff6d9);
+        assert(pixels[195*648+443] != 0xfff6d9);
+        assert(s_col == 28 && s_row == 16);
+        unsigned prompt = s_row*16*648 + s_col*8;
+        uint32_t sky = pixels[prompt];
+        fb_write_string("Unlock root: ");
+        assert(pixels[prompt] != sky);
+        fb_sunrise(1);
+        assert(pixels[195*648+443] == 0xfff6d9);
+        assert(pixels[0] == 0x0a1033 && !s_cursor_drawn && !s_col && !s_row);
+        for (unsigned i=0; i<401; i++)
+            for (unsigned x=641; x<648; x++) assert(!pixels[i*648+x]);
+        if (!no_shadow) {
+            assert(!memcmp(hardware.data,shadow.data,hardware.bytes));
+            for (int t=0; t<128; t++) fb_sunrise_poll();
+            assert(memcmp(hardware.data,shadow.data,hardware.bytes));
+        }
+        fb_lock_compositor();
+        pixels[0] = 0x123456;
+        fb_sunrise(0);
+        assert(pixels[0] == 0x123456);
+        memset(hardware.data,0,hardware.bytes);
+        for (int t=0; t<256; t++) fb_sunrise_poll();
+        for (size_t i=0; i<hardware.bytes; i++) assert(!hardware.data[i]);
+        invariant();
+        setup_mode(801,803,804*4,no_shadow,1);
+        fb_sunrise(1);
+        invariant(); /* final partial row and column */
+        setup_mode(1,1,4,no_shadow,1);
+        invariant();
+    }
+}
+
 int
 main(void)
 {
     /* Before init must be a safe no-op. */
+    fb_sunrise(1);
     fb_putchar('X');
     fb_write_string("before init");
     fb_heartbeat();
+    sunrise_cases();
+    font_cases();
     control_cases();
     geometry_cases();
     bottom_row_interleaving();

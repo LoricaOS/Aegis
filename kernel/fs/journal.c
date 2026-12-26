@@ -80,7 +80,6 @@ static int write_blocks(ext_journal_t *j, unsigned start)
 {
     const uint32_t *blocks=start ? j->log+start : j->targets;
     unsigned count=start ? j->count+3 : j->count;
-    if (!j->batch) j->batch=kva_alloc_pages(J_BATCH_PAGES);
     unsigned limit=j->batch ? J_BATCH_PAGES*4096/j->bs : 1;
     for (unsigned i=0;i<count;) {
         unsigned n=1;
@@ -621,6 +620,9 @@ int journal_open(ext2_volume_t *v, ext_journal_t **out)
         journal_close(j);
         return rc;
     }
+    /* A failed multi-page KVA allocation may need a TLB shootdown. Try
+     * before taking the volume lock; write_blocks also works without it. */
+    j->batch=kva_alloc_pages(J_BATCH_PAGES);
     /* Enable a native checksum mode on first publication, never on probe. */
     if (!j->v3 && !be(j->super+36)) {
         if (v->checksummed) {
@@ -667,7 +669,7 @@ static int abort_io(ext_journal_t *j)
     /* A cache hit would bypass overlay_io's failure check. Invalidate all
      * entries under the same lock as the failed commit, before any reader
      * can observe the unacknowledged namespace or data. */
-    __builtin_memset(j->v->cache,0,sizeof(j->v->cache));
+    ext2_cache_reset(j->v);
     j->failed=1;
     return -EIO;
 }

@@ -6,56 +6,8 @@
  * libc — raw syscalls, per-arch numbers matching test/init.c. */
 
 #include "../kernel/cap/cap.h"
-
-#ifdef __aarch64__
-static long sys6(long n, long a, long b, long c, long d, long e, long f)
-{
-    register long x8 __asm__("x8") = n;
-    register long x0 __asm__("x0") = a;
-    register long x1 __asm__("x1") = b;
-    register long x2 __asm__("x2") = c;
-    register long x3 __asm__("x3") = d;
-    register long x4 __asm__("x4") = e;
-    register long x5 __asm__("x5") = f;
-    __asm__ volatile("svc #0" : "+r"(x0)
-                     : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5) : "memory");
-    return x0;
-}
-#else
-static long sys6(long n, long a, long b, long c, long d, long e, long f)
-{
-    register long r10 __asm__("r10") = d;
-    register long r8 __asm__("r8") = e;
-    register long r9 __asm__("r9") = f;
-    long ret;
-    __asm__ volatile("syscall" : "=a"(ret)
-                     : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9)
-                     : "rcx", "r11", "memory");
-    return ret;
-}
-#endif
-
-static long sys3(long n, long a, long b, long c) { return sys6(n, a, b, c, 0, 0, 0); }
-
-#define SYS_write        1
-#define SYS_exit         60
-#define SYS_blkdev_list  510   /* gated on CAP_KIND_DISK_ADMIN */
-#define SYS_spawn        514
-#define SYS_cap_query    362
-#ifdef __aarch64__
-#define SYS_openat       56
-#define SYS_close        57
-#define SYS_clone        220
-#define SYS_wait4        260
-#define SYS_execve       221
-#else
-#define SYS_openat       257
-#define SYS_close        3
-#define SYS_clone        56
-#define SYS_wait4        61
-#define SYS_execve       59
-#endif
-#define AT_FDCWD         -100
+#include "startup.h"
+#include "syscalls.h"
 
 static long k_open(const char *p)
 {
@@ -120,26 +72,11 @@ static int policy_table(int confined)
     return seen == wanted;
 }
 
-/* Capture the ABI stack before a C prologue changes SP. */
-#ifdef __aarch64__
-__asm__(".global _start\n_start:\nmov x0, sp\nbl test_main\n1: b 1b\n");
-#else
-__asm__(".global _start\n_start:\nmov %rsp, %rdi\nand $-16, %rsp\ncall test_main\n1: jmp 1b\n");
-#endif
-
 __attribute__((used)) static void test_main(const unsigned long *stack)
 {
-    unsigned long argc = *stack++;
-    if (!argc || argc > 64) finish(46);
-    const char *mode = argc > 1 ? (const char *)stack[1] : "";
-    stack += argc + 1;
-    unsigned envc = 0;
-    while (*stack && envc < 32) { stack++; envc++; }
-    if (*stack) finish(46);
-    stack++;
-    int secure = -1;
-    for (unsigned i = 0; i < 32 && stack[0]; i++, stack += 2)
-        if (stack[0] == 23) secure = (int)stack[1];
+    int secure;
+    if (!static_elf_auxv(stack, &secure)) finish(46);
+    const char *mode = stack[0] > 1 ? (const char *)stack[2] : "";
 
     /* f/F: fresh spawn then same-policy exec are unconfined, ALWAYS secure.
      * m/r/l: masked spawn, same-policy exec and unmasked spawn under a ceiling
@@ -176,33 +113,17 @@ __attribute__((used)) static void test_main(const unsigned long *stack)
     n = 0; while (m[n]) n++;
     sys3(SYS_write, 2, (long)m, n);
 
-    /* Service-tier privilege-laundering guard: this binary ships a policy of
-     * `service DISK_ADMIN` (test rootfs /etc/aegis/caps.d/exectest). DISK_ADMIN
-     * is admin_session-gated, so the kernel must REFUSE to grant it through the
-     * unconditional SERVICE tier — otherwise the tier word forges elevation.
-     * blkdev_list needs DISK_ADMIN: refused (<0) = fix holds → exit 42; granted
-     * (>=0) = the laundering hole is open → exit 43 so the parent FAILs. */
-    long r = sys3(SYS_blkdev_list, 0, 0, 0);
-    if (r >= 0)
-        sys3(SYS_exit, 43, 0, 0);
+    /* Supply a full blkdev_info_t and require the policy error. A bad
+     * argument or a missing syscall must not count as a denial. */
+    unsigned char info[32] = {0};
+    if (sys3(SYS_blkdev_list, (long)info, sizeof(info), 0) != -EPERM)
+        finish(43);
 
-    /* procfs cap gate (audit H10). /proc/stackshot dumps every task's identity
-     * and kernel backtrace to the log, holding sched_lock across kilobytes of
-     * serial output; ungated it was an unprivileged system-wide freeze and a
-     * kernel-address leak. It now needs PROC_READ, which this service-tier
-     * binary does not have (PROC_READ is deliberately not baseline).
-     *
-     * Check a PUBLIC procfs file opens first — otherwise a /proc that isn't
-     * reachable at all would make the denial below pass for the wrong reason. */
+    /* Prove procfs is mounted, then distinguish denial from a missing file. */
     long pub = k_open("/proc/uptime");
-    if (pub < 0)
-        sys3(SYS_exit, 44, 0, 0);          /* procfs broken — gate untestable */
-    sys3(SYS_close, pub, 0, 0);
-
-    long ss = k_open("/proc/stackshot");
-    if (ss >= 0)
-        sys3(SYS_exit, 45, 0, 0);          /* not gated → parent FAILs */
-
-    sys3(SYS_exit, 42, 0, 0);
-    for (;;) { }
+    if (pub < 0 || sys3(SYS_close, pub, 0, 0) != 0)
+        finish(44);
+    if (k_open("/proc/stackshot") != -EPERM)
+        finish(45);
+    finish(42);
 }

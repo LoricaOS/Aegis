@@ -1,20 +1,16 @@
 /*
- * kernel/arch/arm64/main.c — arm64 kernel entry (Limine boot protocol).
+ * kernel/arch/arm64/main.c — shared ARM64 boot sequence.
  *
- * The arm64 twin of kernel/core/main.c (which is x86-only). Reached via
- * entry.S → start.c:arm64_early_entry → limine_boot_entry →
- * kernel_main_limine (here), on the kernel's own boot stack.
- *
- * Bring-up mirrors the x86 order where the subsystems exist; the missing
- * pieces (PCIe/NVMe/virtio/SMP APs) are v1 gaps, not design differences —
- * the rootfs comes from the Limine boot module (ramdisk0 → ext2), which
- * is all `make test-arm64` needs to exec a real /bin/vigil.
+ * Limine and native Pi 5 firmware hand off through separate entry points.
+ * Both can supply a root filesystem module. Only virtio-blk is tried as a disk
+ * root when the module is absent.
  */
 
 #include "arch.h"
 #include "kbd.h"     /* kbd_inject — auto-repro console feed (NATIVE_REPRO) */
 #include "printk.h"
 #include "bootinfo.h"
+#include "cmdline.h"
 #include "cap.h"
 #include "pmm.h"
 #include "vmm.h"
@@ -23,11 +19,13 @@
 #include "sched.h"
 #include "proc.h"
 #include "vfs.h"
+#include "fs_ops.h"
 #include "console.h"
 #include "smp.h"
 #include "ext2.h"
 #include "gpt.h"
 #include "pcie.h"
+#include "nvme.h"
 #include "fdt.h"
 #include "virtio.h"   /* virtio_blk_init */
 #include "virtio_gpu.h"
@@ -45,18 +43,17 @@ void arm64_map_early_uart(void);
 void uaccess_selftest(void);
 void kva_test_run(void);
 void pcie_brcmstb_init(void);
-void nvme_init(void);
 void pi5_fb_init(void);        /* native/vc_mailbox_fb.c — VideoCore framebuffer */
 void pi5_thermal_report(void); /* native/pi5_thermal.c — SoC temp via AVS monitor */
 int  rp1_init(void);           /* native/rp1.c — RP1 southbridge (USB/eth/fan) */
-void nvme_set_dma_offset(uint64_t off);
-void nvme_set_dma_noncoherent(int nc);
 
+#if defined(CONFIG_FS_EXT2) || defined(CONFIG_FS_FAT)
 static int mount_disk_root(const char *devname)
 {
     const char *root = cryptroot_open(devname);
-    return root ? ext2_mount(root) : -1;
+    return root ? g_rootfs->mount(root) : -1;
 }
+#endif
 
 #if defined(AEGIS_BOOT_NATIVE) && \
     (defined(AEGIS_NATIVE_TEST_STOP) || defined(AEGIS_NATIVE_REPRO) || \
@@ -73,8 +70,7 @@ static int mount_disk_root(const char *devname)
  * arch_dmap with no extra mapping. Register layout is the classic bcm2835 PM
  * watchdog (Debian's own dmesg shows the Pi 5 driven by the "Broadcom BCM2835
  * Watchdog timer"): PM_WDOG=+0x24, PM_RSTC=+0x1c, password 0x5a000000,
- * ~65536 ticks/s (0xfffff ~= 15.9s max). Only compiled into TEST_STOP debug
- * builds -- a real full boot must not be watchdog-reset mid-run. */
+ * ~65536 ticks/s (0xfffff ~= 15.9s max). Only diagnostic builds arm it. */
 static void
 native_arm_watchdog(void)
 {
@@ -87,9 +83,9 @@ native_arm_watchdog(void)
 
 /* Petted watchdog: the timer tick (native_watchdog_tick, from timer_irq) re-arms
  * the ~16s watchdog while s_wdog_pet_ticks remain, keeping a healthy board up for
- * ~5 min instead of ~16s. When the count runs out the pet stops and the watchdog
+ * ~3 min instead of ~16s. When the count runs out the pet stops and the watchdog
  * fires — so the board still auto-recovers on a hang AND still cycles to pick up
- * a freshly-staged kernel, just on a 5-min cadence (uptime for interactive
+ * a freshly-staged kernel, just on a 3-min cadence (uptime for interactive
  * testing while giving up the fast dev-loop). */
 static volatile int32_t s_wdog_pet_ticks = 0;
 
@@ -157,24 +153,15 @@ kernel_main_arm64(void)
     arm64_pan_init();          /* PAN + bounded uaccess windows             */
     idt_init();               /* VBAR_EL1 — catch faults from here on   */
 
-    {
-        const char *cmdline = arch_get_cmdline();
-        if (cmdline[0])
-            printk("[CMDLINE] OK: %s\n", cmdline);
-        else
-            printk("[CMDLINE] OK: (none)\n");
-    }
+    const char *cmdline = arch_get_cmdline();
+    printk("[CMDLINE] OK: %s\n", cmdline[0] ? cmdline : "(none)");
 
     fdt_init();               /* capture DTB now — HHDM dies at vmm_init */
     arch_mm_populate_regions_from_dtb();  /* no-op if Limine gave us usable[] already */
 
 #if defined(AEGIS_BOOT_NATIVE) && defined(AEGIS_NATIVE_TEST_STOP) && AEGIS_NATIVE_TEST_STOP <= 1
-    /* TEMPORARY (native-boot bring-up, one-subsystem-per-flash discipline
-     * -- see rpi5-port-research memory): park here so a hang further
-     * down can't be confused with a bug in fdt_init/arch_mm_populate_
-     * regions_from_dtb, both genuinely new-to-this-hardware code. Bump
-     * AEGIS_NATIVE_TEST_STOP (Makefile.pi5native) and re-flash to advance
-     * past the next subsystem; remove once the whole chain is proven. */
+    /* Isolate device tree parsing and region discovery from PMM setup.
+     * See native/README.md for the NATIVE_TEST_STOP stages. */
     printk("[NATIVE] test-stop 1: fdt_init + region parse done, region_count=%u\n",
            (unsigned)arch_mm_region_count());
     for (;;) { __asm__ volatile("wfi"); }
@@ -183,11 +170,9 @@ kernel_main_arm64(void)
     pmm_init();
 
 #if defined(AEGIS_BOOT_NATIVE) && defined(AEGIS_NATIVE_TEST_STOP) && AEGIS_NATIVE_TEST_STOP <= 2
-    /* DIAGNOSTIC (temporary): vmm_init's first pmm_alloc_page() reported
-     * OOM despite pmm_init's own "8188MB usable" line -- dump the raw
-     * region list + bootstrap-bitmap free count to discriminate "nothing
-     * freed in the <4GB bootstrap window" from "alloc/free/reserve logic
-     * bug" before touching any pmm/vmm code (see rpi5-port-research memory). */
+    /* The first pmm_alloc_page() in vmm_init reported OOM despite
+     * "8188MB usable". Check the region list and free-page count in the
+     * <4GB bootstrap window before investigating allocation and reserves. */
     {
         uint32_t                  nr = arch_mm_region_count();
         const aegis_mem_region_t *rg = arch_mm_get_regions();
@@ -227,32 +212,22 @@ kernel_main_arm64(void)
     ubsan_init();             /* [UBSAN] OK (UBSAN=1 build only; else no-op) */
 #ifdef UBSAN
     /* `ubsantest` cmdline token: prove the instrumentation catches UB. */
-    {
+    if (cmdline_has(cmdline, "ubsantest")) {
         extern void ubsan_selftest(void);
-        const char *q = arch_get_cmdline();
-        for (; *q; q++)
-            if (q[0]=='u'&&q[1]=='b'&&q[2]=='s'&&q[3]=='a'&&q[4]=='n'&&
-                q[5]=='t'&&q[6]=='e'&&q[7]=='s'&&q[8]=='t') { ubsan_selftest(); break; }
+        ubsan_selftest();
     }
 #endif
 
     /* `kvatest` on the cmdline: stress the kernel VA allocator and assert its
      * integrity invariants before anything else allocates. Chasing the arm64
      * multi-page corruption — see kernel/mm/kva_test.c. */
-    {
-        const char *cl = arch_get_cmdline();
-        for (const char *p2 = cl; p2 && *p2; p2++)
-            if (p2[0]=='k' && p2[1]=='v' && p2[2]=='a' && p2[3]=='t' &&
-                p2[4]=='e' && p2[5]=='s' && p2[6]=='t') { kva_test_run(); break; }
-    }
+    if (cmdline_has(cmdline, "kvatest"))
+        kva_test_run();
 
 #if defined(AEGIS_BOOT_NATIVE) && defined(AEGIS_NATIVE_TEST_STOP) && AEGIS_NATIVE_TEST_STOP <= 4
-    /* TEMPORARY (native-boot bring-up): a prior red-team investigation
-     * (see the "dsb ishst" fix, kernel/arch/arm64/vmm.c ensure_table/
-     * map_page_in) flagged kva_alloc_pages()-backed refcount-array
-     * allocation right in this span as a still-open early-boot crash
-     * risk on real Cortex-A cores -- stop here to isolate it from
-     * anything gic/timer/pcie touch next. */
+    /* Isolate the kva_alloc_pages()-backed refcount array from later
+     * GIC, timer and PCIe setup on Cortex-A. See the dsb ishst barriers
+     * in vmm.c's ensure_table() and map_page_in(). */
     printk("[NATIVE] test-stop 4: kva_init+pmm_init_late+uaccess_selftest done\n");
     for (;;) { __asm__ volatile("wfi"); }
 #endif
@@ -262,17 +237,12 @@ kernel_main_arm64(void)
     pi5_thermal_report();     /* SoC temperature (AVS monitor) */
     rp1_init();               /* RP1 southbridge: domain-2 enum + CHIP_ID probe */
 #endif
-    fb_init();                /* silent when no framebuffer provided */
+    fb_init(0);               /* silent when no framebuffer provided */
     cap_init();
     gic_init();
     timer_init();
 
 #if defined(AEGIS_BOOT_NATIVE) && defined(AEGIS_NATIVE_TEST_STOP) && AEGIS_NATIVE_TEST_STOP <= 5
-    /* TEMPORARY (native-boot bring-up): gic_init/timer_init are genuinely
-     * new to this hardware (GICv2/GIC-400 dispatch, see gic.c) -- stop
-     * here before pcie_init, which is a known landmine on real Pi 5 (its
-     * DTB-lookup fallback assumes a QEMU-only ECAM address; see task list
-     * "Guard pcie_init() against non-ECAM hardware"). */
     printk("[NATIVE] test-stop 5: gic_init+timer_init done\n");
     for (;;) { __asm__ volatile("wfi"); }
 #endif
@@ -287,21 +257,16 @@ kernel_main_arm64(void)
     random_init();
     pcie_init();              /* ECAM enumerate — [PCIE] OK or skip     */
     virtio_rng_init();        /* host entropy on QEMU/UTM, silent on Pi */
-#ifdef AEGIS_BOOT_NATIVE
-    /* TEMP: the Pi 5 PCIe/NVMe bring-up still has an intermittent hang, and
-     * the rootfs comes from the initramfs (not nvme), so the clean interactive
-     * boot (no NATIVE_TEST_STOP) SKIPS storage to reach a reliable login.
-     * Storage still runs in the NATIVE_TEST_STOP debug builds where the flaky
-     * hang is being worked. Re-enable unconditionally once it's fixed. */
-#if defined(AEGIS_NATIVE_TEST_STOP)
+#if defined(AEGIS_BOOT_NATIVE) && (defined(AEGIS_NATIVE_STORAGE) || AEGIS_NATIVE_TEST_STOP == 6)
+    /* The pcie1/NVMe probe can still hang. Opt in with NATIVE_STORAGE=1
+     * or isolate the root complex with test-stop 6. RP1 uses pcie2. */
     pcie_brcmstb_init();      /* real Pi 5: Broadcom RC bring-up (pcie1) */
-#if defined(AEGIS_NATIVE_TEST_STOP) && AEGIS_NATIVE_TEST_STOP == 6
-    /* TEMPORARY (native-boot bring-up): isolate the brand-new Broadcom
-     * PCIe root-complex driver (first real hardware use, first PCIe owner
-     * on this board) from virtio/vfs/ext2/net init below -- one thing per
-     * flash, same discipline as every prior milestone this session. */
+#if AEGIS_NATIVE_TEST_STOP == 6
     printk("[NATIVE] test-stop 6: pcie_brcmstb_init done\n");
     for (;;) { __asm__ volatile("wfi"); }   /* watchdog resets ~16s → netboot */
+#else
+#ifndef CONFIG_NVME
+#error "NATIVE_STORAGE=1 requires CONFIG_NVME=y"
 #endif
     /* The Broadcom RC's inbound DMA window maps PCIe bus 0x10_00000000 ->
      * CPU 0x0 (see set_inbound_window in pcie_brcmstb.c), so the NVMe
@@ -312,8 +277,8 @@ kernel_main_arm64(void)
      * Normal-NC after the native MAIR fix). */
     nvme_set_dma_noncoherent(1);
     nvme_init();              /* bind NVMe on the Broadcom RC → blkdev */
-#endif /* storage gated on AEGIS_NATIVE_TEST_STOP (TEMP: flaky hang) */
-#if defined(AEGIS_NATIVE_TEST_STOP) && AEGIS_NATIVE_TEST_STOP <= 7
+#endif
+#if AEGIS_NATIVE_TEST_STOP == 7
     /* DIAGNOSTIC (temporary): prove real block I/O + GPT parsing on nvme0.
      * Read LBA0 (protective MBR: 0x55AA at 0x1FE) and LBA1 (GPT header:
      * "EFI PART"), then gpt_scan() to register partitions and list them. */
@@ -321,11 +286,13 @@ kernel_main_arm64(void)
         blkdev_t *d = blkdev_get("nvme0");
         if (!d) {
             printk("[NATIVE] no nvme0 blkdev — skipping I/O test\n");
+        } else if (d->block_size != 512 && d->block_size != 4096) {
+            printk("[NATIVE] unsupported nvme0 block size %u\n", d->block_size);
         } else {
-            static uint8_t s0[512], s1[512];
+            static uint8_t s0[4096], s1[4096];
             int r0 = d->read(d, 0, 1, s0);
             int r1 = d->read(d, 1, 1, s1);
-            printk("[NATIVE] nvme0 LBA0 read=%d sig=%x%x (want 55aa) | "
+            printk("[NATIVE] nvme0 LBA0 read=%d sig=%02x%02x (want 55aa) | "
                    "LBA1 read=%d hdr=%c%c%c%c%c%c%c%c (want EFI PART)\n",
                    r0, (unsigned)s0[0x1FE], (unsigned)s0[0x1FF], r1,
                    s1[0], s1[1], s1[2], s1[3], s1[4], s1[5], s1[6], s1[7]);
@@ -357,7 +324,7 @@ kernel_main_arm64(void)
     virtio_blk_init();        /* virtio-blk disk → vblk0 (poll mode)    */
 #endif
     virtio_input_init();      /* virtio keyboard + mouse (desktop input) */
-    virtio_gpu_init();        /* virtio-gpu scanout → compositor fb      */
+    virtio_gpu_init(0);       /* virtio-gpu scanout → compositor fb      */
 
     /* Boot modules → RAM blkdevs (rootfs, optional ESP image). */
     uint64_t mod_phys = 0, mod_size = 0;
@@ -378,11 +345,11 @@ kernel_main_arm64(void)
     console_init();
 
     /* A boot module selects the root filesystem, even if its setup fails.
-     * With no module, try virtio-blk (GPT partition, then whole-disk ext2). */
+     * With no module, try virtio-blk (GPT partition, then the whole disk). */
     gpt_scan("vblk0");
-#ifdef CONFIG_FS_EXT2
+#if defined(CONFIG_FS_EXT2) || defined(CONFIG_FS_FAT)
     if (mod_size) {
-        int rc = ext2_mount("ramdisk0");
+        int rc = g_rootfs->mount("ramdisk0");
         if (rc != 0) {
             printk("[VFS] FAIL: cannot mount root filesystem on ramdisk0 (error %d)\n", rc);
             panic_halt("[VFS] cannot mount root filesystem on ramdisk0");
@@ -390,21 +357,23 @@ kernel_main_arm64(void)
     } else if (mount_disk_root("vblk0p1") == 0) {
         /* Aegis partition on a virtio-blk disk */
     } else if (mount_disk_root("vblk0") == 0) {
-        /* whole-disk ext2 on virtio-blk */
+        /* Whole disk on virtio-blk */
     } else {
-        printk("[VFS] WARN: no ramdisk and no virtio-blk root — initrd only\n");
+        printk("[VFS] WARN: no ramdisk or virtio-blk root found\n");
     }
 #else
-    printk("[VFS] no ext2 backend in this config — initrd + tmpfs only\n");
+    printk("[VFS] no disk filesystem in this config\n");
 #endif
 
-    cap_policy_load();        /* /etc/aegis/caps.d/ — after ext2 mount  */
+    cap_policy_load();        /* /etc/aegis/caps.d/ — after root mount */
 #ifdef CONFIG_FS_EXT2
     ext2_anchors_reload();
 #endif
     cap_anchor_audit();
     cap_policy_detect_first_boot();  /* /etc/aegis/configured? → g_first_boot */
+#ifdef CONFIG_KERNEL_TESTS
     poll_test();
+#endif
 
 #ifdef CONFIG_VIRTIO_NET
     virtio_net_init();        /* virtio-net NIC → eth0 (poll mode)      */

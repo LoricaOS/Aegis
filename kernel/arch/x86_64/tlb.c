@@ -18,13 +18,11 @@
  *      IF=0).  So the acquire loop uses spin_trylock and services any
  *      in-flight request inline (tlb_service_incoming) between attempts.
  *
- *   2. NEVER call tlb_shootdown while holding a spinlock that other CPUs
- *      may spin on with interrupts disabled (sched_lock, vmm_window_lock,
- *      ...).  A target CPU stuck in such a spin cannot ack until the
- *      lock's owner releases; if the owner is (transitively) the
- *      shootdown initiator, the system deadlocks.  Both current callers
- *      (vmm_unmap_user_page, vmm_set_user_prot) release vmm_window_lock
- *      before calling here.
+ *   2. Drop locks before shootdown whenever possible. Indirect requests
+ *      (e.g. KVA allocation rollback) can still occur under a lock. Ticket
+ *      waiters poll too. Any other IRQ-off wait that can depend on the
+ *      initiator must likewise call tlb_poll_incoming(). The service path
+ *      itself must stay lock-free.
  */
 
 #include "tlb.h"
@@ -361,7 +359,16 @@ tlb_shootdown_handler(void)
 void
 tlb_poll_incoming(void)
 {
+    /* Most lock contention has no request. Avoid both touching per-CPU
+     * state during early boot and masking interrupts on every pause. */
+    if (!__atomic_load_n(&s_pending, __ATOMIC_ACQUIRE))
+        return;
+
+    /* Plain spin_lock callers may have IRQs enabled. Stay on the same
+     * CPU from reading its ID through invalidation and acknowledgment. */
+    irqflags_t fl = arch_irq_save();
     tlb_service_incoming();   /* no EOI: this is a poll, not an IPI delivery */
+    arch_irq_restore(fl);
 }
 
 void

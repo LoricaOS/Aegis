@@ -3,19 +3,12 @@
  * A directory slot is a physical id, so moving/deleting an open entry is
  * refused by the mount adapter. Root is id 2, outside the data region. */
 #include "fat_volume.h"
+#include "fat_disk.h"
 #include "../include/aegis_errno.h"
 
-#define FV_EOC 0x0ffffff8u
-#define FV_MASK 0x0fffffffu
 #define FV_CLEAN (1u << 27)
-#define FV_DIR 0x10
-#define FV_LONG 0x0f
 #define FV_UNKNOWN UINT32_MAX
 
-static uint16_t word(const uint8_t *p) { return p[0] | (uint16_t)p[1] << 8; }
-static uint32_t dword(const uint8_t *p) { return word(p) | (uint32_t)word(p+2) << 16; }
-static void put16(uint8_t *p, uint16_t x) { p[0] = x; p[1] = x >> 8; }
-static void put32(uint8_t *p, uint32_t x) { put16(p,x); put16(p+2,x >> 16); }
 static int cluster(const fat_volume_t *v, uint32_t c) { return c >= 2 && c-2 < v->clusters; }
 static uint32_t sector_of(const fat_volume_t *v, uint32_t c) { return v->data + (c-2)*v->spc; }
 
@@ -44,7 +37,7 @@ static int fat_value(fat_volume_t *v, uint32_t c, uint32_t *out)
         if (read_sector(v,lba,v->sector)) return -EIO;
         v->cached = lba;
     }
-    *out = dword(v->sector + c%128*4) & FV_MASK;
+    *out = fat_get32(v->sector + c%128*4) & FAT_MASK;
     return 0;
 }
 
@@ -53,7 +46,7 @@ static int set_value(fat_volume_t *v, uint32_t c, uint32_t val)
     uint32_t old;
     if (fat_value(v,c,&old)) return -EIO;
     uint8_t *p = v->sector + c%128*4;
-    put32(p,(dword(p) & ~FV_MASK) | val);
+    fat_put32(p,(fat_get32(p) & ~FAT_MASK) | val);
     for (unsigned i=0; i<v->copies; i++)
         if (write_sector(v, v->cached + i*v->length, v->sector)) return -EIO;
     return 0;
@@ -68,7 +61,7 @@ int fv_state(fat_volume_t *v, int clean)
 
 static int valid_info(const uint8_t *b)
 {
-    return dword(b)==0x41615252 && dword(b+484)==0x61417272 && dword(b+508)==0xaa550000;
+    return fat_get32(b)==0x41615252 && fat_get32(b+484)==0x61417272 && fat_get32(b+508)==0xaa550000;
 }
 
 int fv_load(fat_volume_t *v, blkdev_t *dev)
@@ -77,16 +70,16 @@ int fv_load(fat_volume_t *v, blkdev_t *dev)
     *v = (fat_volume_t){ .dev = dev, .hint = 2, .free = FV_UNKNOWN };
     if (dev->block_size != 512 || !dev->read || read_sector(v,0,b)) return -ENODEV;
     v->spc = b[13];
-    v->fat = word(b+14);
+    v->fat = fat_get16(b+14);
     v->copies = b[16];
-    v->length = dword(b+36);
-    v->root = dword(b+44);
-    uint32_t total = dword(b+32);
+    v->length = fat_get32(b+36);
+    v->root = fat_get32(b+44);
+    uint32_t total = fat_get32(b+32);
     uint64_t data = v->fat + (uint64_t)v->copies * v->length;
-    if (word(b+510)!=0xaa55 || word(b+11)!=512 || word(b+17) || word(b+22) ||
+    if (fat_get16(b+510)!=0xaa55 || fat_get16(b+11)!=512 || fat_get16(b+17) || fat_get16(b+22) ||
         !v->spc || (v->spc & (v->spc-1)) || v->spc > 128 ||
         !v->fat || !v->copies || v->copies > 2 || !v->length ||
-        word(b+40) & 0x80 || word(b+42) || data >= total || total > dev->block_count)
+        fat_get16(b+40) & 0x80 || fat_get16(b+42) || data >= total || total > dev->block_count)
         return -ENODEV;
     v->data = data;
     v->clusters = (total - v->data)/v->spc;
@@ -94,12 +87,12 @@ int fv_load(fat_volume_t *v, blkdev_t *dev)
         v->clusters+2 > (uint64_t)v->length*128 || !cluster(v,v->root)) return -EINVAL;
     uint32_t value;
     if (fat_value(v,1,&value) || (value & 0x0c000000) != 0x0c000000 ||
-        fat_value(v,v->root,&value) || (!cluster(v,value) && value < FV_EOC)) return -EIO;
-    uint32_t info = word(b+48), backup = word(b+50);
+        fat_value(v,v->root,&value) || (!cluster(v,value) && value < FAT_EOC)) return -EIO;
+    uint32_t info = fat_get16(b+48), backup = fat_get16(b+50);
     if (info && info < v->fat && !read_sector(v,info,b) && valid_info(b)) {
         v->info = info;
-        if (dword(b+488) <= v->clusters) v->free = dword(b+488);
-        if (cluster(v,dword(b+492))) v->hint = dword(b+492);
+        if (fat_get32(b+488) <= v->clusters) v->free = fat_get32(b+488);
+        if (cluster(v,fat_get32(b+492))) v->hint = fat_get32(b+492);
         if (backup && backup+info < v->fat && !read_sector(v,backup+info,b) && valid_info(b))
             v->backup = backup+info;
     }
@@ -113,8 +106,8 @@ int fv_sync(fat_volume_t *v)
     for (unsigned i=0; i<2 && sectors[i]; i++) {
         uint8_t b[512];
         if (read_sector(v,sectors[i],b) || !valid_info(b)) return -EIO;
-        put32(b+488,v->free);
-        put32(b+492,v->hint);
+        fat_put32(b+488,v->free);
+        fat_put32(b+492,v->hint);
         if (write_sector(v,sectors[i],b)) return -EIO;
     }
     return 0;
@@ -130,7 +123,7 @@ static int allocate(fat_volume_t *v, uint32_t *out)
         const uint8_t zero[512] = {0};
         for (unsigned s=0; s<v->spc; s++)
             if (write_sector(v,sector_of(v,c)+s,zero)) return -EIO;
-        if (set_value(v,c,FV_MASK)) return -EIO;
+        if (set_value(v,c,FAT_MASK)) return -EIO;
         if (v->free != FV_UNKNOWN) v->free = v->free ? v->free-1 : FV_UNKNOWN;
         *out = c;
         return 0;
@@ -144,10 +137,10 @@ static int release_chain(fat_volume_t *v, uint32_t c)
     for (uint32_t i=0; i<v->clusters; i++) {
         uint32_t next;
         if (!cluster(v,c) || c == v->root || fat_value(v,c,&next) ||
-            (next < FV_EOC && !cluster(v,next)) || set_value(v,c,0)) return -EIO;
+            (next < FAT_EOC && !cluster(v,next)) || set_value(v,c,0)) return -EIO;
         if (v->free != FV_UNKNOWN) v->free = v->free < v->clusters ? v->free+1 : FV_UNKNOWN;
         if (c < v->hint) v->hint = c;
-        if (next >= FV_EOC) return 0;
+        if (next >= FAT_EOC) return 0;
         c = next;
     }
     return -EIO;
@@ -159,7 +152,7 @@ static int advance(fat_volume_t *v, uint32_t *c, int grow)
 {
     uint32_t next;
     if (!cluster(v,*c) || fat_value(v,*c,&next)) return -EIO;
-    if (next >= FV_EOC) {
+    if (next >= FAT_EOC) {
         if (!grow) return -ENOENT;
         int rc = allocate(v,&next);
         if (rc) return rc;
@@ -196,25 +189,18 @@ static int entry_io(fat_volume_t *v, uint64_t id, uint8_t *e, int write)
     return write_sector(v,id/16,b);
 }
 
-static void point(uint8_t *e, uint32_t c, uint32_t size)
-{
-    put16(e+20,c>>16);
-    put16(e+26,c);
-    put32(e+28,size);
-}
-
 int fv_inode(fat_volume_t *v, uint64_t id, ext2_inode_t *in)
 {
     *in = (ext2_inode_t){ .i_links_count = 1, .i_mode = EXT2_S_IFDIR | 0700 };
     if (id == EXT2_ROOT_INODE) { in->i_block[0] = v->root; return 0; }
     uint8_t e[32];
-    if (entry_io(v,id,e,0) || !e[0] || e[0]==0xe5 || (e[11]&8)) return -EIO;
-    if (!(e[11] & FV_DIR)) in->i_mode = EXT2_S_IFREG | 0600;
-    if (e[11]&1) in->i_mode &= ~0200;
-    in->i_size = dword(e+28);
+    if (entry_io(v,id,e,0) || !e[0] || e[0]==0xe5 || (e[11]&FAT_ATTR_VOLUME)) return -EIO;
+    if (!(e[11] & FAT_ATTR_DIR)) in->i_mode = EXT2_S_IFREG | 0600;
+    if (e[11]&FAT_ATTR_RO) in->i_mode &= ~0200;
+    in->i_size = fat_get32(e+28);
     in->i_blocks = ((uint64_t)in->i_size + 511)/512;
-    uint32_t c = ((uint32_t)word(e+20)<<16 | word(e+26)) & FV_MASK;
-    if ((c || in->i_size || (e[11]&FV_DIR)) && (!cluster(v,c) || c == v->root)) return -EIO;
+    uint32_t c = fat_entry_cluster(e);
+    if ((c || in->i_size || (e[11]&FAT_ATTR_DIR)) && (!cluster(v,c) || c == v->root)) return -EIO;
     in->i_block[0] = c;
     return 0;
 }
@@ -243,7 +229,7 @@ int fv_truncate(fat_volume_t *v, uint64_t id)
     ext2_inode_t in;
     uint8_t e[32];
     if (fv_inode(v,id,&in) || entry_io(v,id,e,0)) return -EIO;
-    point(e,0,0);
+    fat_set_entry_data(e,0,0);
     if (entry_io(v,id,e,1)) return -EIO;
     return release_chain(v,in.i_block[0]);
 }
@@ -273,7 +259,7 @@ int fv_write(fat_volume_t *v, uint64_t id, const void *buf, uint64_t off, uint32
     if (extra && first) {
         uint32_t end = first, value;
         for (unsigned i=1; i<have; i++) if (advance(v,&end,0)) goto bad_chain;
-        if (fat_value(v,end,&value) || value < FV_EOC) goto bad_chain;
+        if (fat_value(v,end,&value) || value < FAT_EOC) goto bad_chain;
         if (set_value(v,end,extra)) return -EIO;
     } else if (!first) c = first = extra;
     for (unsigned i=0; i<start/bytes; i++) if (advance(v,&c,0)) return -EIO;
@@ -290,33 +276,23 @@ int fv_write(fat_volume_t *v, uint64_t id, const void *buf, uint64_t off, uint32
         if (write_sector(v,lba,b)) return -EIO;
         at += len;
     }
-    point(e,first,off+n > in.i_size ? off+n : in.i_size);
+    fat_set_entry_data(e,first,off+n > in.i_size ? off+n : in.i_size);
     return entry_io(v,id,e,1) ? -EIO : (int)n;
 bad_chain:
     release_chain(v,extra);
     return -EIO;
 }
 
-static uint8_t uppercase(uint8_t c) { return c >= 'a' && c <= 'z' ? c-32 : c; }
 int fv_equal(const char *a, const char *b)
 {
-    while (*a && uppercase(*a) == uppercase(*b)) { a++; b++; }
-    return uppercase(*a) == uppercase(*b);
+    return fat_streq(a,b);
 }
-
-static uint8_t checksum83(const uint8_t *e)
-{
-    uint8_t sum = 0;
-    for (int i=0; i<11; i++) sum = ((sum>>1) | (sum<<7)) + e[i];
-    return sum;
-}
-static const uint8_t offsets[13] = {1,3,5,7,9,14,16,18,20,22,24,28,30};
 
 int fv_next(fat_volume_t *v, const ext2_inode_t *dir, uint32_t *pos,
             char *name, uint8_t *type, uint64_t *id)
 {
     int seq = -1, sum = 0;
-    char longname[256] = {0};
+    char longname[FAT_LFN_BUFFER];
     for (;;) {
         uint8_t e[32];
         int rc = slot_id(v,dir->i_block[0],*pos,0,id);
@@ -325,27 +301,21 @@ int fv_next(fat_volume_t *v, const ext2_inode_t *dir, uint32_t *pos,
         if (!e[0]) return -ENOENT;
         (*pos)++;
         if (e[0]==0xe5) { seq = -1; continue; }
-        if (e[11]==FV_LONG) {
-            if (e[0]&64) {
-                seq = e[0]&31;
+        if (e[11]==FAT_ATTR_LFN) {
+            if (e[0] & FAT_LFN_LAST) {
+                seq = e[0] & 0x1f;
                 sum = e[13];
-                __builtin_memset(longname,0,sizeof(longname));
             }
-            if (seq<1 || seq>20 || seq!=(e[0]&31) || sum!=e[13]) { seq=-1; continue; }
+            if (seq != (e[0] & 0x1f) || sum != e[13] ||
+                fat_lfn_decode(longname, e, FAT_LFN_ASCII)) {
+                seq = -1;
+                continue;
+            }
             --seq;
-            for (int k=0;k<13;k++) {
-                uint16_t ch = word(e+offsets[k]);
-                if (!ch || ch==0xffff) break;
-                if (ch<32 || ch>126 || ch=='/' || ch=='\\' || seq*13+k>=255) {
-                    seq=-1;
-                    break;
-                }
-                longname[seq*13+k] = ch;
-            }
             continue;
         }
-        if (e[11]&8) { seq=-1; continue; }
-        if (seq==0 && sum==checksum83(e) && *longname) {
+        if (e[11]&FAT_ATTR_VOLUME) { seq=-1; continue; }
+        if (seq==0 && sum==fat_lfn_checksum(e) && *longname) {
             __builtin_memcpy(name,longname,256);
         } else {
             unsigned len=0;
@@ -358,7 +328,7 @@ int fv_next(fat_volume_t *v, const ext2_inode_t *dir, uint32_t *pos,
             if (!len) return -EIO;
             name[len]=0;
         }
-        *type = e[11]&FV_DIR ? 4 : 8;
+        *type = e[11]&FAT_ATTR_DIR ? 4 : 8;
         return 0;
     }
 }
@@ -374,7 +344,7 @@ static int insert(fat_volume_t *v, uint32_t parent, const char *name, uint8_t *e
         for (const char *bad="\"*/:<>?\\|"; *bad; bad++) if (c==*bad) return -EINVAL;
     }
     if (!len || name[len-1]==' ' || name[len-1]=='.') return -EINVAL;
-    unsigned n=(len+12)/13, run=0, slot=0;
+    unsigned n=fat_lfn_count(len), run=0, slot=0;
     int end=0;
     while (run<n+1) {
         uint8_t old[32];
@@ -408,17 +378,12 @@ static int insert(fat_volume_t *v, uint32_t parent, const char *name, uint8_t *e
         int rc=slot_id(v,parent,slot,0,id);
         if (rc!=-ENOENT && (rc || entry_io(v,*id,zero,1))) return -EIO;
     }
+    uint8_t checksum = fat_lfn_checksum(e);
     for (unsigned i=0; i<=n; i++) {
         if (slot_id(v,parent,start+i,0,id)) return -EIO;
         if (i==n) return entry_io(v,*id,e,1);
-        uint8_t frag[32]={0};
-        frag[0]=(n-i) | (i ? 0 : 64);
-        frag[11]=FV_LONG;
-        frag[13]=checksum83(e);
-        for (unsigned k=0;k<13;k++) {
-            unsigned j=13*(n-i-1)+k;
-            put16(frag+offsets[k], j<len ? (uint8_t)name[j] : j==len ? 0 : 0xffff);
-        }
+        uint8_t frag[32];
+        fat_lfn_encode(frag, name, len, n-i, checksum);
         if (entry_io(v,*id,frag,1)) return -EIO;
     }
     return -EIO;
@@ -434,13 +399,13 @@ int fv_create(fat_volume_t *v, uint32_t parent, const char *name, int dir, uint6
         uint8_t dots[512]={0};
         __builtin_memcpy(dots,".          ",11);
         __builtin_memcpy(dots+32,"..         ",11);
-        dots[11]=dots[43]=FV_DIR;
-        point(dots,first,0);
-        point(dots+32,parent==v->root ? 0 : parent,0);
+        dots[11]=dots[43]=FAT_ATTR_DIR;
+        fat_set_entry_data(dots,first,0);
+        fat_set_entry_data(dots+32,parent==v->root ? 0 : parent,0);
         if (write_sector(v,sector_of(v,first),dots)) return -EIO;
     }
-    e[11]=dir ? FV_DIR : 32;
-    point(e,first,0);
+    e[11]=dir ? FAT_ATTR_DIR : 32;
+    fat_set_entry_data(e,first,0);
     int rc=insert(v,parent,name,e,id);
     if (rc && first && release_chain(v,first)) return -EIO;
     return rc;
@@ -461,7 +426,7 @@ static int erase(fat_volume_t *v, uint32_t parent, uint64_t id)
             }
             return 0;
         }
-        if (e[11]!=FV_LONG || e[0]==0xe5) start=i+1;
+        if (e[11]!=FAT_ATTR_LFN || e[0]==0xe5) start=i+1;
     }
 }
 

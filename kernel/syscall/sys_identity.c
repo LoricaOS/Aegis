@@ -5,6 +5,7 @@
 #include "sched.h"
 #include "proc.h"
 #include "arch.h"
+#include "pmm.h"
 #include "ext2.h"
 #include "printk.h"
 #include "acpi.h"
@@ -13,7 +14,7 @@
 #include "thermal.h"
 #endif
 
-/* Build-time version from the Makefile (git describe); see sys_uname. */
+/* tools/version.mk combines VERSION and the optional PRERELEASE suffix. */
 #ifndef AEGIS_VERSION
 #define AEGIS_VERSION "untracked"
 #endif
@@ -63,12 +64,6 @@ sys_set_tid_address(uint64_t arg1)
     return (uint64_t)((aegis_process_t *)task)->pid;
 }
 
-uint64_t sys_set_robust_list(uint64_t a, uint64_t b)
-{
-    (void)a; (void)b;
-    return 0;
-}
-
 /*
  * sys_hwmon — syscall 506
  *
@@ -112,9 +107,7 @@ sys_hwmon(uint64_t ubuf)
     hw.cpu_temp_max_c = -1;
 #endif
 
-    if (!user_ptr_valid(ubuf, sizeof(hw)))
-        return SYS_ERR(EFAULT);
-    copy_to_user((void *)(uintptr_t)ubuf, &hw, sizeof(hw));
+    COPY_TO_USER(ubuf, &hw);
     return 0;
 }
 
@@ -239,27 +232,12 @@ sys_setsid(void)
 uint64_t
 sys_getpgid(uint64_t pid_arg)
 {
-    aegis_process_t *caller = current_proc();
     uint32_t pid = (uint32_t)pid_arg;
-    if (pid == 0)
-        return (uint64_t)caller->pgid;
-
-    /* Walk under sched_lock — the list mutates concurrently on SMP. */
     irqflags_t fl = spin_lock_irqsave(&sched_lock);
-    aegis_task_t *t = sched_current()->next;
-    while (t != sched_current()) {
-        if (t->is_user) {
-            aegis_process_t *p = (aegis_process_t *)t;
-            if (p->pid == pid) {
-                uint64_t found_pgid = (uint64_t)p->pgid;
-                spin_unlock_irqrestore(&sched_lock, fl);
-                return found_pgid;
-            }
-        }
-        t = t->next;
-    }
+    aegis_process_t *target = pid ? proc_find_by_pid_locked(pid) : current_proc();
+    uint64_t result = target ? target->pgid : SYS_ERR(ESRCH);
     spin_unlock_irqrestore(&sched_lock, fl);
-    return SYS_ERR(ESRCH);
+    return result;
 }
 
 /* sys_umask — syscall 95: set file creation mask; return previous value.
@@ -292,15 +270,11 @@ sys_uname(uint64_t buf_uptr)
     /* struct utsname: sysname[65] nodename[65] release[65]
      *                 version[65] machine[65] domainname[65] */
     char uts[6 * 65];
-    if (!user_ptr_valid(buf_uptr, sizeof(uts)))
-        return SYS_ERR(EFAULT);
     __builtin_memset(uts, 0, sizeof(uts));
     __builtin_memcpy(uts + 0*65,  "Aegis",   5); /* sysname    */
     hostname_get(uts + 1*65, 65);                 /* nodename — live, settable */
     {
-        /* release — injected by the Makefile from git: the exact tag on
-         * release builds ("1.1.1"), dev-<hash> otherwise.  The fallback
-         * covers trees built outside git. */
+        /* Report the same release as /proc/version. */
         const char *rel = AEGIS_VERSION;
         uint32_t rlen = 0;
         while (rel[rlen] && rlen < 64) rlen++;
@@ -313,7 +287,7 @@ sys_uname(uint64_t buf_uptr)
     __builtin_memcpy(uts + 4*65,  "x86_64",  6); /* machine    */
 #endif
     __builtin_memcpy(uts + 5*65,  "(none)",  6); /* domainname */
-    copy_to_user((void *)(uintptr_t)buf_uptr, uts, sizeof(uts));
+    COPY_TO_USER(buf_uptr, &uts);
     return 0;
 }
 
@@ -449,23 +423,31 @@ sys_reboot(uint64_t cmd)
 
 /* ── ladybird/musl compat shims (multi-process browser needs these) ─────── */
 
-/* sysinfo(99): report plausible memory so allocators don't divide by zero. */
+/* Linux LP64 sysinfo. The libc5 padding formula gives zero extra bytes
+ * here. Both the alignment padding and untracked statistics stay zero. */
 uint64_t sys_sysinfo(uint64_t buf)
 {
-    struct si { long uptime; unsigned long loads[3];
-                unsigned long totalram, freeram, sharedram, bufferram,
-                              totalswap, freeswap;
-                unsigned short procs, pad;
-                unsigned long totalhigh, freehigh;
-                unsigned int mem_unit; char _f[20]; } k;
-    if (!user_ptr_valid(buf, sizeof(k))) return SYS_ERR(EFAULT);
-    __builtin_memset(&k, 0, sizeof(k));
-    k.uptime   = (long)(arch_get_ticks() / 100);
-    k.totalram = 2UL * 1024 * 1024 * 1024;   /* 2 GiB */
-    k.freeram  = 1UL * 1024 * 1024 * 1024;
-    k.procs    = 16;
-    k.mem_unit = 1;
-    copy_to_user((void *)(uintptr_t)buf, &k, sizeof(k));
+    struct sysinfo {
+        int64_t  uptime;
+        uint64_t loads[3];
+        uint64_t totalram, freeram, sharedram, bufferram, totalswap, freeswap;
+        uint16_t procs, pad[3];
+        uint64_t totalhigh, freehigh;
+        uint32_t mem_unit, tail_pad;
+    } info = {0};
+    _Static_assert(sizeof(info) == 112 && offsetof(struct sysinfo, mem_unit) == 104,
+                   "Linux LP64 sysinfo ABI");
+
+    if (!user_ptr_writable(buf, sizeof(info)))
+        return SYS_ERR(EFAULT);
+    uint64_t ticks = arch_get_ticks();  /* 100 Hz since boot on both arches */
+    info.uptime   = ticks / 100 + (ticks % 100 != 0);  /* round up as Linux does */
+    info.totalram = pmm_total_pages() * AEGIS_PAGE_SIZE;
+    info.freeram  = pmm_free_pages() * AEGIS_PAGE_SIZE;
+    info.procs    = (uint16_t)proc_fork_count();
+    info.mem_unit = 1;
+    if (copy_to_user((void *)(uintptr_t)buf, &info, sizeof(info)) != 0)
+        return SYS_ERR(EFAULT);
     return 0;
 }
 
@@ -474,11 +456,16 @@ uint64_t sys_sysinfo(uint64_t buf)
  * musl applications to under-size worker pools on SMP systems. */
 uint64_t sys_sched_getaffinity(uint64_t pid, uint64_t len, uint64_t mask)
 {
-    (void)pid;
+    if (pid && pid != sys_getpid() && pid != sys_gettid()) {
+        if (pid > INT32_MAX) return SYS_ERR(ESRCH);
+        irqflags_t fl = spin_lock_irqsave(&sched_lock);
+        int found = proc_find_by_pid_locked((uint32_t)pid) != 0;
+        spin_unlock_irqrestore(&sched_lock, fl);
+        if (!found) return SYS_ERR(ESRCH);
+    }
     unsigned long n = len;
     if (n > 128) n = 128;
     if (n < 8) return SYS_ERR(EINVAL);
-    if (!user_ptr_valid(mask, n)) return SYS_ERR(EFAULT);
     unsigned char buf[128];
     __builtin_memset(buf, 0, sizeof(buf));
     buf[0] = 0x01;                            /* BSP is always schedulable */
@@ -487,7 +474,7 @@ uint64_t sys_sched_getaffinity(uint64_t pid, uint64_t len, uint64_t mask)
             if (g_ap_online[cpu] && g_percpu[cpu].idle_task)
                 buf[cpu / 8] |= (unsigned char)(1u << (cpu % 8));
     }
-    copy_to_user((void *)(uintptr_t)mask, buf, n);
+    if (!copy_to_user_checked_(mask, buf, n)) return SYS_ERR(EFAULT);
     return n;
 }
 
@@ -507,16 +494,15 @@ uint64_t sys_prlimit64(uint64_t pid, uint64_t res, uint64_t newp, uint64_t oldp)
     }
     if (oldp) {
         struct rl { unsigned long cur, max; } k;
-        if (!user_ptr_valid(oldp, sizeof(k))) return SYS_ERR(EFAULT);
         unsigned long INF = ~0UL;
         if (res == 7) { k.cur = PROC_MAX_FDS; k.max = PROC_MAX_FDS; }
         else if (res == 6) { k.cur = MAX_PROCESSES; k.max = MAX_PROCESSES; }
         else if (res == 3) {
-            k.cur = USER_STACK_NPAGES * AEGIS_PAGE_SIZE;
+            k.cur = AEGIS_USER_STACK_PAGES * AEGIS_PAGE_SIZE;
             k.max = k.cur;
         }
         else { k.cur = INF; k.max = INF; }
-        copy_to_user((void *)(uintptr_t)oldp, &k, sizeof(k));
+        COPY_TO_USER(oldp, &k);
     }
     return 0;
 }

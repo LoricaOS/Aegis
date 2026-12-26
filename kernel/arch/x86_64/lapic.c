@@ -318,9 +318,8 @@ lapic_timer_calibrate(void)
         elapsed = 0xFFFFFFFF - lapic_read(LAPIC_TIMER_CCR);
     }
 
-    /* Calibrate the TSC-based monotonic clock against the same 10 ms window
-     * (arch_tsc_calibrate gates on invariant TSC + sanity, so this is a no-op
-     * on CPUs without an invariant TSC). */
+    /* Use the same 10 ms sample for the monotonic clock. Calibration
+     * falls back to interrupt ticks if the measured rate is implausible. */
     arch_tsc_calibrate(arch_get_cycles() - tsc_c0);
 
     s_lapic_timer_ticks = elapsed;

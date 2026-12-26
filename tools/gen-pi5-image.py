@@ -8,6 +8,7 @@ Pi 5 boot path, starting with kernel/arch/arm64/native/boot_probe.S.
 
 from __future__ import annotations
 
+import os
 import struct
 import subprocess
 import sys
@@ -37,13 +38,14 @@ def main() -> int:
 
     img.parent.mkdir(parents=True, exist_ok=True)
     tmp = img.with_suffix(".flat")
+    objcopy = os.environ.get("OBJCOPY", "aarch64-linux-gnu-objcopy")
     try:
         subprocess.run(
-            ["aarch64-linux-gnu-objcopy", "-O", "binary", str(elf), str(tmp)],
+            [objcopy, "-O", "binary", str(elf), str(tmp)],
             check=True,
         )
     except FileNotFoundError:
-        die("aarch64-linux-gnu-objcopy not found")
+        die(f"{objcopy} not found")
     except subprocess.CalledProcessError as e:
         die(f"objcopy failed (rc={e.returncode})")
 

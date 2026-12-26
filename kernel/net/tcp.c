@@ -1284,11 +1284,17 @@ tcp_unlisten(uint32_t owner, uint16_t port)
         if (s_tcp[i].state == TCP_CLOSED) continue;
         if (s_tcp[i].listener_id != owner) continue;
         if (s_tcp[i].sock_id != SOCK_NONE) continue;  /* accepted — not ours */
-        /* Never delivered to a socket: RST the peer rather than leave it
-         * believing an ESTABLISHED connection survives (abort while holding tcp_lock). */
-        if (s_tcp[i].dev)
-            tcp_send_segment(s_tcp[i].dev, &s_tcp[i], TCP_RST | TCP_ACK, NULL, 0);
+        /* ARP may wait for a timer interrupt, which takes tcp_lock in
+         * tcp_tick. Retire this child before unlocking and send from a
+         * snapshot since the slot can be reused immediately. The closing
+         * socket retains its id until tcp_unlisten returns. */
+        tcp_conn_t wire = s_tcp[i];
         s_tcp[i].state = TCP_CLOSED;
+        if (wire.dev) {
+            spin_unlock_irqrestore(&tcp_lock, fl);
+            tcp_send_segment(wire.dev, &wire, TCP_RST | TCP_ACK, NULL, 0);
+            fl = spin_lock_irqsave(&tcp_lock);
+        }
     }
     spin_unlock_irqrestore(&tcp_lock, fl);
 }

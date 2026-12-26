@@ -10,6 +10,8 @@ import re
 import subprocess
 import tempfile
 
+from c_source import function
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -22,13 +24,13 @@ def program():
                   ("net.h", "netdev.h", "ip.h", "eth.h", "ipv6.h"))
     registry = source("kernel/net/netdev.c")
     ip = source("kernel/net/ip.c")
-    config = ip[ip.index("static spinlock_t ip_lock"):ip.index("/* ---- static config")]
+    config = ip[ip.index("static spinlock_t ip_lock"):ip.index("static int ipp_octet")]
     ethernet = source("kernel/net/eth.c")
     ipv6 = source("kernel/net/ipv6.c").split("void\nipv6_selftest(")[0]
     syscall = source("kernel/syscall/sys_socket.c")
-    start = syscall.index("typedef struct {", syscall.index("/* ── sys_netcfg"))
-    end = syscall.index("\n}", syscall.index("\nsys_netcfg(", start)) + 2
-    netcfg = syscall[start:end].replace("#ifdef __x86_64__", "#if RADIO")
+    start = syscall.rindex("typedef struct {", 0, syscall.index("} netcfg_info_t;"))
+    handler = function(syscall, "sys_netcfg")
+    netcfg = syscall[start:syscall.index(handler)] + handler.replace("#ifdef __x86_64__", "#if RADIO")
     return r"""
 #include <stdint.h>
 #include <stddef.h>
@@ -108,9 +110,12 @@ int main(void) {
     netdev_t fallback = {.name="eth0", .mac={2,1,2,3,4,6}};
     struct { netcfg_info_t status; uint32_t guard; } result = {.guard=0x12345678};
     uint64_t out = (uintptr_t)&result.status;
+    netcfg_adapter_t row;
+    uint64_t ptr=(uintptr_t)&row;
     assert(sys_netcfg(1,out,0,0)==SYS_ERR(ENOCAP));
     caller = (aegis_process_t){CAP_KIND_NET_SOCKET, CAP_RIGHTS_READ};
     assert(sys_netcfg(1,out,0,0)==SYS_ERR(ENODEV));
+    assert(sys_netcfg(6,ptr,0,sizeof(row))==SYS_ERR(ENODEV));
     assert(!netdev_register(&primary) && !netdev_register(&fallback));
     assert(!netdev_register(&fallback) && !netdev_by_index(3));
     assert(netdev_get("eth0")==&primary && netdev_get("eth1")==&fallback);
@@ -163,8 +168,6 @@ int main(void) {
     assert(arp_resolve(&primary,gateway,&mac)==-1 && waits==1 && enabled==1);
     assert(ndp_resolve(&primary,&target,&mac)==-1 && waits==2 && enabled==2);
     assert(!arp_find(&primary,gateway) && !ndp_find(&target));
-    netcfg_adapter_t row;
-    uint64_t ptr=(uintptr_t)&row;
     assert(sys_netcfg(6,ptr,2,1)==SYS_ERR(EINVAL));
     assert(sys_netcfg(6,ptr,3,sizeof(row))==SYS_ERR(ENODEV));
     assert(!sys_netcfg(6,ptr,2,sizeof(row)) && row.index==2 && !row.preferred);
@@ -186,10 +189,24 @@ int main(void) {
     caller=(aegis_process_t){CAP_KIND_NET_SOCKET,CAP_RIGHTS_READ};
     assert(sys_netcfg(8,htonl(0xc00002fe),0,0)==2); /* /25 beats cheaper /24 */
     assert(sys_netcfg(8,htonl(0xcb007105),0,0)==1);
+    /* No timer tick or other carrier read between a transition and op 6. */
+    state=NET_LINK_UP;
+    assert(!sys_netcfg(6,ptr,0,sizeof(row)) && row.index==1 && row.preferred);
+    assert(row.info.link==NET_LINK_UP && row.info.ip==addr);
+    gen=row.info.generation;
     state=NET_LINK_DOWN;
-    netdev_link_snapshot(&primary,&link,&gen);
-    assert(sys_netcfg(8,htonl(0xcb007105),0,0)==2);
     assert(!sys_netcfg(6,ptr,0,sizeof(row)) && row.index==2 && row.preferred);
+    assert(row.info.link==NET_LINK_UNKNOWN && row.info.ip==fallback.ip);
+    assert(sys_netcfg(8,htonl(0xcb007105),0,0)==2);
+    assert(!sys_netcfg(6,ptr,1,sizeof(row)) && row.index==1 && !row.preferred);
+    assert(row.info.link==NET_LINK_DOWN && row.info.generation==gen+1);
+    state=NET_LINK_UP;
+    assert(!sys_netcfg(6,ptr,0,sizeof(row)) && row.index==1 && row.preferred);
+    assert(row.info.link==NET_LINK_UP && row.info.generation==gen+2);
+    assert(sys_netcfg(8,htonl(0xcb007105),0,0)==1);
+    /* An indexed read must also reflect changes on the other adapter. */
+    state=NET_LINK_DOWN;
+    assert(!sys_netcfg(6,ptr,2,sizeof(row)) && row.index==2 && row.preferred);
     net_set_config(&fallback,row.info.ip,row.info.mask,0,100);
     assert(sys_netcfg(8,htonl(0xcb007105),0,0)==SYS_ERR(EHOSTUNREACH));
     radio=1;

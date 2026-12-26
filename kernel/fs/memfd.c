@@ -8,7 +8,6 @@
 #include "vmm.h"
 #include "spinlock.h"
 #include "tlb.h"
-#include "fd_resolve.h"
 #include "../include/aegis_errno.h"
 #include <stdint.h>
 
@@ -83,8 +82,7 @@ static int memfd_vfs_read(void *priv, void *buf, uint64_t off, uint64_t len)
 
 static int memfd_vfs_write(void *priv, const void *buf, uint64_t len)
 {
-    /* memfd write is not commonly used (mmap is preferred).
-     * For simplicity, only support writing at offset 0 up to size. */
+    /* Only mapped writes are supported. */
     (void)priv; (void)buf; (void)len;
     return -ENOSYS;  /* use mmap instead */
 }
@@ -169,7 +167,7 @@ int memfd_alloc(const char *name)
             s_memfds[i].in_use   = 1;
             refcount_init(&s_memfds[i].refcount, 1);
             if (name)
-                _mf_strcpy(s_memfds[i].name, name, 32);
+                _mf_strcpy(s_memfds[i].name, name, sizeof(s_memfds[i].name));
             spin_unlock_irqrestore(&memfd_lock, fl);
             return i;
         }
@@ -183,12 +181,6 @@ memfd_t *memfd_get(uint32_t id)
     if (id >= MEMFD_MAX) return (void *)0;
     if (!s_memfds[id].in_use) return (void *)0;
     return &s_memfds[id];
-}
-
-memfd_t *memfd_from_fd(int fd, void *proc_ptr)
-{
-    vfs_file_t *f = fd_resolve((aegis_process_t *)proc_ptr, fd, &g_memfd_ops);
-    return f ? memfd_get((uint32_t)(uintptr_t)f->priv) : (memfd_t *)0;
 }
 
 /* ── Truncate ──────────────────────────────────────────────────────────── */
@@ -338,7 +330,7 @@ int memfd_get_page_ref(uint32_t id, uint32_t pi, uint64_t *phys_out)
 
 /* ── Open fd ───────────────────────────────────────────────────────────── */
 
-int memfd_open_fd(uint32_t id, void *proc_ptr)
+int memfd_open_fd(uint32_t id, void *proc_ptr, int cloexec)
 {
     aegis_process_t *proc = (aegis_process_t *)proc_ptr;
     vfs_file_t file = {
@@ -346,17 +338,8 @@ int memfd_open_fd(uint32_t id, void *proc_ptr)
         .priv = (void *)(uintptr_t)id,
         .offset = 0,
         .size = 0,
-        .flags = VFS_O_RDWR,
+        .flags = VFS_O_RDWR | (cloexec ? VFS_FD_CLOEXEC : 0),
         .kflags = 0,
     };
-    irqflags_t fl = spin_lock_irqsave(&proc->fd_table->lock);
-    for (int i = 0; i < PROC_MAX_FDS; i++) {
-        if (!proc->fd_table->fds[i].ops) {
-            proc->fd_table->fds[i] = file;
-            spin_unlock_irqrestore(&proc->fd_table->lock, fl);
-            return i;
-        }
-    }
-    spin_unlock_irqrestore(&proc->fd_table->lock, fl);
-    return -1;
+    return fd_table_install(proc->fd_table, &file);
 }

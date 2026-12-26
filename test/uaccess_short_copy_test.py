@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Static regression check for fail-closed fault-contained user copies."""
 
-import pathlib
 import re
 
+from c_source import ROOT
 
-ROOT = pathlib.Path(__file__).resolve().parents[1]
 HEADER = (ROOT / "kernel/mm/uaccess_user.h").read_text()
 POLL = (ROOT / "kernel/syscall/sys_poll.c").read_text()
 DIR = (ROOT / "kernel/syscall/sys_dir.c").read_text()

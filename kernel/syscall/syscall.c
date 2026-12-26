@@ -14,33 +14,67 @@ syscall_dispatch(syscall_frame_t *frame, uint64_t num,
                  uint64_t arg4, uint64_t arg5, uint64_t arg6)
 {
 #ifdef __aarch64__
-    /* ARM64 Linux uses different syscall numbers than x86-64.
-     * musl compiled for aarch64 emits ARM64 numbers. Translate the
-     * most common ones to x86-64 numbers used by the dispatch table.
-     * This avoids duplicating the entire switch table. */
+    /* Translate musl's AArch64 numbers to the shared x86-64 table.
+     * Only explicitly supported calls may enter that table. An untranslated
+     * number can name an unrelated operation there (e.g. 231 = exit_group). */
     switch (num) {
-    /* File I/O */
+    /* Files, directories and descriptors */
     case  17: num = 79;  break;  /* getcwd */
-    case  23: num = 33;  break;  /* dup */
+    case  19: num = 290; break;  /* eventfd2 */
+    case  20: num = 291; break;  /* epoll_create1 */
+    case  21: num = 233; break;  /* epoll_ctl */
+    case  22: num = 281; break;  /* epoll_pwait */
+    case  23: num = 32;  break;  /* dup */
     case  24: num = 292; break;  /* dup3 */
-    case 165: num = 98;  break;  /* getrusage */
-    case  88: num = 280; break;  /* utimensat (same arg order) */
     case  25: num = 72;  break;  /* fcntl */
+    case  26: num = 294; break;  /* inotify_init1 */
+    case  27: num = 254; break;  /* inotify_add_watch */
     case  29: num = 16;  break;  /* ioctl */
-    case  35:                                /* unlinkat(dirfd,path,flags) */
-        /* AT_REMOVEDIR (0x200) selects rmdir. aarch64 has no rmdir syscall —
-         * musl's rmdir() IS unlinkat+AT_REMOVEDIR — so dropping the flag made
-         * every rmdir on arm64 an unlink of a directory, which fails. */
+    /* These legacy handlers resolve names from the CWD. Like renameat,
+     * refuse a directory descriptor rather than silently substituting CWD.
+     * openat has its own directory-aware implementation. */
+    case  34:                    /* mkdirat */
+    case  48:                    /* faccessat */
+    case  53:                    /* fchmodat */
+        if ((int32_t)arg1 != -100) return SYS_ERR(ENOSYS);
+        num = num == 34 ? 83 : num == 48 ? 21 : 90;
+        arg1 = arg2; arg2 = arg3;
+        break;
+    case  35:                    /* unlinkat, including AT_REMOVEDIR */
+        if ((int32_t)arg1 != -100) return SYS_ERR(ENOSYS);
+        if (arg3 & ~0x200ULL) return SYS_ERR(EINVAL);
         num = (arg3 & 0x200) ? 84 : 87;
         arg1 = arg2;
         break;
-    case  46: num = 77;  break;  /* ftruncate — real (was stubbed to fstat, so
-                                  * memfds never got sized: Lumen's client surface
-                                  * mmap then failed → GUI clients got EIO) */
-    case  48: num = 21; arg1 = arg2; arg2 = arg3; break; /* faccessat → access (skip dirfd) */
+    case  36:                    /* symlinkat */
+        if ((int32_t)arg2 != -100) return SYS_ERR(ENOSYS);
+        num = 88; arg2 = arg3; break;
+    case  37:                    /* linkat */
+        if ((int32_t)arg1 != -100 || (int32_t)arg3 != -100 || arg5)
+            return SYS_ERR(ENOSYS);
+        num = 86; arg1 = arg2; arg2 = arg4; break;
+    case  38:                    /* renameat */
+    case 276:                    /* renameat2 */
+        /* Only renameat2 supplies flags. Never drop RENAME_NOREPLACE or
+         * reinterpret a directory-relative rename against the CWD. */
+        if ((num == 276 && arg5 != 0) ||
+            (int32_t)arg1 != -100 || (int32_t)arg3 != -100) /* AT_FDCWD */
+            return SYS_ERR(ENOSYS);
+        num = 82; arg1 = arg2; arg2 = arg4; break;
+    case  39: num = 166; break;  /* umount2 */
+    case  40: num = 165; break;  /* mount */
+    case  46: num = 77;  break;  /* ftruncate */
     case  49: num = 80;  break;  /* chdir */
+    case  52: num = 91;  break;  /* fchmod */
+    case  54:                    /* fchownat, including AT_SYMLINK_NOFOLLOW */
+        if ((int32_t)arg1 != -100 || (arg5 & ~0x100ULL)) return SYS_ERR(ENOSYS);
+        num = (arg5 & 0x100) ? 94 : 92;
+        arg1 = arg2; arg2 = arg3; arg3 = arg4;
+        break;
+    case  55: num = 93;  break;  /* fchown */
     case  56: num = 257; break;  /* openat */
     case  57: num = 3;   break;  /* close */
+    case  59: num = 293; break;  /* pipe2 */
     case  61: num = 217; break;  /* getdents64 */
     case  62: num = 8;   break;  /* lseek */
     case  63: num = 0;   break;  /* read */
@@ -49,83 +83,62 @@ syscall_dispatch(syscall_frame_t *frame, uint64_t num,
     case  66: num = 20;  break;  /* writev */
     case  67: num = 17;  break;  /* pread64 */
     case  68: num = 18;  break;  /* pwrite64 */
-    case  73: num = 271; break;  /* ppoll (aarch64 has no poll; musl poll()→ppoll) */
-    case  72: num = 270; break;  /* pselect6 (aarch64 has no select; musl select()→pselect6) */
-    case  36: num = 88; arg2 = arg3; break;  /* symlinkat(target,dirfd,link) → symlink(target,link): dirfd is arg2, keep target=arg1 */
-    case  37: num = 86; arg1 = arg2; arg2 = arg4; break;  /* linkat → link (skip dirfds) */
-    case  78: num = 89; arg1 = arg2; arg2 = arg3; arg3 = arg4; break;  /* readlinkat → readlink (skip dirfd) */
-    case  53: num = 90; arg1 = arg2; arg2 = arg3; break;  /* fchmodat → chmod (skip dirfd+flags) */
-    case  54:                                /* fchownat(dirfd,path,uid,gid,flags) */
-        /* AT_SYMLINK_NOFOLLOW (0x100) → lchown: musl's lchown() is this call,
-         * and following the link would re-own whatever it points at. */
-        num = (arg5 & 0x100) ? 94 : 92;
-        arg1 = arg2; arg2 = arg3; arg3 = arg4;
-        break;
-    case  79:                    /* newfstatat(dirfd,path,statbuf,flags) */
-        /* musl's whole stat family goes through this on aarch64 (no legacy
-         * stat/lstat there). AT_SYMLINK_NOFOLLOW (0x100) picks lstat: dropping
-         * it made lstat() FOLLOW symlinks on arm64, so callers that walk a tree
-         * (a recursive copy or delete) saw a symlink-to-directory as a real
-         * directory and descended out of the tree they were given.
-         * dirfd is assumed AT_FDCWD/absolute. */
+    case  72: num = 270; break;  /* pselect6 */
+    case  73: num = 271; break;  /* ppoll */
+    case  78:                    /* readlinkat */
+        if ((int32_t)arg1 != -100) return SYS_ERR(ENOSYS);
+        num = 89; arg1 = arg2; arg2 = arg3; arg3 = arg4; break;
+    case  79:                    /* newfstatat, including AT_SYMLINK_NOFOLLOW */
+        if ((int32_t)arg1 != -100 || (arg4 & ~0x100ULL)) return SYS_ERR(ENOSYS);
         num = (arg4 & 0x100) ? 6 : 4;
         arg1 = arg2; arg2 = arg3;
         break;
-    case  40: num = 165; break;  /* mount   (aarch64 __NR_mount == 40) */
-    case  39: num = 166; break;  /* umount2 (aarch64 __NR_umount2 == 39; must
-                                  * translate — untranslated it would fall
-                                  * through to internal 39 = getpid) */
     case  80: num = 5;   break;  /* fstat */
     case  81: num = 162; break;  /* sync */
-    case  82: num = 74; break;  /* fsync */
-    case  83: num = 75; break;  /* fdatasync */
-    /* Process */
+    case  82: num = 74;  break;  /* fsync */
+    case  83: num = 75;  break;  /* fdatasync */
+    case  88: num = 280; break;  /* utimensat */
+
+    /* Process, signal and time */
     case  93: num = 60;  break;  /* exit */
     case  94: num = 231; break;  /* exit_group */
     case  96: num = 218; break;  /* set_tid_address */
-    case  99: num = 273; break;  /* set_robust_list */
+    case  98: num = 202; break;  /* futex */
     case 101: num = 35;  break;  /* nanosleep */
     case 112: num = 227; break;  /* clock_settime */
     case 113: num = 228; break;  /* clock_gettime */
-    case 115: num = 230; break;  /* clock_nanosleep (real; honors clk_id+TIMER_ABSTIME) */
-    case 124: num = 24;  break;  /* sched_yield (real yield, not nanosleep(0)) */
+    case 115: num = 230; break;  /* clock_nanosleep */
+    case 123: num = 204; break;  /* sched_getaffinity */
+    case 124: num = 24;  break;  /* sched_yield */
     case 129: num = 62;  break;  /* kill */
-    case 130: num = 130; break;  /* rt_sigsuspend */
-    case 131: num = 234; break;  /* tgkill (aarch64 __NR_tgkill == 131; real — was
-                                  * (mis)stubbed to rt_sigaction, a lying syscall
-                                  * that broke musl raise()/abort()/pthread_kill) */
-    case 132: num = 131; break;  /* sigaltstack (aarch64 __NR_sigaltstack == 132) */
+    case 131: num = 234; break;  /* tgkill */
+    case 132: num = 131; break;  /* sigaltstack */
+    case 133: num = 130; break;  /* rt_sigsuspend */
     case 134: num = 13;  break;  /* rt_sigaction */
     case 135: num = 14;  break;  /* rt_sigprocmask */
     case 139: num = 15;  break;  /* rt_sigreturn */
+    case 144: num = 106; break;  /* setgid */
+    case 146: num = 105; break;  /* setuid */
+    case 154: num = 109; break;  /* setpgid */
+    case 155: num = 121; break;  /* getpgid */
+    case 157: num = 112; break;  /* setsid */
+    case 158: num = 115; break;  /* getgroups */
+    case 159: num = 116; break;  /* setgroups */
     case 160: num = 63;  break;  /* uname */
+    case 161: num = 170; break;  /* sethostname */
+    case 163: num = 97;  break;  /* getrlimit */
+    case 164: num = 160; break;  /* setrlimit */
+    case 165: num = 98;  break;  /* getrusage */
+    case 166: num = 95;  break;  /* umask */
     case 172: num = 39;  break;  /* getpid */
     case 173: num = 110; break;  /* getppid */
     case 174: num = 102; break;  /* getuid */
     case 175: num = 107; break;  /* geteuid */
     case 176: num = 104; break;  /* getgid */
     case 177: num = 108; break;  /* getegid */
-    case 178: num = 186; break;  /* gettid (real; internal 186 → sys_gettid) */
-    case 214: num = 12;  break;  /* brk */
-    case 215: num = 11;  break;  /* munmap */
-    case  22: num = 281; break;  /* epoll_pwait (aarch64 __NR_epoll_pwait == 22).
-                                  * aarch64 has NO epoll_wait — 22 is the only
-                                  * epoll wait entry point, and musl's
-                                  * epoll_wait() calls it. Untranslated it fell
-                                  * through to the x86 table, where 22 is
-                                  * pipe(2) — so epoll_wait on arm64 wrote two
-                                  * fds into the caller's event buffer and
-                                  * returned. Same shape as the epoll_ctl bug
-                                  * below. */
-    case  21: num = 233; break;  /* epoll_ctl (aarch64 __NR_epoll_ctl == 21).
-                                  * Untranslated, 21 fell through to the x86
-                                  * dispatch and hit sys_access — so epoll_ctl
-                                  * was UNREACHABLE on arm64 and silently did
-                                  * something else entirely. */
-    case  26: num = 294; break;  /* inotify_init1 */
-    case  27: num = 254; break;  /* inotify_add_watch */
-    case  28: num = 255; break;  /* inotify_rm_watch (unimplemented) */
-    case 220: {                 /* arm64 clone: TLS precedes child_tid */
+    case 178: num = 186; break;  /* gettid */
+    case 179: num = 99;  break;  /* sysinfo */
+    case 220: {                  /* clone: TLS precedes child_tid on AArch64 */
         uint64_t tls = arg4;
         arg4 = arg5;
         arg5 = tls;
@@ -133,48 +146,57 @@ syscall_dispatch(syscall_frame_t *frame, uint64_t num,
         break;
     }
     case 221: num = 59;  break;  /* execve */
-    case 216: num = 25;  break;  /* mremap (aarch64 __NR_mremap == 216) */
-    case 222: num = 9;   break;  /* mmap */
-    case 226: num = 10;  break;  /* mprotect */
-    case 233: num = 95;  break;  /* umask */
-    case 260: num = 61;  break;  /* wait4 → waitpid */
-    case 261: num = 62;  break;  /* kill */
-    case  59: num = 293; break;  /* pipe2 (aarch64 __NR_pipe2 == 59; was wrongly
-                                  * 281 — so real pipe2 calls fell through to
-                                  * internal 59 = execve and returned EFAULT,
-                                  * breaking every shell pipeline) */
-    case 291: num = 0x7fffffff; break;
-                                 /* statx: aarch64 __NR_statx == 291 (NOT arch_prctl, which
-                                  * doesn't exist on aarch64). Force an unhandled number so
-                                  * dispatch returns ENOSYS and musl falls back to
-                                  * newfstatat/fstat above. Was wrongly → arch_prctl(158). */
-    /* Directory */
-    case  34: num = 83; arg1 = arg2; arg2 = arg3; break; /* mkdirat → mkdir (skip dirfd) */
-    /* renameat2 → rename. flags (arg5) MUST be 0: RENAME_NOREPLACE is the
-     * standard TOCTOU-safe "create or fail" primitive, and silently dropping
-     * it degrades it into a CLOBBERING rename — the caller believes it cannot
-     * overwrite and it can. Reject rather than lie. */
-    case  38:
-        if (arg5 != 0) return SYS_ERR(ENOSYS);
-        num = 82; arg1 = arg2; arg2 = arg4; break;
+    case 260: num = 61;  break;  /* wait4 */
+    case 261: num = 302; break;  /* prlimit64 */
+    case 278: num = 318; break;  /* getrandom */
+    case 283: num = 324; break;  /* membarrier */
+
     /* Networking */
     case 198: num = 41;  break;  /* socket */
+    case 199: num = 53;  break;  /* socketpair */
     case 200: num = 49;  break;  /* bind */
     case 201: num = 50;  break;  /* listen */
-    case 202: num = 43;  break;  /* accept (was wrongly mapped to 42=connect) */
+    case 202: num = 43;  break;  /* accept */
     case 203: num = 42;  break;  /* connect */
     case 204: num = 51;  break;  /* getsockname */
+    case 205: num = 52;  break;  /* getpeername */
     case 206: num = 44;  break;  /* sendto */
     case 207: num = 45;  break;  /* recvfrom */
     case 208: num = 54;  break;  /* setsockopt */
     case 209: num = 55;  break;  /* getsockopt */
     case 210: num = 48;  break;  /* shutdown */
-    case 211: num = 46;  break;  /* sendmsg — SCM_RIGHTS fd passing (Lumen surfaces) */
-    case 212: num = 47;  break;  /* recvmsg — SCM_RIGHTS fd passing (Lumen surfaces) */
-    case 278: num = 318; break;  /* getrandom */
-    case 279: num = 319; break;  /* memfd_create — GUI client surfaces (Lumen) */
-    case  98: num = 202; break;  /* futex */
-    /* Unrecognized numbers fall through — dispatch returns ENOSYS */
+    case 211: num = 46;  break;  /* sendmsg */
+    case 212: num = 47;  break;  /* recvmsg */
+    case 242: num = 288; break;  /* accept4 */
+
+    /* Memory */
+    case 214: num = 12;  break;  /* brk */
+    case 215: num = 11;  break;  /* munmap */
+    case 216: num = 25;  break;  /* mremap */
+    case 222: num = 9;   break;  /* mmap */
+    case 226: num = 10;  break;  /* mprotect */
+    case 228: num = 149; break;  /* mlock */
+    case 229: num = 150; break;  /* munlock */
+    case 230: num = 151; break;  /* mlockall */
+    case 231: num = 152; break;  /* munlockall */
+    case 233: num = 28;  break;  /* madvise */
+    case 279: num = 319; break;  /* memfd_create */
+
+    /* Older LoricaOS binaries issue these Aegis calls directly. */
+    case 105: case 106:          /* libauth setuid / setgid */
+    case 170:                    /* hostname */
+    case 217:                    /* Vigil service directory scan */
+        break;
+    case 169:                    /* Aegis poweroff / reboot, not gettimeofday */
+        if (arg1 > 1) return SYS_ERR(ENOSYS);
+        break;
+    case 360: case 362: case 364: /* Aegis setfg, cap_query, auth_session */
+    case 441:                     /* epoll_pwait2 */
+        break;
+    default:
+        /* The private 500+ range is shared. Its own default rejects holes. */
+        if (num < 500) return SYS_ERR(ENOSYS);
+        break;
     }
 #endif
     /* DIAG: record the syscall this task is entering so /proc/tasks can show
@@ -213,14 +235,7 @@ syscall_dispatch(syscall_frame_t *frame, uint64_t num,
     case  9: return sys_mmap(arg1, arg2, arg3, arg4, arg5, arg6);
     case 11: return sys_munmap(arg1, arg2);
     case 25: return sys_mremap(arg1, arg2, arg3, arg4, arg5);
-    /* madvise(28): advisory only — accept as a no-op success. Aegis has no
-     * page-cache RSS to release, so MADV_DONTNEED/FREE/WILLNEED are all benign.
-     * Returning ENOSYS (the default) crashes apps that VERIFY the result — e.g.
-     * Ladybird's LibGC BlockAllocator decommits heap blocks via
-     * madvise(MADV_DONTNEED) and VERIFY_NOT_REACHEs on failure (SIGILL in
-     * WebContent, killing the render before it can paint). The GC placement-news
-     * reused blocks, so not actually freeing/zeroing the pages is correct. */
-    case 28: (void)arg1; (void)arg2; (void)arg3; return 0;
+    case 28: return sys_madvise(arg1, arg2, arg3);
     case 12: return sys_brk(arg1);
     case 72: return sys_fcntl(arg1, arg2, arg3);
     case 13: return sys_rt_sigaction(arg1, arg2, arg3, arg4);
@@ -232,16 +247,14 @@ syscall_dispatch(syscall_frame_t *frame, uint64_t num,
     case 39: return sys_getpid();
     case 56: return sys_clone(frame, arg1, arg2, arg3, arg4, arg5, arg1, arg2, arg3);
     case 57: return sys_fork(frame, arg1, arg2, arg3);
-    /* vfork (58): implemented as fork. POSIX permits this — a conforming vfork
-     * child only execs or _exits, which a plain fork satisfies. musl's vfork()
-     * issues the raw syscall (it does NOT go through clone), so without this
-     * case fork-heavy tools that vfork+exec (gcc spawning cc1/as, shells) get
-     * ENOSYS. No shared-address-space semantics are provided; none are required
-     * by conforming callers. */
-    case 58: return sys_vfork(frame, arg1, arg2, arg3);  /* true vfork (CLONE_VM|VFORK) */
+    /* vfork borrows the parent's address space until exec or exit. Preserve
+     * the caller's registers even though the syscall takes no arguments. */
+    case 58: return sys_vfork(frame, arg1, arg2, arg3);
     case 59: return sys_execve(frame, arg1, arg2, arg3);
     case 60: return sys_exit(arg1);
-    case 61: return sys_waitpid(arg1, arg2, arg3);
+    case 61: /* wait4: refuse unsupported accounting before reaping. */
+        if (arg4) return SYS_ERR(EOPNOTSUPP);
+        return sys_waitpid(arg1, arg2, arg3);
     case 62: return sys_kill(arg1, arg2);
     case 234: return sys_tgkill(arg1, arg2, arg3);
     case 360: return sys_setfg(arg1);
@@ -253,9 +266,11 @@ syscall_dispatch(syscall_frame_t *frame, uint64_t num,
     case 104: return sys_getgid();
     case 105: return sys_setuid(arg1);
     case 106: return sys_setgid(arg1);
-    /* setgroups(116): Aegis has no supplementary groups — accept as a no-op so
-     * initgroups()-based privilege drops (e.g. tinysshd's dropuidgid) succeed. */
-    case 116: return 0;
+    /* There are no supplementary memberships to report or clear. */
+    case 115: return (int32_t)arg1 < 0 ? SYS_ERR(EINVAL) : 0;  /* getgroups */
+    case 116:  /* setgroups */
+        if (arg1 > 65536) return SYS_ERR(EINVAL);
+        return arg1 ? SYS_ERR(EOPNOTSUPP) : 0;
     case 107: return sys_geteuid();
     case 108: return sys_getegid();
     case 110: return sys_getppid();
@@ -271,7 +286,6 @@ syscall_dispatch(syscall_frame_t *frame, uint64_t num,
     case 186: return sys_gettid();
     case 218: return sys_set_tid_address(arg1);
     case 231: return sys_exit_group(arg1);
-    case 273: return sys_set_robust_list(arg1, arg2);
     case 293: return sys_pipe2(arg1, arg2);
     case 290: return sys_eventfd2(arg1, arg2); /* eventfd2 */
     case 284: return sys_eventfd2(arg1, 0);    /* eventfd */
@@ -289,12 +303,17 @@ syscall_dispatch(syscall_frame_t *frame, uint64_t num,
     case  86: return sys_link(arg1, arg2);
     case 280: return sys_utimensat(arg1, arg2, arg3, arg4);
     case 257: return sys_openat(arg1, arg2, arg3, arg4);
+    case 262: /* newfstatat: match the existing AArch64 CWD-only subset */
+        if ((int32_t)arg1 != -100 || (arg4 & ~0x100ULL)) return SYS_ERR(ENOSYS);
+        return (arg4 & 0x100) ? sys_lstat(arg2, arg3) : sys_stat(arg2, arg3);
     case 162: return sys_sync();
     case 165: return sys_mount(arg1, arg2, arg3, arg4, arg5);   /* mount   */
     case 166: return sys_umount(arg1, arg2);                    /* umount2 */
     case  74: case 75: return sys_fsync(arg1);
     case 227: return sys_clock_settime(arg1, arg2);
     case 228: return sys_clock_gettime(arg1, arg2);
+    case  96: return sys_gettimeofday(arg1, arg2);
+    case 201: return sys_time(arg1);
     case  41: return sys_socket(arg1, arg2, arg3);
     case  42: return sys_connect(arg1, arg2, arg3);
     case  43: return sys_accept(arg1, arg2, arg3);
@@ -350,22 +369,16 @@ syscall_dispatch(syscall_frame_t *frame, uint64_t num,
     case 520: return sys_cap_rights_limit(arg1, arg2, arg3);
     case AEGIS_SYS_ADMIN_SELF: return sys_admin_self(); /* explicit credential issuance */
     case 362: return sys_cap_query(arg1, arg2, arg3);
-    /* 363 (sys_cap_grant_runtime) removed: retired in Phase 46c, zero callers,
-     * and a live "inject a cap into any PID" primitive is attack surface. */
+    /* Leave 363 unimplemented. Arbitrary cross-process grants bypass policy. */
     case  77: return sys_ftruncate(arg1, arg2);
     case 319: return sys_memfd_create(arg1, arg2);
     case 169: return sys_reboot(arg1);
-    /* mlock family (149-152): no-op success. Aegis has no swap — all mapped
-     * memory is already resident, so locking/unlocking is meaningless. Returning
-     * ENOSYS broke Ladybird's RequestServer spawn (musl posix_spawn/startup
-     * calls munlock → ENOSYS → "Could not launch RequestServer"). */
-    case 149: return 0;  /* mlock */
-    case 150: return 0;  /* munlock */
-    case 151: return 0;  /* mlockall */
+    /* Demand paging means no swap alone cannot promise page residency.
+     * Leave mlock, mlockall and prctl unimplemented. libc also unlocks
+     * ranges during startup, which is valid with no outstanding locks. */
+    case 150: return sys_munlock(arg1, arg2);
     case 152: return 0;  /* munlockall */
-    case 157: return 0;                       /* prctl — no-op */
     case 160: return sys_prlimit64(0, arg1, arg2, 0); /* setrlimit */
-    case 239: return 0;                       /* get_mempolicy — no NUMA */
     case  99: return sys_sysinfo(arg1);
     case 204: return sys_sched_getaffinity(arg1, arg2, arg3);
     case 302: return sys_prlimit64(arg1, arg2, arg3, arg4);
@@ -373,7 +386,8 @@ syscall_dispatch(syscall_frame_t *frame, uint64_t num,
     case 254: return sys_inotify_add_watch(arg1, arg2, arg3);
     case  17: return sys_pread64(arg1, arg2, arg3, arg4);
     case  18: return sys_pwrite64(arg1, arg2, arg3, arg4);
-    case 324: return 0;                       /* membarrier — no-op (UP-ish) */
+    case 324: /* membarrier: QUERY reports an empty set of commands. */
+        return (arg1 == 0 && arg2 == 0) ? 0 : SYS_ERR(EINVAL);
     default:
         return SYS_ERR(ENOSYS);
     }

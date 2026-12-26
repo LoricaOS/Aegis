@@ -3,9 +3,8 @@
  * Implements the fs_ops vtable so a build with CONFIG_FS_FAT mounts a FAT32
  * volume as the VFS root/disk backend in place of ext2 — small (~third of
  * ext2's code), and the on-disk format every SD card and PC already speaks.
- * The tradeoff is no Unix ownership/permissions: FAT has none, so check_perm
- * allows and get_*_ino report absent. Authority still comes from the capability
- * layer at the syscall boundary, which is what actually gates access.
+ * FAT has no Unix ownership or permissions. Authority comes from the
+ * capability layer at the syscall boundary.
  *
  * FAT has no inodes; we synthesize a stable inode number from a directory
  * entry's on-disk location:  ino = (entry_lba << 5) | entry_index  (index 0..15
@@ -18,12 +17,12 @@
  * updating every FAT copy + the directory entry. create/mkdir/unlink/rmdir/
  * rename/truncate are supported; long filenames (VFAT LFN) are read (reassembled)
  * and generated on create; names are case-insensitive; FAT dates decode into the
- * inode times. No Unix permissions — FAT has none; chmod/chown are accepted
- * no-ops, authority is the capability layer. Known gaps: FSInfo free-count is not
+ * inode times. Metadata setters return -EOPNOTSUPP. FSInfo free-count is not
  * updated (a hint only), and a moved directory's ".." still points at its old
  * parent.
  */
 #include "fs_ops.h"
+#include "fat_disk.h"
 #include "vfs.h"
 #include "blkdev.h"
 #include "printk.h"
@@ -37,13 +36,6 @@
 #define SECTOR       512u
 #define DIRENT_SIZE  32u
 #define FAT_ROOT_INO 1u
-#define FAT_EOC      0x0FFFFFF8u    /* >= this = end-of-chain              */
-#define ATTR_RO      0x01
-#define ATTR_HIDDEN  0x02
-#define ATTR_SYSTEM  0x04
-#define ATTR_VOLUME  0x08
-#define ATTR_DIR     0x10
-#define ATTR_LFN     0x0F           /* long-name entry (skip in phase 4a)  */
 #define S_IFDIR_M    0040000
 #define S_IFREG_M    0100000
 
@@ -93,18 +85,6 @@ static void fat_lock_release(irqflags_t fl) {
 #ifdef CONFIG_KERNEL_TESTS
 static void fat_selftest(void);     /* create+write+read roundtrip on mount */
 #endif
-
-/* case-insensitive name compare — FAT names are case-insensitive (the kernel's
- * shared string.h has no strcmp anyway, only kmem*). */
-static int fat_streq(const char *a, const char *b) {
-    for (;; a++, b++) {
-        char ca = *a, cb = *b;
-        if (ca >= 'A' && ca <= 'Z') ca += 32;
-        if (cb >= 'A' && cb <= 'Z') cb += 32;
-        if (ca != cb) return 0;
-        if (!ca)      return 1;
-    }
-}
 
 /* All entry points use the same FAT name spelling before resolution and
  * policy checks. FAT has no symlinks, so lexical dot removal is authoritative. */
@@ -169,9 +149,7 @@ static int fat_next_checked(uint32_t cl, uint32_t *next) {
     uint8_t sec[SECTOR];
     uint32_t off = cl * 4;
     if (fat_read_lba(s_fat_lba + off / SECTOR, sec) != 0) return -EIO;
-    uint32_t v;
-    kmemcpy(&v, sec + (off % SECTOR), 4);
-    *next = v & 0x0FFFFFFFu;
+    *next = fat_get32(sec + off % SECTOR) & FAT_MASK;
     return 0;
 }
 
@@ -193,8 +171,8 @@ typedef struct {
 /* build "NAME.EXT" (lowercased) from an 8.3 raw entry; returns 0 if usable */
 static int decode_83(const uint8_t *e, char *out) {
     if (e[0] == 0x00 || e[0] == 0xE5) return -1;      /* free / deleted     */
-    if ((e[11] & ATTR_LFN) == ATTR_LFN) return -1;    /* long-name fragment */
-    if (e[11] & ATTR_VOLUME) return -1;               /* volume label       */
+    if ((e[11] & FAT_ATTR_LFN) == FAT_ATTR_LFN) return -1;    /* long-name fragment */
+    if (e[11] & FAT_ATTR_VOLUME) return -1;               /* volume label       */
     int n = 0;
     for (int i = 0; i < 8 && e[i] != ' '; i++) out[n++] = e[i];
     if (e[8] != ' ') {
@@ -208,16 +186,11 @@ static int decode_83(const uint8_t *e, char *out) {
 }
 
 static void fill_dirent(const uint8_t *e, fat_dirent_t *d) {
-    uint16_t hi, lo;
-    kmemcpy(&hi, e + 20, 2);
-    kmemcpy(&lo, e + 26, 2);
-    /* FAT32 cluster numbers are 28-bit; the top 4 bits of the on-disk field
-     * are reserved and must be ignored, not carried into arithmetic. */
-    d->first_cluster = (((uint32_t)hi << 16) | lo) & 0x0FFFFFFFu;
-    kmemcpy(&d->size, e + 28, 4);
+    d->first_cluster = fat_entry_cluster(e);
+    d->size = fat_get32(e + 28);
     d->attr = e[11];
-    kmemcpy(&d->mtime, e + 22, 2);
-    kmemcpy(&d->mdate, e + 24, 2);
+    d->mtime = fat_get16(e + 22);
+    d->mdate = fat_get16(e + 24);
 }
 
 /* fetch the directory entry a synthesized ino points at */
@@ -225,7 +198,7 @@ static int read_dirent(uint32_t ino, fat_dirent_t *d) {
     if (ino == FAT_ROOT_INO) {
         d->first_cluster = s_root_cluster;
         d->size = 0;
-        d->attr = ATTR_DIR;
+        d->attr = FAT_ATTR_DIR;
         d->mtime = d->mdate = 0;
         return 0;
     }
@@ -241,12 +214,9 @@ static int read_dirent(uint32_t ino, fat_dirent_t *d) {
  * Returns 1 if cb stopped, 0 at the end, or -EIO on a failed/corrupt walk. */
 typedef int (*dir_cb)(const char *name, uint32_t ino, const fat_dirent_t *d, void *ctx);
 
-/* the 13 UCS-2 char slots within a 32-byte LFN entry */
-static const int LFN_POS[13] = { 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30 };
-
 static int walk_dir(uint32_t dir_cluster, dir_cb cb, void *ctx) {
     uint8_t sec[SECTOR];
-    char lfn[260];
+    char lfn[FAT_LFN_BUFFER];
     int have_lfn = 0;
     uint32_t cl = dir_cluster;
     uint32_t steps = 0;
@@ -258,24 +228,12 @@ static int walk_dir(uint32_t dir_cluster, dir_cb cb, void *ctx) {
                 const uint8_t *e = sec + i * DIRENT_SIZE;
                 if (e[0] == 0x00) return 0;              /* end of directory */
                 if (e[0] == 0xE5) { have_lfn = 0; continue; }
-                if ((e[11] & ATTR_LFN) == ATTR_LFN) {    /* long-name fragment */
-                    if (e[0] & 0x40) { kmemset(lfn, 0, sizeof lfn); have_lfn = 1; }
-                    int seq = e[0] & 0x1F;
-                    /* seq is 1-based; seq==0 made base = -13 and the SIGNED
-                     * `base + k < 259` test below happily passed, writing 13
-                     * attacker-chosen bytes BELOW lfn[] into the adjacent
-                     * stack locals (sec[512], have_lfn, cl — corrupting cl
-                     * redirects the whole directory walk). 20 fragments × 13
-                     * chars covers the 255-char max long name. */
-                    if (seq < 1 || seq > 20) return -EIO;
-                    int base = (seq - 1) * 13;
-                    for (int k = 0; k < 13 && base + k < 259; k++) {
-                        uint16_t ch; kmemcpy(&ch, e + LFN_POS[k], 2);
-                        lfn[base + k] = (ch == 0 || ch == 0xFFFF) ? 0 : (char)(ch & 0xFF);
-                    }
+                if ((e[11] & FAT_ATTR_LFN) == FAT_ATTR_LFN) {    /* long-name fragment */
+                    if (fat_lfn_decode(lfn, e, FAT_LFN_LOW_BYTE)) return -EIO;
+                    if (e[0] & FAT_LFN_LAST) have_lfn = 1;
                     continue;
                 }
-                if (e[11] & ATTR_VOLUME) { have_lfn = 0; continue; }
+                if (e[11] & FAT_ATTR_VOLUME) { have_lfn = 0; continue; }
                 char sname[16];
                 const char *use = sname;
                 if (have_lfn && lfn[0]) use = lfn;
@@ -315,7 +273,7 @@ static int resolve(const char *path, uint32_t *ino_out, fat_dirent_t *d_out,
     while (*path == '/') path++;
     uint32_t cur_cluster = s_root_cluster;
     uint32_t cur_ino = FAT_ROOT_INO;
-    fat_dirent_t cur_d = { s_root_cluster, 0, ATTR_DIR, 0, 0 };
+    fat_dirent_t cur_d = { s_root_cluster, 0, FAT_ATTR_DIR, 0, 0 };
 
     while (*path) {
         char comp[256];
@@ -345,7 +303,7 @@ static int resolve(const char *path, uint32_t *ino_out, fat_dirent_t *d_out,
         }
 
         struct match_ctx m = { comp, 0, {0}, 0 };
-        if (!(cur_d.attr & ATTR_DIR)) return -ENOTDIR;
+        if (!(cur_d.attr & FAT_ATTR_DIR)) return -ENOTDIR;
         int walked = walk_dir(cur_cluster, match_cb, &m);
         if (walked < 0) return walked;
         if (!m.found) return -ENOENT;
@@ -377,7 +335,7 @@ static int64_t fat_count_free_clusters(void) {
         uint64_t end = (uint64_t)rel * ENTRIES_PER_SECTOR;
         if (end > end_cluster) end = end_cluster;
         for (; cluster < end; cluster++)
-            if ((entries[cluster - first] & 0x0FFFFFFFu) == 0)
+            if ((entries[cluster - first] & FAT_MASK) == 0)
                 free_clusters++;
     }
     return free_clusters;
@@ -394,20 +352,17 @@ static int fat_mount(const char *devname) {
         s_dev = 0;
         return -EIO;
     }
-    kmemcpy(&s_bps, bpb + 11, 2);
+    s_bps = fat_get16(bpb + 11);
     s_spc = bpb[13];
-    uint16_t reserved; kmemcpy(&reserved, bpb + 14, 2);
+    uint16_t reserved = fat_get16(bpb + 14);
     uint8_t nfats = bpb[16];
-    uint32_t fat_size; kmemcpy(&fat_size, bpb + 36, 4);
-    kmemcpy(&s_root_cluster, bpb + 44, 4);
-    uint32_t total; kmemcpy(&total, bpb + 32, 4);
+    uint32_t fat_size = fat_get32(bpb + 36);
+    s_root_cluster = fat_get32(bpb + 44);
+    uint32_t total = fat_get32(bpb + 32);
     /* BPB_TotSec32 is 0 on volumes small enough to use the 16-bit
      * BPB_TotSec16 field instead; fall back to it rather than treating 0 as
      * the sector count (which the validation below would reject). */
-    if (total == 0) {
-        uint16_t total16; kmemcpy(&total16, bpb + 19, 2);
-        total = total16;
-    }
+    if (total == 0) total = fat_get16(bpb + 19);
     if (s_bps != SECTOR || s_spc == 0 || nfats == 0 || fat_size == 0) {
         blkdev_release(s_dev);
         s_dev = 0; return -EINVAL;                  /* not a FAT32 volume    */
@@ -503,10 +458,7 @@ static int fat_path_under(const char *path, const char *tree)
 {
     uint32_t i = 0;
     while (tree[i]) {
-        char a = path[i], b = tree[i];
-        if (a >= 'A' && a <= 'Z') a += 32;
-        if (b >= 'A' && b <= 'Z') b += 32;
-        if (a != b) break;
+        if (fat_upper(path[i]) != fat_upper(tree[i])) break;
         i++;
     }
     if (tree[i] != '\0')
@@ -560,35 +512,14 @@ static int fat_lookup_parent(const char *path, uint32_t *pino, const char **base
 
 /* ---- fs_ops: inode-level -------------------------------------------- */
 
-/* FAT date/time (DOS format) -> unix epoch seconds */
-static uint32_t fat_time_unix(uint16_t date, uint16_t time) {
-    if (date == 0) return 0;
-    int y = 1980 + (date >> 9), mo = (date >> 5) & 15, d = date & 31;
-    int h = time >> 11, mi = (time >> 5) & 63, s = (time & 31) * 2;
-    /* The DOS month field is 4 bits, so a crafted directory entry can hold
-     * 0..15. Only the LOWER bound was clamped, and cum[] has 12 entries — a
-     * month of 13..15 indexed cum[12..14], reading up to 12 bytes past the end
-     * of a .rodata array. The value lands in i_mtime/i_atime/i_ctime, where an
-     * attacker who supplied the image can read it straight back out with
-     * stat() and solve for the leaked word (every other term of `days` is
-     * theirs). A removable-media .rodata infoleak, and UB besides. */
-    if (mo < 1)  mo = 1;
-    if (mo > 12) mo = 12;
-    if (d < 1)  d = 1;
-    static const int cum[] = { 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334 };
-    long days = (long)(y - 1970) * 365 + (y - 1969) / 4 + cum[mo - 1] + (d - 1);
-    if (mo > 2 && ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0)) days++;
-    return (uint32_t)(days * 86400L + h * 3600 + mi * 60 + s);
-}
-
 static void dirent_to_inode(const fat_dirent_t *d, ext2_inode_t *o) {
     kmemset(o, 0, sizeof *o);
-    o->i_mode = (d->attr & ATTR_DIR) ? (S_IFDIR_M | 0755) : (S_IFREG_M | 0644);
-    o->i_size = (d->attr & ATTR_DIR) ? 0 : d->size;
+    o->i_mode = (d->attr & FAT_ATTR_DIR) ? (S_IFDIR_M | 0755) : (S_IFREG_M | 0644);
+    o->i_size = (d->attr & FAT_ATTR_DIR) ? 0 : d->size;
     o->i_links_count = 1;
     o->i_uid = 0; o->i_gid = 0;
     o->i_blocks = (d->size + 511) / 512;
-    o->i_mtime = o->i_atime = o->i_ctime = fat_time_unix(d->mdate, d->mtime);
+    o->i_mtime = o->i_atime = o->i_ctime = fat_time_unix(d->mdate, d->mtime, 0);
 }
 
 static int fat_read_inode(uint32_t ino, ext2_inode_t *o) {
@@ -603,7 +534,7 @@ static int fat_read_inode(uint32_t ino, ext2_inode_t *o) {
 static int fat_read(uint32_t ino, void *buf, uint64_t off, uint32_t len) {
     fat_dirent_t d;
     if (read_dirent(ino, &d) != 0) return -ENOENT;
-    if (d.attr & ATTR_DIR) return -EISDIR;
+    if (d.attr & FAT_ATTR_DIR) return -EISDIR;
     if (off >= d.size) return 0;
     if (off + len > d.size) len = (uint32_t)(d.size - off);
 
@@ -642,14 +573,14 @@ static int rd_cb(const char *name, uint32_t ino, const fat_dirent_t *d, void *c)
     struct rd_ctx *r = c;
     if (r->cur == r->want) {
         int n = 0; while (name[n] && n < 255) { r->name[n] = name[n]; n++; } r->name[n] = 0;
-        *r->type = (d->attr & ATTR_DIR) ? 4 : 8;
+        *r->type = (d->attr & FAT_ATTR_DIR) ? 4 : 8;
         r->hit = 1; return 1;
     }
     r->cur++; return 0;
 }
 static int fat_readdir(uint32_t dir_ino, uint64_t index, char *name_out, uint8_t *type_out) {
     fat_dirent_t d;
-    if (read_dirent(dir_ino, &d) != 0 || !(d.attr & ATTR_DIR)) return -ENOTDIR;
+    if (read_dirent(dir_ino, &d) != 0 || !(d.attr & FAT_ATTR_DIR)) return -ENOTDIR;
     struct rd_ctx r = { index, 0, name_out, type_out, 0 };
     int walked = walk_dir(d.first_cluster, rd_cb, &r);
     if (walked < 0) return walked;
@@ -657,7 +588,7 @@ static int fat_readdir(uint32_t dir_ino, uint64_t index, char *name_out, uint8_t
 }
 
 static int64_t fat_file_size(uint32_t ino) { fat_dirent_t d; if (read_dirent(ino, &d)) return -ENOENT; return (int64_t)d.size; }
-static int fat_is_dir(uint32_t ino)    { fat_dirent_t d; if (read_dirent(ino, &d)) return 0; return (d.attr & ATTR_DIR) ? 1 : 0; }
+static int fat_is_dir(uint32_t ino)    { fat_dirent_t d; if (read_dirent(ino, &d)) return 0; return (d.attr & FAT_ATTR_DIR) ? 1 : 0; }
 static int fat_check_perm(uint32_t i, uint16_t u, uint16_t g, int w) { (void)i; (void)u; (void)g; (void)w; return 0; }
 static uint32_t fat_inode_gen(uint32_t i) { (void)i; return 0; }
 static int fat_readlink_ino(uint32_t i, char *b, uint32_t n) { (void)i; (void)b; (void)n; return -EINVAL; }
@@ -673,21 +604,20 @@ static int fat_write_lba(uint32_t lba, const void *buf) {
 /* FAT[cl] = val in every FAT copy (preserving the top 4 reserved bits) */
 static int fat_set(uint32_t cl, uint32_t val) {
     uint32_t off = cl * 4, rel = off / SECTOR, eo = off % SECTOR;
-    uint32_t next = val & 0x0FFFFFFFu;
+    uint32_t next = val & FAT_MASK;
     uint8_t sec[SECTOR];
     for (uint8_t f = 0; f < s_nfats; f++) {
         uint32_t lba = s_fat_lba + f * s_fat_size + rel;
         if (fat_read_lba(lba, sec) != 0) return -EIO;
-        uint32_t cur; kmemcpy(&cur, sec + eo, 4);
-        uint32_t entry = (cur & 0xF0000000u) | next;
-        kmemcpy(sec + eo, &entry, 4);
+        uint32_t cur = fat_get32(sec + eo);
+        fat_put32(sec + eo, (cur & ~FAT_MASK) | next);
         if (fat_write_lba(lba, sec) != 0) {
             if (f == 0) s_free_clusters = -1; /* primary write outcome unknown */
             return -EIO;
         }
         /* The primary FAT drives allocation, even if a later mirror fails. */
         if (f == 0 && s_free_clusters >= 0)
-            s_free_clusters += (next == 0) - ((cur & 0x0FFFFFFFu) == 0);
+            s_free_clusters += (next == 0) - ((cur & FAT_MASK) == 0);
     }
     return 0;
 }
@@ -695,21 +625,27 @@ static int fat_set(uint32_t cl, uint32_t val) {
 static int fat_zero_cluster(uint32_t cl);
 
 /* Allocate only initialized clusters, including sparse regular-file growth. */
-static uint32_t fat_alloc(void) {
+static int fat_alloc_checked(uint32_t *out) {
     uint8_t sec[SECTOR];
     uint32_t last = s_total_clusters + 2;
     for (uint32_t cl = s_next_free; cl < last; cl++) {
         uint32_t off = cl * 4;
-        if (fat_read_lba(s_fat_lba + off / SECTOR, sec) != 0) return 0;
-        uint32_t v; kmemcpy(&v, sec + (off % SECTOR), 4);
-        if ((v & 0x0FFFFFFFu) == 0) {
-            if (fat_set(cl, 0x0FFFFFFFu) != 0) return 0;
-            if (fat_zero_cluster(cl) != 0) { (void)fat_set(cl, 0); return 0; }
+        if (fat_read_lba(s_fat_lba + off / SECTOR, sec) != 0) return -EIO;
+        uint32_t v = fat_get32(sec + off % SECTOR);
+        if ((v & FAT_MASK) == 0) {
+            if (fat_set(cl, FAT_MASK) != 0) return -EIO;
+            if (fat_zero_cluster(cl) != 0) { (void)fat_set(cl, 0); return -EIO; }
             s_next_free = cl + 1;
-            return cl;
+            *out = cl;
+            return 0;
         }
     }
-    return 0;
+    return -ENOSPC;
+}
+
+static uint32_t fat_alloc(void) {
+    uint32_t cl;
+    return fat_alloc_checked(&cl) == 0 ? cl : 0;
 }
 
 static int fat_zero_cluster(uint32_t cl) {
@@ -719,14 +655,19 @@ static int fat_zero_cluster(uint32_t cl) {
     return 0;
 }
 
-static void fat_free_chain(uint32_t cl) {
+/* Only reclaim detached chains. If cleanup fails, leave the remainder
+ * allocated for repair rather than reporting a successful release. */
+static int fat_free_chain(uint32_t cl) {
+    if (!cl) return 0;
     uint32_t steps = 0;
     while (fat_cluster_ok(cl) && FAT_CHAIN_STEPS_OK(steps)) {
-        uint32_t nx = fat_next(cl);
-        fat_set(cl, 0);
+        uint32_t nx;
+        if (fat_next_checked(cl, &nx) != 0 || fat_set(cl, 0) != 0) return -EIO;
         if (cl < s_next_free) s_next_free = cl;
+        if (nx >= FAT_EOC) return 0;
         cl = nx; steps++;
     }
+    return -EIO;
 }
 
 /* basename -> 11-byte raw 8.3 (space-padded, upcased). -1 if it can't fit 8.3. */
@@ -737,24 +678,43 @@ static int to_83(const char *name, uint8_t raw[11]) {
     int stop = (dot < 0) ? len : dot, n = 0;
     for (int i = 0; i < stop; i++) {
         if (n >= 8) return -1;
-        char c = name[i]; if (c >= 'a' && c <= 'z') c -= 32;
-        raw[n++] = (uint8_t)c;
+        raw[n++] = fat_upper(name[i]);
     }
     if (dot >= 0) {
         int e = 0;
         for (const char *p = name + dot + 1; *p; p++) {
             if (e >= 3) return -1;
-            char c = *p; if (c >= 'a' && c <= 'z') c -= 32;
-            raw[8 + e++] = (uint8_t)c;
+            raw[8 + e++] = fat_upper(*p);
         }
     }
+    return 0;
+}
+
+/* Only a confirmed end-of-chain permits growth. Never write an entry
+ * into a new cluster unless every FAT copy accepted the link. */
+static int dir_advance(uint32_t *cl) {
+    uint32_t next;
+    if (!fat_cluster_ok(*cl) || fat_next_checked(*cl, &next) != 0) return -EIO;
+    if (next >= FAT_EOC) {
+        int rc = fat_alloc_checked(&next);
+        if (rc) return rc;
+        if (fat_set(*cl, next) != 0) {
+            /* A mirror failure can leave the primary pointing at next. */
+            uint32_t link;
+            if (!fat_next_checked(*cl, &link) && link >= FAT_EOC)
+                (void)fat_free_chain(next);
+            return -EIO;
+        }
+    }
+    if (!fat_cluster_ok(next)) return -EIO;
+    *cl = next;
     return 0;
 }
 
 /* find a free dir slot in dir_cluster (extending it if full) */
 static int find_free_slot(uint32_t dir_cluster, uint32_t *o_lba, uint32_t *o_idx) {
     uint8_t sec[SECTOR];
-    uint32_t cl = dir_cluster, prev = dir_cluster;
+    uint32_t cl = dir_cluster;
     uint32_t steps = 0;
     while (fat_cluster_ok(cl) && FAT_CHAIN_STEPS_OK(steps)) {
         for (uint32_t s = 0; s < s_spc; s++) {
@@ -765,26 +725,19 @@ static int find_free_slot(uint32_t dir_cluster, uint32_t *o_lba, uint32_t *o_idx
                 if (b == 0x00 || b == 0xE5) { *o_lba = lba; *o_idx = i; return 0; }
             }
         }
-        prev = cl; cl = fat_next(cl); steps++;
+        int rc = dir_advance(&cl);
+        if (rc) return rc;
+        steps++;
     }
-    uint32_t nc = fat_alloc();
-    if (!nc) return -ENOSPC;
-    fat_set(prev, nc);
-    *o_lba = cluster_lba(nc); *o_idx = 0;
-    return 0;
+    return -EIO;
 }
 
-static int write_entry(uint32_t lba, uint32_t idx, const uint8_t raw[11],
-                       uint8_t attr, uint32_t first, uint32_t size) {
-    uint8_t sec[SECTOR];
-    if (fat_read_lba(lba, sec) != 0) return -EIO;
-    uint8_t *e = sec + idx * DIRENT_SIZE;
+static void encode_entry(uint8_t *e, const uint8_t raw[11],
+                         uint8_t attr, uint32_t first, uint32_t size) {
     kmemset(e, 0, DIRENT_SIZE);
     kmemcpy(e, raw, 11);
     e[11] = attr;
-    uint16_t hi = (uint16_t)(first >> 16), lo = (uint16_t)(first & 0xFFFF);
-    kmemcpy(e + 20, &hi, 2); kmemcpy(e + 26, &lo, 2); kmemcpy(e + 28, &size, 4);
-    return fat_write_lba(lba, sec) == 0 ? 0 : -EIO;
+    fat_set_entry_data(e, first, size);
 }
 
 static int patch_entry(uint32_t ino, uint32_t first, uint32_t size) {
@@ -792,9 +745,20 @@ static int patch_entry(uint32_t ino, uint32_t first, uint32_t size) {
     uint32_t lba = ino >> 5, idx = ino & 31; uint8_t sec[SECTOR];
     if (fat_read_lba(lba, sec) != 0) return -EIO;
     uint8_t *e = sec + idx * DIRENT_SIZE;
-    uint16_t hi = (uint16_t)(first >> 16), lo = (uint16_t)(first & 0xFFFF);
-    kmemcpy(e + 20, &hi, 2); kmemcpy(e + 26, &lo, 2); kmemcpy(e + 28, &size, 4);
+    fat_set_entry_data(e, first, size);
     return fat_write_lba(lba, sec) == 0 ? 0 : -EIO;
+}
+
+/* Remove the reference before freeing any clusters. A failed directory
+ * write may leave the old name and its entire chain live on disk. */
+static int fat_remove_entry(uint32_t ino, uint32_t first) {
+    if (ino == FAT_ROOT_INO) return -EBUSY;
+    uint32_t lba = ino >> 5, idx = ino & 31;
+    uint8_t sec[SECTOR];
+    if (fat_read_lba(lba, sec) != 0) return -EIO;
+    sec[idx * DIRENT_SIZE] = 0xE5;
+    if (fat_write_lba(lba, sec) != 0) return -EIO;
+    return fat_free_chain(first);
 }
 
 /* split path into parent-dir cluster + basename */
@@ -812,27 +776,20 @@ static int split_parent(const char *path, uint32_t *parent_cluster, char base[25
     uint32_t pino; fat_dirent_t pd;
     int r = resolve(parent, &pino, &pd, 0, 0);
     if (r) return r;
-    if (!(pd.attr & ATTR_DIR)) return -ENOTDIR;
+    if (!(pd.attr & FAT_ATTR_DIR)) return -ENOTDIR;
     *parent_cluster = pd.first_cluster;
     return 0;
 }
 
 /* ---- long-name (LFN) generation on create ---------------------------- */
 
-static uint8_t lfn_checksum(const uint8_t raw[11]) {
-    uint8_t s = 0;
-    for (int i = 0; i < 11; i++) s = (uint8_t)(((s & 1) << 7) + (s >> 1) + raw[i]);
-    return s;
-}
-
 /* linear directory slot -> (lba, idx), extending the dir chain if needed */
 static int dir_slot(uint32_t dir_cluster, uint32_t slot, uint32_t *o_lba, uint32_t *o_idx) {
     uint32_t per = (uint32_t)s_spc * (SECTOR / DIRENT_SIZE);
     uint32_t ci = slot / per, within = slot % per, cl = dir_cluster;
     for (uint32_t k = 0; k < ci; k++) {
-        uint32_t nx = fat_next(cl);
-        if (nx >= FAT_EOC) { nx = fat_alloc(); if (!nx) return -ENOSPC; fat_set(cl, nx); }
-        cl = nx;
+        int rc = dir_advance(&cl);
+        if (rc) return rc;
     }
     *o_lba = cluster_lba(cl) + within / (SECTOR / DIRENT_SIZE);
     *o_idx = within % (SECTOR / DIRENT_SIZE);
@@ -840,19 +797,21 @@ static int dir_slot(uint32_t dir_cluster, uint32_t slot, uint32_t *o_lba, uint32
 }
 
 /* index of the first free (0x00-terminated) slot in the directory */
-static uint32_t dir_end_slot(uint32_t dir_cluster) {
+static int dir_end_slot(uint32_t dir_cluster, uint32_t *end) {
     uint8_t sec[SECTOR];
     uint32_t slot = 0, cl = dir_cluster;
     uint32_t steps = 0;
     while (fat_cluster_ok(cl) && FAT_CHAIN_STEPS_OK(steps)) {
         for (uint32_t s = 0; s < s_spc; s++) {
-            if (fat_read_lba(cluster_lba(cl) + s, sec) != 0) return slot;
+            if (fat_read_lba(cluster_lba(cl) + s, sec) != 0) return -EIO;
             for (uint32_t i = 0; i < SECTOR / DIRENT_SIZE; i++, slot++)
-                if (sec[i * DIRENT_SIZE] == 0x00) return slot;
+                if (sec[i * DIRENT_SIZE] == 0x00) { *end = slot; return 0; }
         }
-        cl = fat_next(cl); steps++;
+        if (fat_next_checked(cl, &cl) != 0) return -EIO;
+        if (cl >= FAT_EOC) { *end = slot; return 0; }
+        steps++;
     }
-    return slot;
+    return -EIO;
 }
 
 /* generate an 8.3 short name (BASE~1.EXT) to back a long name */
@@ -864,75 +823,78 @@ static void gen_short(const char *name, uint8_t raw[11]) {
     for (const char *p = name; *p && (!dot || p < dot) && bn < 6; p++) {
         char c = *p;
         if (c == ' ' || c == '.') continue;
-        if (c >= 'a' && c <= 'z') c -= 32;
-        raw[bn++] = (uint8_t)c;
+        raw[bn++] = fat_upper(c);
     }
     raw[6] = '~'; raw[7] = '1';
     if (dot) {
         int e = 0;
         for (const char *p = dot + 1; *p && e < 3; p++) {
-            char c = *p;
-            if (c >= 'a' && c <= 'z') c -= 32;
-            raw[8 + e++] = (uint8_t)c;
+            raw[8 + e++] = fat_upper(*p);
         }
     }
 }
 
-/* write the LFN entries (reverse order) + the backing 8.3 entry at the dir end */
-static int write_lfn_name(uint32_t dir_cluster, const char *name, uint8_t attr,
-                          uint32_t first, uint32_t size, const uint8_t raw[11]) {
+/* Write the LFN fragments and return the slot for the backing 8.3 entry.
+ * Only that final entry will reference the new cluster. */
+static int write_lfn_name(uint32_t dir_cluster, const char *name, const uint8_t raw[11],
+                          uint32_t *o_lba, uint32_t *o_idx) {
     int len = 0;
     for (const char *p = name; *p && len < 255; p++) len++;
-    int nent = (len + 12) / 13;
-    uint8_t csum = lfn_checksum(raw);
-    uint32_t end = dir_end_slot(dir_cluster);
-    for (int seq = nent; seq >= 1; seq--) {
-        uint8_t e[DIRENT_SIZE]; kmemset(e, 0, DIRENT_SIZE);
-        e[0] = (uint8_t)(seq | (seq == nent ? 0x40 : 0));
-        e[11] = ATTR_LFN; e[13] = csum;
-        int cbase = (seq - 1) * 13;
-        for (int k = 0; k < 13; k++) {
-            uint16_t ch;
-            int ci = cbase + k;
-            if (ci < len)       ch = (uint8_t)name[ci];
-            else if (ci == len) ch = 0;
-            else                ch = 0xFFFF;
-            kmemcpy(e + LFN_POS[k], &ch, 2);
-        }
+    unsigned nent = fat_lfn_count(len);
+    uint8_t csum = fat_lfn_checksum(raw);
+    uint32_t end;
+    int rc = dir_end_slot(dir_cluster, &end);
+    if (rc) return rc;
+    rc = dir_slot(dir_cluster, end + nent, o_lba, o_idx);
+    if (rc) return rc;
+    for (unsigned seq = nent; seq >= 1; seq--) {
+        uint8_t e[DIRENT_SIZE];
+        fat_lfn_encode(e, name, len, seq, csum);
         uint32_t lba, idx;
-        if (dir_slot(dir_cluster, end + (uint32_t)(nent - seq), &lba, &idx)) return -ENOSPC;
+        rc = dir_slot(dir_cluster, end + (uint32_t)(nent - seq), &lba, &idx);
+        if (rc) return rc;
         uint8_t sec[SECTOR];
         if (fat_read_lba(lba, sec)) return -EIO;
         kmemcpy(sec + idx * DIRENT_SIZE, e, DIRENT_SIZE);
         if (fat_write_lba(lba, sec)) return -EIO;
     }
-    uint32_t lba, idx;
-    if (dir_slot(dir_cluster, end + (uint32_t)nent, &lba, &idx)) return -ENOSPC;
-    return write_entry(lba, idx, raw, attr, first, size);
+    return 0;
 }
 
 static int fat_make(const char *path, int dir) {
     uint32_t pcl; char base[256];
-    int r = split_parent(path, &pcl, base);
+    int r = resolve(path, 0, 0, 0, 0);
+    if (r != -ENOENT) return r ? r : -EEXIST;
+    r = split_parent(path, &pcl, base);
     if (r) return r;
-    uint8_t attr = dir ? ATTR_DIR : 0x20 /* archive */;
-    uint32_t first = 0;
+    uint8_t attr = dir ? FAT_ATTR_DIR : 0x20 /* archive */;
+    uint32_t first = 0, lba, idx;
+    uint8_t sec[SECTOR], raw[11];
     if (dir) {
-        first = fat_alloc();
-        if (!first) return -ENOSPC;
-        uint8_t dot[11]; kmemset(dot, ' ', 11); dot[0] = '.';
-        write_entry(cluster_lba(first), 0, dot, ATTR_DIR, first, 0);
-        uint8_t dd[11]; kmemset(dd, ' ', 11); dd[0] = '.'; dd[1] = '.';
-        write_entry(cluster_lba(first), 1, dd, ATTR_DIR, pcl, 0);
+        r = fat_alloc_checked(&first);
+        if (r) return r;
+        kmemset(sec, 0, sizeof sec);
+        kmemset(raw, ' ', sizeof raw);
+        raw[0] = '.';
+        encode_entry(sec, raw, FAT_ATTR_DIR, first, 0);
+        raw[1] = '.';
+        encode_entry(sec + DIRENT_SIZE, raw, FAT_ATTR_DIR, pcl, 0);
+        if (fat_write_lba(cluster_lba(first), sec) != 0) {
+            (void)fat_free_chain(first);
+            return -EIO;
+        }
     }
-    uint8_t raw[11];
-    if (to_83(base, raw) == 0) {                    /* fits 8.3 — no LFN needed */
-        uint32_t lba, idx;
-        if (find_free_slot(pcl, &lba, &idx) != 0) return -ENOSPC;
-        return write_entry(lba, idx, raw, attr, first, 0);
+    if (to_83(base, raw) == 0) {
+        r = find_free_slot(pcl, &lba, &idx);
+    } else {
+        gen_short(base, raw);
+        r = write_lfn_name(pcl, base, raw, &lba, &idx);
     }
-    gen_short(base, raw);                            /* long name — LFN + 8.3 */
-    return write_lfn_name(pcl, base, attr, first, 0, raw);
+    if (!r && fat_read_lba(lba, sec) != 0) r = -EIO;
+    if (r) return fat_free_chain(first) ? -EIO : r;
+    encode_entry(sec + idx * DIRENT_SIZE, raw, attr, first, 0);
+    /* Once submitted, even a failed write may have published first. */
+    return fat_write_lba(lba, sec) == 0 ? 0 : -EIO;
 }
 
 /* Also gate creation/replacement when a sensitive name is currently absent. */
@@ -958,10 +920,7 @@ static int fat_create(const char *p, uint16_t m, int h) {
     (void)m;
     irqflags_t fl = fat_lock_acquire();
     if (fat_sensitive_write(p) != 0) { fat_lock_release(fl); return -EACCES; }
-    uint32_t existing;
-    int r = (!h && fat_path_guarded(p)) ? -EPERM
-          : (resolve(p, &existing, 0, 0, 0) == 0) ? -EEXIST
-          : fat_make(p, 0);
+    int r = (!h && fat_path_guarded(p)) ? -EPERM : fat_make(p, 0);
     fat_lock_release(fl);
     return r;
 }
@@ -969,10 +928,7 @@ static int fat_mkdir(const char *p, uint16_t m, int h) {
     (void)m;
     irqflags_t fl = fat_lock_acquire();
     if (fat_sensitive_write(p) != 0) { fat_lock_release(fl); return -EACCES; }
-    uint32_t existing;
-    int r = (!h && fat_path_guarded(p)) ? -EPERM
-          : (resolve(p, &existing, 0, 0, 0) == 0) ? -EEXIST
-          : fat_make(p, 1);
+    int r = (!h && fat_path_guarded(p)) ? -EPERM : fat_make(p, 1);
     fat_lock_release(fl);
     return r;
 }
@@ -987,12 +943,8 @@ static int fat_unlink(const char *path, int h) {
     uint32_t ino; fat_dirent_t d;
     int r = resolve(path, &ino, &d, 0, 0);
     if (r) { fat_lock_release(fl); return r; }
-    if (d.attr & ATTR_DIR) { fat_lock_release(fl); return -EISDIR; }
-    if (d.first_cluster >= 2) fat_free_chain(d.first_cluster);
-    uint32_t lba = ino >> 5, idx = ino & 31; uint8_t sec[SECTOR];
-    if (fat_read_lba(lba, sec) != 0) { fat_lock_release(fl); return -EIO; }
-    sec[idx * DIRENT_SIZE] = 0xE5;
-    r = fat_write_lba(lba, sec) == 0 ? 0 : -EIO;
+    if (d.attr & FAT_ATTR_DIR) { fat_lock_release(fl); return -EISDIR; }
+    r = fat_remove_entry(ino, d.first_cluster);
     fat_lock_release(fl);
     return r;
 }
@@ -1001,7 +953,7 @@ static int fat_unlink(const char *path, int h) {
 static int fat_write_impl(uint32_t ino, const void *buf, uint64_t off, uint32_t len) {
     fat_dirent_t d;
     if (read_dirent(ino, &d) != 0) return -ENOENT;
-    if (d.attr & ATTR_DIR) return -EISDIR;
+    if (d.attr & FAT_ATTR_DIR) return -EISDIR;
     if (!len) return 0;
     if (off > UINT32_MAX - len) return -ENOSPC;
     uint32_t start = off > d.size ? d.size : off;
@@ -1066,14 +1018,12 @@ static int fat_write(uint32_t ino, const void *buf, uint64_t off, uint32_t len) 
 
 static int fat_truncate(uint32_t ino) {
     fat_dirent_t d;
-    if (read_dirent(ino, &d) != 0) return -ENOENT;
-    if (d.attr & ATTR_DIR) return -EISDIR;
-    if (d.first_cluster >= 2) fat_free_chain(d.first_cluster);
-    return patch_entry(ino, 0, 0);
+    if (read_dirent(ino, &d) != 0) return -EIO;
+    if (d.attr & FAT_ATTR_DIR) return -EISDIR;
+    if (patch_entry(ino, 0, 0) != 0) return -EIO;
+    return fat_free_chain(d.first_cluster);
 }
 
-/* ---- ops FAT genuinely lacks (no perms / hard links / symlinks) ------ */
-static int fat_chmod(const char *p, uint16_t m, int h)  { (void)p; (void)m; (void)h; return 0; }  /* no-op: FAT has no mode */
 static int notempty_cb(const char *name, uint32_t ino, const fat_dirent_t *d, void *c) {
     (void)ino; (void)d;
     if (fat_streq(name, ".") || fat_streq(name, "..")) return 0;
@@ -1090,16 +1040,12 @@ static int fat_rmdir(const char *path, int h) {
     uint32_t ino; fat_dirent_t d;
     int r = resolve(path, &ino, &d, 0, 0);
     if (r) { fat_lock_release(fl); return r; }
-    if (!(d.attr & ATTR_DIR)) { fat_lock_release(fl); return -ENOTDIR; }
+    if (!(d.attr & FAT_ATTR_DIR)) { fat_lock_release(fl); return -ENOTDIR; }
     int nonempty = 0;
     r = walk_dir(d.first_cluster, notempty_cb, &nonempty);
     if (r < 0) { fat_lock_release(fl); return r; }
     if (nonempty) { fat_lock_release(fl); return -ENOTEMPTY; }
-    if (d.first_cluster >= 2) fat_free_chain(d.first_cluster);
-    uint32_t lba = ino >> 5, idx = ino & 31; uint8_t sec[SECTOR];
-    if (fat_read_lba(lba, sec) != 0) { fat_lock_release(fl); return -EIO; }
-    sec[idx * DIRENT_SIZE] = 0xE5;
-    r = fat_write_lba(lba, sec) == 0 ? 0 : -EIO;
+    r = fat_remove_entry(ino, d.first_cluster);
     fat_lock_release(fl);
     return r;
 }
@@ -1116,31 +1062,51 @@ static int fat_rename(const char *old, const char *neu, int h) {
     uint32_t oino; fat_dirent_t od;
     int r = resolve(old, &oino, &od, 0, 0);
     if (r) { fat_lock_release(fl); return r; }
-    uint32_t tmp; fat_dirent_t td;
-    if (resolve(neu, &tmp, &td, 0, 0) == 0) { fat_lock_release(fl); return -EEXIST; }
+    r = resolve(neu, 0, 0, 0, 0);
+    if (r != -ENOENT) { fat_lock_release(fl); return r ? r : -EEXIST; }
     uint32_t pcl; char base[256];
     if ((r = split_parent(neu, &pcl, base)) != 0) { fat_lock_release(fl); return r; }
     uint8_t raw[11];
     if (to_83(base, raw) != 0) { fat_lock_release(fl); return -EINVAL; } /* long dest names: later */
     uint32_t lba, idx;
-    if (find_free_slot(pcl, &lba, &idx) != 0) { fat_lock_release(fl); return -ENOSPC; }
-    if ((r = write_entry(lba, idx, raw, od.attr, od.first_cluster, od.size)) != 0) {
-        fat_lock_release(fl);
-        return r;
-    }
-    uint32_t olba = oino >> 5, oidx = oino & 31; uint8_t sec[SECTOR];
+    r = find_free_slot(pcl, &lba, &idx);
+    if (r) { fat_lock_release(fl); return r; }
+    uint8_t sec[SECTOR];
+    if (fat_read_lba(lba, sec) != 0) { fat_lock_release(fl); return -EIO; }
+    encode_entry(sec + idx * DIRENT_SIZE, raw, od.attr, od.first_cluster, od.size);
+    if (fat_write_lba(lba, sec) != 0) { fat_lock_release(fl); return -EIO; }
+    uint32_t olba = oino >> 5, oidx = oino & 31;
     if (fat_read_lba(olba, sec) != 0) { fat_lock_release(fl); return -EIO; }
     sec[oidx * DIRENT_SIZE] = 0xE5;
     r = fat_write_lba(olba, sec) == 0 ? 0 : -EIO;
     fat_lock_release(fl);
     return r;
 }
+
+/* ---- unsupported operations ----------------------------------------- */
 static int fat_link(const char *a, const char *b, int h)   { (void)a; (void)b; (void)h; return -EPERM; }
 static int fat_symlink(const char *a, const char *b, int h){ (void)a; (void)b; (void)h; return -EPERM; }
 static int fat_readlink(const char *p, char *b, uint32_t n){ (void)p; (void)b; (void)n; return -EINVAL; }
-static int fat_chown(const char *p, uint16_t u, uint16_t g, int f, int h) { (void)p; (void)u; (void)g; (void)f; (void)h; return 0; }  /* no-op */
-static int fat_utimes(const char *p, uint32_t a, uint32_t m, int f, int h){ (void)p; (void)a; (void)m; (void)f; (void)h; return 0; }  /* no-op */
-static int fat_write_inode(uint32_t i, const ext2_inode_t *o) { (void)i; (void)o; return 0; }  /* metadata not persisted */
+
+/* Mode and owner are synthesized. This driver only decodes timestamps.
+ * An fd-based mutation reaches write_inode instead of the path setters. */
+static int fat_chmod(const char *p, uint16_t m, int h) {
+    (void)p; (void)m; (void)h;
+    return -EOPNOTSUPP;
+}
+static int fat_chown(const char *p, uint16_t u, uint16_t g, int f, int h) {
+    (void)p; (void)u; (void)g; (void)f; (void)h;
+    return -EOPNOTSUPP;
+}
+static int fat_utimes(const char *p, uint32_t a, uint32_t m, int f, int h) {
+    (void)p; (void)a; (void)m; (void)f; (void)h;
+    return -EOPNOTSUPP;
+}
+static int fat_write_inode(uint32_t i, const ext2_inode_t *o) {
+    (void)i; (void)o;
+    return -EOPNOTSUPP;
+}
+
 static uint32_t fat_sensitive_ino(const char *path)
 {
     uint32_t ino = 0;

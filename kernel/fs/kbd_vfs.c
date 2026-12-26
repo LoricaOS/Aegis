@@ -31,9 +31,10 @@ static tty_t s_console_tty;
  * TTY echo (username display, line editing). Writes char-by-char to
  * serial + VGA + FB for correct control character handling. */
 static int
-console_tty_write_out(tty_t *tty, const char *buf, uint32_t len)
+console_tty_write_out(tty_t *tty, const char *buf, uint32_t len, unsigned flags)
 {
 	(void)tty;
+	(void)flags; /* Console output is synchronous and always accepts len. */
 	for (uint32_t i = 0; i < len; i++) {
 		char tmp[2];
 		tmp[0] = buf[i];
@@ -54,9 +55,18 @@ console_tty_read_raw(tty_t *tty, char *out, uint64_t deadline_ns)
 	(void)tty;
 	if (deadline_ns != TTY_WAIT_FOREVER)
 		return kbd_poll(out);
+	if (sched_current()->read_nonblock)
+		return kbd_poll(out) ? 1 : -EAGAIN;
 	int interrupted = 0;
 	*out = kbd_read_interruptible(&interrupted);
 	return interrupted ? -EINTR : 1;
+}
+
+static void
+console_tty_flush_input(tty_t *tty)
+{
+	(void)tty;
+	kbd_flush_input();
 }
 
 /* console_tty_init — set up the console tty with defaults + callbacks. */
@@ -69,6 +79,7 @@ console_tty_init(void)
 	s_console_tty.termios.c_oflag = 0;
 	s_console_tty.write_out = console_tty_write_out;
 	s_console_tty.read_raw  = console_tty_read_raw;
+	s_console_tty.flush_input = console_tty_flush_input;
 	/* Apply deferred fg_pgrp set before console was initialized */
 	s_console_tty.fg_pgrp   = kbd_get_tty_pgrp();
 	tty_set_console(&s_console_tty);
@@ -114,7 +125,8 @@ static uint16_t
 kbd_vfs_poll_fn(void *priv)
 {
 	(void)priv;
-	if (tty_console_allowed() && tty_is_fg(&s_console_tty) && kbd_has_data())
+	if (tty_console_allowed() && tty_is_fg(&s_console_tty) &&
+	    (s_console_tty.line_ready || kbd_has_data()))
 		return 0x0001; /* POLLIN */
 	return 0;
 }

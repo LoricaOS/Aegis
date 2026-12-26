@@ -6,7 +6,7 @@ import shlex
 import subprocess
 import tempfile
 
-ROOT = Path(__file__).resolve().parents[1]
+from c_source import ROOT, kernel_function
 
 ARCH = """
 #pragma once
@@ -26,6 +26,18 @@ HARNESS = r"""
 #include <string.h>
 #include "virtio_gpu.c"
 #include "pmm.h"
+#include "cap.h"
+
+typedef struct { cap_slot_t caps[CAP_TABLE_SIZE]; } aegis_process_t;
+static aegis_process_t proc;
+static aegis_process_t *current_proc(void) { return &proc; }
+int fb_available;
+static int copy_ok;
+#define copy_to_user_checked(dst, src) \
+    (copy_ok && memcpy((void *)(uintptr_t)(dst), (src), sizeof(*(src))) != NULL)
+""" + kernel_function("kernel/cap/cap.c", "cap_check") + \
+    kernel_function("kernel/syscall/sys_disk.c", "fb_copy_info") + \
+    kernel_function("kernel/syscall/sys_disk.c", "sys_fb_flush") + r"""
 
 /* Observe notifications while retaining the production rings and locks. */
 #define virtq_notify ring_doorbell
@@ -40,6 +52,8 @@ static unsigned allocated, freed, live[258];
 static _Thread_local unsigned long irqs;
 static _Thread_local int presenter, in_command;
 static int boot, stall, frozen, frames, transferring;
+static unsigned transfers, binds;
+static uint32_t reject_command;
 static unsigned pauses;
 static uint64_t now;
 static atomic_int start_second, contended;
@@ -73,6 +87,7 @@ void printk(const char *fmt, ...) { (void)fmt; }
 unsigned long arch_irq_save(void) { unsigned long old = irqs; irqs = 0; return old; }
 void arch_irq_restore(unsigned long old) { irqs = old; }
 void arch_enable_irq(void) { assert(!boot); irqs = 1; }
+void tlb_poll_incoming(void) { assert(presenter == 2 && irqs); }
 uint64_t arch_clock_mono_ns(void) { return now; }
 
 static uint16_t head(virtq_t *q)
@@ -120,17 +135,29 @@ void arch_pause(void)
     if (type == VIRTIO_GPU_CMD_GET_DISPLAY_INFO) {
         resp->hdr.type = VIRTIO_GPU_RESP_OK_DISPLAY_INFO;
         resp->pmodes[0].r.width = resp->pmodes[0].r.height = 16;
+    } else if (type == VIRTIO_GPU_CMD_SET_SCANOUT) {
+        const virtio_gpu_set_scanout_t *ss = (void *)s_cmd_va;
+        assert(ss->scanout_id == 0 && ss->resource_id == GPU_RESOURCE_ID);
+        assert(ss->r.width == 16 && ss->r.height == 16);
+        if (boot) assert(!transfers);
+        else assert(presenter && transferring == presenter);
+        binds++;
     } else if (type == VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D) {
         assert(!transferring);
+        transfers++;
         transferring = presenter;
         if (presenter == 1) {
             start_second = 1;
             while (!contended) {}
         }
     } else if (type == VIRTIO_GPU_CMD_RESOURCE_FLUSH) {
-        assert(transferring == presenter);
+        assert(binds && transferring == presenter);
         transferring = 0;
         frames++;
+    }
+    if (type == reject_command) {
+        resp->hdr.type = 0x1200; /* VIRTIO_GPU_RESP_ERR_UNSPEC */
+        transferring = 0;
     }
     complete(&s_ctrlq, head(&s_ctrlq));
     in_command = 0;
@@ -170,49 +197,85 @@ static void *second_flush(void *unused)
     presenter = 2;
     irqs = 1;
     while (!start_second) {}
-    virtio_gpu_flush();
+    assert(sys_fb_flush() == 0);
     assert(irqs);
     return NULL;
 }
 
 int main(int argc, char **argv)
 {
-    (void)argv;
     test_balloon();
+    proc.caps[0] = (cap_slot_t){CAP_KIND_FB, CAP_RIGHTS_READ};
+    assert(sys_fb_flush() == SYS_ERR(ENOCAP));
+    proc.caps[0].rights = CAP_RIGHTS_WRITE;
+    assert(sys_fb_flush() == SYS_ERR(ENODEV));
+    fb_available = 1;
+    assert(sys_fb_flush() == 0); /* Direct scanout needs no transfer. */
+    struct { uint64_t addr; uint32_t w, h, pitch, bpp; } info = {0};
+    assert(!fb_copy_info((uintptr_t)&info, 123, 4, 5, 16));
+    copy_ok = 1;
+    assert(fb_copy_info((uintptr_t)&info, 123, 4, 5, 16));
+    assert(info.addr == 123 && info.w == 4 && info.h == 5 &&
+           info.pitch == 16 && info.bpp == 32);
     boot = 1;
-    if (argc > 1) {
+    if (argc > 1 && !strcmp(argv[1], "frozen")) {
         frozen = stall = 1;
-        virtio_gpu_init();
+        virtio_gpu_init(0);
         assert(!virtio_gpu_active() && !irqs && pauses == GPU_POLL_LIMIT);
         return 0;
     }
-    virtio_gpu_init();
-    assert(virtio_gpu_active() && !irqs && frames == 1);
+    int deferred = argc > 1 && !strcmp(argv[1], "deferred");
+    virtio_gpu_init(deferred);
+    assert(virtio_gpu_active() && !irqs);
     boot = 0;
+    uint32_t w, h, pitch;
+    uint8_t *pixels = virtio_gpu_framebuffer(&w, &h, &pitch);
+    assert(pixels && w == 16 && h == 16 && pitch == 64);
+    if (deferred) {
+        assert(!transfers && !binds && !frames);
+        for (unsigned i = 0; i < h * pitch; i++) assert(pixels[i] == 0);
+        memset(pixels, 0x5a, h * pitch);
+        /* Neither failure should flush a blank frame or lose the handoff. */
+        presenter = 3;
+        reject_command = VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D;
+        assert(sys_fb_flush() == SYS_ERR(EIO));
+        assert(!irqs && transfers == 1 && !binds && !frames);
+        reject_command = VIRTIO_GPU_CMD_SET_SCANOUT;
+        assert(sys_fb_flush() == SYS_ERR(EIO));
+        assert(!irqs && transfers == 2 && binds == 1 && !frames);
+        reject_command = 0;
+    } else {
+        assert(transfers == 1 && binds == 1 && frames == 1);
+        assert(pixels[4] != 0); /* Legacy boot paints the RGB gradient. */
+    }
     pthread_t thread;
     presenter = 1;
     assert(pthread_create(&thread, NULL, second_flush, NULL) == 0);
-    virtio_gpu_flush();
+    assert(sys_fb_flush() == 0);
     assert(pthread_join(thread, NULL) == 0);
-    assert(!irqs && contended && frames == 3 && s_ctrlq.nfree == 16);
+    assert(!irqs && contended && frames == 3 - deferred && s_ctrlq.nfree == 16);
+    assert(binds == (deferred ? 2u : 1u)); /* Only one successful bind. */
+    if (deferred)
+        for (unsigned i = 0; i < h * pitch; i++) assert(pixels[i] == 0x5a);
 
     /* No FLUSH after a timed-out TRANSFER, and no scratch reuse until
      * a matching late completion returns that chain. */
     uint16_t before = s_ctrlq.avail->idx;
     pauses = 0;
     stall = 1;
-    virtio_gpu_flush();
+    assert(sys_fb_flush() == SYS_ERR(EIO));
     assert(!irqs && pauses == 4 && s_ctrlq.avail->idx == before + 1);
     uint8_t saved[4096];
     memcpy(saved, (void *)s_cmd_va, sizeof(saved));
     complete(&s_ctrlq, head(&s_ctrlq) ^ 1);
-    virtio_gpu_flush();
+    assert(sys_fb_flush() == SYS_ERR(EIO));
     assert(!memcmp(saved, (void *)s_cmd_va, sizeof(saved)));
     assert(s_ctrlq.nfree == 14 && s_ctrlq.avail->idx == before + 1);
     complete(&s_ctrlq, head(&s_ctrlq));
     stall = 0;
-    virtio_gpu_flush();
-    assert(!irqs && frames == 4 && s_ctrlq.nfree == 16);
+    assert(sys_fb_flush() == 0);
+    assert(!irqs && frames == 4 - deferred && s_ctrlq.nfree == 16);
+    assert(binds == (deferred ? 2u : 1u));
 }
 """
 
@@ -225,11 +288,11 @@ with tempfile.TemporaryDirectory(prefix="aegis-virtio-completion-") as tmp:
         "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
         "-fsanitize=undefined", "-fno-sanitize-recover=all", "-DCONFIG_PCI=1",
         f"-I{tmp}", "-Ikernel/arch/x86_64", "-Ikernel/core", "-Ikernel/drivers",
-        "-Ikernel/mm", "kernel/drivers/virtio_balloon.c", "kernel/drivers/virtio_core.c",
+        "-Ikernel/mm", "-Ikernel/cap", "kernel/drivers/virtio_balloon.c", "kernel/drivers/virtio_core.c",
         str(tmp / "test.c"), "-o", str(tmp / "test"),
     ]
     subprocess.run(command, cwd=ROOT, check=True)
-    for args in ([], ["frozen"]):
+    for args in ([], ["frozen"], ["deferred"]):
         subprocess.run([str(tmp / "test"), *args], check=True, timeout=10)
 
-print("VirtIO balloon ticks, IRQ-safe GPU waits, concurrent flushes and late completions: PASS")
+print("VirtIO balloon ticks, deferred scanout, IRQ-safe GPU waits, concurrent flushes and late completions: PASS")

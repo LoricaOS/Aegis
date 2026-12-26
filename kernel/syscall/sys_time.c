@@ -1,167 +1,156 @@
-/* sys_time.c — Time-related syscalls: nanosleep, clock_gettime, clock_settime */
+/* sys_time.c — nanosleep and wall/monotonic clock syscalls */
 #include "sys_impl.h"
 #include "sched.h"
+#include "waitq.h"
 #include "proc.h"
 #include "arch.h"
 
-/*
- * sys_nanosleep — syscall 35
- * arg1 = user pointer to struct timespec { int64_t tv_sec; int64_t tv_nsec; }
- * arg2 = user pointer to remainder (NULL allowed; not populated)
- *
- * Sets sleep_deadline in the task struct and calls sched_block().
- * sched_tick auto-wakes the task when the deadline passes.
- * This properly removes the task from scheduling, unlike the old
- * sti;hlt;cli busy-wait which kept the task RUNNING and stole 50%
- * of CPU from other tasks.
- */
-uint64_t
-sys_nanosleep(uint64_t arg1, uint64_t arg2)
+#define TIMER_ABSTIME 1
+#define NS_PER_SEC    1000000000ULL
+#define NS_PER_TICK   10000000ULL   /* 100 Hz on both architectures */
+
+typedef struct {
+    int64_t tv_sec;
+    int64_t tv_nsec;
+} k_timespec_t;
+
+static int
+timespec_valid(k_timespec_t ts)
 {
-    (void)arg2;
-    struct { int64_t tv_sec; int64_t tv_nsec; } ts;
-    COPY_FROM_USER(&ts, arg1);
-
-    if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000)
-        return SYS_ERR(EINVAL);
-
-    uint64_t ticks = (uint64_t)ts.tv_sec * 100ULL
-                   + (uint64_t)ts.tv_nsec / 10000000ULL;
-    if (ticks == 0 && ts.tv_nsec > 0) ticks = 1;
-
-    aegis_task_t *cur = sched_current();
-    cur->sleep_deadline = arch_get_ticks() + ticks;
-    /* Loop until the deadline. sched_block() may return early (the lost-wakeup
-     * guard returns without blocking if a wake raced the block window), so a
-     * single block is not enough — re-check the deadline or nanosleep would
-     * under-sleep. A pending signal breaks out so it is still interruptible
-     * (the signal is delivered on the syscall-return path, preserving the
-     * existing Ctrl-C-during-sleep behavior); otherwise we re-block. */
-    while (arch_get_ticks() < cur->sleep_deadline) {
-        if (signal_check_pending())
-            break;
-        sched_block();
-    }
-    cur->sleep_deadline = 0;
-    return 0;
+    return ts.tv_sec >= 0 && (uint64_t)ts.tv_nsec < NS_PER_SEC;
 }
 
-/*
- * sys_clock_nanosleep — syscall 230
- * arg1 = clk_id, arg2 = flags, arg3 = user *req timespec, arg4 = *rem (ignored)
- *
- * Was aliased to nanosleep(req) on arm64, silently discarding clk_id AND flags —
- * so TIMER_ABSTIME (an absolute deadline) became a relative sleep of the whole
- * deadline's magnitude (e.g. pthread_cond_timedwait against an absolute
- * CLOCK_MONOTONIC time slept for ~that many seconds from now). This honors both:
- * TIMER_ABSTIME converts the absolute target in the clk_id domain to a relative
- * sleep; a deadline already in the past returns immediately.
- */
-#define TIMER_ABSTIME 1
+static k_timespec_t
+timespec_from_ns(uint64_t ns)
+{
+    return (k_timespec_t){ ns / NS_PER_SEC, ns % NS_PER_SEC };
+}
+
+/* CLOCK_REALTIME_COARSE (5) and CLOCK_MONOTONIC_COARSE (6) are aliases
+ * of the corresponding base clocks for both clock_gettime and sleep. */
 uint64_t
 sys_clock_nanosleep(uint64_t clk_id, uint64_t flags, uint64_t req_uptr, uint64_t rem_uptr)
 {
-    (void)rem_uptr;
     int is_realtime  = (clk_id == 0 || clk_id == 5);
     int is_monotonic = (clk_id == 1 || clk_id == 6);
     if (!is_realtime && !is_monotonic) return SYS_ERR(EINVAL);
+    if (flags != 0 && flags != TIMER_ABSTIME) return SYS_ERR(EINVAL);
 
-    struct { int64_t tv_sec; int64_t tv_nsec; } req;
+    k_timespec_t req;
     COPY_FROM_USER(&req, req_uptr);
-    if (req.tv_sec < 0 || req.tv_nsec < 0 || req.tv_nsec >= 1000000000)
+    if (!timespec_valid(req) ||
+        (uint64_t)req.tv_sec > (UINT64_MAX - req.tv_nsec) / NS_PER_SEC)
         return SYS_ERR(EINVAL);
-    uint64_t req_ns = (uint64_t)req.tv_sec * 1000000000ULL + (uint64_t)req.tv_nsec;
+    uint64_t target = (uint64_t)req.tv_sec * NS_PER_SEC + req.tv_nsec;
 
-    /* Resolve an absolute target in the MONOTONIC ns domain, and drive the sleep
-     * off arch_clock_mono_ns() — the same source clock_gettime reports — rather
-     * than the 10 ms tick counter. The two can drift (QEMU TCG delivers timer
-     * catch-up ticks, so s_ticks races ahead of the monotonic counter), and a
-     * tick-quantized sleep would then end early relative to the caller's clock.
-     * Ticks are used only to schedule periodic wakeups; the monotonic clock is
-     * the authoritative deadline, so ABSTIME is honored precisely. */
-    uint64_t mono_now = arch_clock_mono_ns();
-    uint64_t target_mono;
-    if (flags & TIMER_ABSTIME) {
-        if (is_monotonic) {
-            target_mono = req_ns;
-        } else {
-            uint64_t s, n; arch_clock_gettime(&s, &n);
-            uint64_t rt_now = s * 1000000000ULL + n;
-            if (req_ns <= rt_now) return 0;                 /* deadline passed */
-            target_mono = mono_now + (req_ns - rt_now);     /* realtime → mono */
-        }
-    } else {
-        target_mono = mono_now + req_ns;                    /* relative */
+    /* Relative sleeps always measure elapsed time, even on CLOCK_REALTIME. */
+    if (!flags) {
+        uint64_t start = arch_clock_mono_ns();
+        if (target > UINT64_MAX - start) return SYS_ERR(EINVAL);
+        target += start;
     }
-    if (mono_now >= target_mono) return 0;
 
     aegis_task_t *cur = sched_current();
-    uint64_t now;
-    while ((now = arch_clock_mono_ns()) < target_mono) {
-        if (signal_check_pending()) break;                  /* interruptible */
-        uint64_t ticks = (target_mono - now) / 10000000ULL; /* ~10 ms/tick */
-        if (ticks == 0) ticks = 1;                          /* wake next tick */
-        cur->sleep_deadline = arch_get_ticks() + ticks;
+    /* Register before sampling wall time. A step between that sample and
+     * sched_block sets wake_pending, so we cannot park on a stale deadline. */
+    int wall = flags == TIMER_ABSTIME && is_realtime;
+    waitq_entry_t waiter = { .task = cur };
+    if (wall) waitq_add(&g_realtime_waitq, &waiter);
+    uint64_t result = 0, left = 0;
+    for (;;) {
+        uint64_t now;
+        if (wall) {
+            uint64_t sec, nsec;
+            arch_clock_gettime(&sec, &nsec);
+            /* A wall time beyond the ns range exceeds every valid target. */
+            if (sec > (UINT64_MAX - nsec) / NS_PER_SEC) break;
+            now = sec * NS_PER_SEC + nsec;
+        } else {
+            now = arch_clock_mono_ns();
+        }
+        if (now >= target) break;
+
+        left = target - now;
+        if (signal_check_pending()) {
+            result = SYS_ERR(EINTR);
+            break;
+        }
+
+        /* Ticks only schedule the next check. Early wakes and tick catch-up
+         * can both leave time on the clock, even when sched_tick cleared
+         * sleep_deadline. A signal wake can leave it armed, so clear it
+         * before any return (including a fault copying the remainder). */
+        uint64_t ticks = left / NS_PER_TICK;
+        if (!ticks) ticks = 1;
+        uint64_t base = arch_get_ticks();
+        if (ticks > UINT64_MAX - base) {
+            result = SYS_ERR(EINVAL);
+            break;
+        }
+        cur->sleep_deadline = base + ticks;
         sched_block();
+        cur->sleep_deadline = 0;
     }
-    cur->sleep_deadline = 0;
+    if (wall) waitq_remove(&g_realtime_waitq, &waiter);
+    if (result == SYS_ERR(EINTR) && !flags && rem_uptr) {
+        k_timespec_t rem = timespec_from_ns(left);
+        COPY_TO_USER(rem_uptr, &rem);
+    }
+    return result;
+}
+
+uint64_t
+sys_nanosleep(uint64_t req_uptr, uint64_t rem_uptr)
+{
+    return sys_clock_nanosleep(1, 0, req_uptr, rem_uptr);
+}
+
+uint64_t
+sys_time(uint64_t seconds_uptr)
+{
+    /* x86-64 glibc uses time(2) directly when no vDSO is available. */
+    uint64_t sec, nsec;
+    arch_clock_gettime(&sec, &nsec);
+    if (seconds_uptr)
+        COPY_TO_USER(seconds_uptr, &sec);
+    return sec;
+}
+
+uint64_t
+sys_gettimeofday(uint64_t tv_uptr, uint64_t tz_uptr)
+{
+    /* Without a vDSO glibc uses the kernel's timeval interface directly. */
+    if (tv_uptr) {
+        uint64_t sec, nsec;
+        arch_clock_gettime(&sec, &nsec);
+        struct { int64_t sec, usec; } tv = { (int64_t)sec, (int64_t)(nsec / 1000) };
+        COPY_TO_USER(tv_uptr, &tv);
+    }
+    if (tz_uptr) {
+        /* System clock is UTC. Local time zone handling is in userland. */
+        struct { int32_t minuteswest, dsttime; } tz = { 0, 0 };
+        COPY_TO_USER(tz_uptr, &tz);
+    }
     return 0;
 }
 
-/*
- * sys_clock_gettime — syscall 228
- *
- * arg1 = clk_id  (CLOCK_REALTIME=0, CLOCK_MONOTONIC=1)
- * arg2 = user pointer to struct timespec { int64_t tv_sec; int64_t tv_nsec; }
- *
- * CLOCK_REALTIME returns wall-clock time (epoch_offset + ticks/100).
- * CLOCK_MONOTONIC returns raw PIT ticks (no epoch offset).
- * Returns 0 on success, negative errno on failure.
- */
 uint64_t
 sys_clock_gettime(uint64_t clk_id, uint64_t timespec_uptr)
 {
-    /* Accept the _COARSE variants as aliases of their base clocks: 5 =
-     * CLOCK_REALTIME_COARSE → CLOCK_REALTIME, 6 = CLOCK_MONOTONIC_COARSE →
-     * CLOCK_MONOTONIC. They are just lower-resolution forms, and Aegis's clock
-     * is already coarse (100 Hz). musl/glibc event loops use the COARSE clocks
-     * (e.g. Ladybird's Core::EventLoop via AK MonotonicTime::now_coarse); EINVAL
-     * here froze every timer because the monotonic clock never advanced. */
-    int is_realtime  = (clk_id == 0 || clk_id == 5);
-    int is_monotonic = (clk_id == 1 || clk_id == 6);
-    if (!is_realtime && !is_monotonic) return SYS_ERR(EINVAL);
-    if (!user_ptr_valid(timespec_uptr, 16)) return SYS_ERR(EFAULT);
-
-    int64_t tv_sec, tv_nsec;
-    if (is_realtime) {
-        /* CLOCK_REALTIME — wall clock set by NTP */
+    k_timespec_t ts;
+    if (clk_id == 0 || clk_id == 5) {
         uint64_t sec, nsec;
         arch_clock_gettime(&sec, &nsec);
-        tv_sec  = (int64_t)sec;
-        tv_nsec = (int64_t)nsec;
+        ts = (k_timespec_t){ (int64_t)sec, (int64_t)nsec };
+    } else if (clk_id == 1 || clk_id == 6) {
+        ts = timespec_from_ns(arch_clock_mono_ns());
     } else {
-        /* CLOCK_MONOTONIC — ns resolution (TSC/CNTVCT-derived), no epoch
-         * offset. Was 10 ms tick-quantized, which made musl mkstemp derive
-         * IDENTICAL temp names in same-tick processes (parallel-build killer). */
-        uint64_t ns = arch_clock_mono_ns();
-        tv_sec  = (int64_t)(ns / 1000000000ULL);
-        tv_nsec = (int64_t)(ns % 1000000000ULL);
+        return SYS_ERR(EINVAL);
     }
-    copy_to_user((void *)(uintptr_t)timespec_uptr,       &tv_sec,  8);
-    copy_to_user((void *)(uintptr_t)(timespec_uptr + 8), &tv_nsec, 8);
+    COPY_TO_USER(timespec_uptr, &ts);
     return 0;
 }
 
-/*
- * sys_clock_settime — syscall 227
- *
- * arg1 = clk_id (CLOCK_REALTIME=0 only)
- * arg2 = user pointer to struct timespec { int64_t tv_sec; int64_t tv_nsec; }
- *
- * Sets the wall clock epoch offset so that subsequent clock_gettime(CLOCK_REALTIME)
- * returns real Unix time. Called by the chronos NTP daemon.
- * Returns 0 on success, negative errno on failure.
- */
 uint64_t
 sys_clock_settime(uint64_t clk_id, uint64_t timespec_uptr)
 {
@@ -169,11 +158,11 @@ sys_clock_settime(uint64_t clk_id, uint64_t timespec_uptr)
     if (cap_check(proc->caps, CAP_TABLE_SIZE,
                   CAP_KIND_TIME, CAP_RIGHTS_WRITE) != 0)
         return SYS_ERR(EPERM);
-    if (clk_id != 0) return SYS_ERR(EINVAL); /* EINVAL: only CLOCK_REALTIME */
-    if (!user_ptr_valid(timespec_uptr, 16)) return SYS_ERR(EFAULT);
+    if (clk_id != 0) return SYS_ERR(EINVAL); /* CLOCK_REALTIME only */
 
-    uint64_t sec;
-    copy_from_user(&sec, (const void *)(uintptr_t)timespec_uptr, 8);
-    arch_clock_settime(sec);
+    k_timespec_t ts;
+    COPY_FROM_USER(&ts, timespec_uptr);
+    if (!timespec_valid(ts)) return SYS_ERR(EINVAL);
+    arch_clock_settime((uint64_t)ts.tv_sec, (uint64_t)ts.tv_nsec);
     return 0;
 }

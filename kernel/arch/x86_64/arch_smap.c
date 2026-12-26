@@ -1,4 +1,5 @@
 #include "arch.h"
+#include "smp.h"
 #include "printk.h"
 #include <stdint.h>
 
@@ -27,8 +28,8 @@ uint8_t g_use_xsave = 0;
  *   CR4.OSXMMEXCPT (bit 10) — OS handles SSE numeric exceptions (#XF)
  *
  * This must be called before sched_start() hands control to user space.
- * The kernel itself is compiled -mno-sse so the kernel never touches XMM
- * registers; these bits only affect user-mode execution.
+ * Kernel C is built without SSE. The AES-NI leaf preserves the XMM
+ * registers it borrows and is available only after this setup.
  */
 void
 arch_sse_init(void)
@@ -61,6 +62,9 @@ arch_sse_init(void)
         uint32_t eax, ebx, ecx, edx;
         __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
                          : "0"(1), "2"(0));
+        percpu_self()->has_aesni = (ecx >> 25) & 1u;  /* CPUID.01H:ECX.AES */
+        if (percpu_self()->cpu_id == 0)
+            printk("[CPU] disk AES: %s\n", percpu_self()->has_aesni ? "AES-NI" : "software");
         if ((ecx & (1u << 26)) && (ecx & (1u << 28))) {  /* XSAVE && AVX */
             __asm__ volatile (
                 "mov %%cr4, %%rax\n"
@@ -155,7 +159,7 @@ arch_smep_init(void)
 /* ── Fault-tolerant user copy (exception table) ─────────────────────────────
  *
  * __uaccess_copy is the single primitive behind copy_from_user / copy_to_user.
- * The rep-movsb that touches the user buffer is registered in the __ex_table
+ * Each instruction that touches the user buffer is registered in __ex_table
  * (a {fault_pc, fixup_pc} pair emitted into .rodata by linker.ld). If that
  * access faults — e.g. a sibling thread munmap'd the buffer during a blocking
  * syscall, the validate-then-block-then-copy TOCTOU class — the #PF handler
@@ -166,12 +170,33 @@ arch_smep_init(void)
  * function call) to honor the arch.h "no call between stac/clac" rule.
  *
  * Returns the number of bytes NOT copied (0 = full success, Linux convention).
- * On a fault, rcx holds the remaining count at the faulting iteration, so the
- * "+c" output captures bytes-not-copied automatically. */
+ * On a fault, rcx holds the remaining count at the faulting iteration. */
 uint64_t
 __uaccess_copy(void *dst, const void *src, uint64_t len)
 {
     uint64_t remaining = len;
+    /* Futex comparisons and clear_child_tid need one aligned word load
+     * and store. A fault skips the count clear and reports all four bytes. */
+    if (len == 4 && !(((uintptr_t)dst | (uintptr_t)src) & 3)) {
+        __asm__ volatile (
+            "   test %3, %3\n"
+            "   jz 1f\n"
+            "   stac\n"
+            "1: movsl\n"
+            "   xor %%ecx, %%ecx\n"
+            "2: test %3, %3\n"
+            "   jz 3f\n"
+            "   clac\n"
+            "3:\n"
+            ".pushsection __ex_table,\"a\"\n"
+            "   .align 8\n"
+            "   .quad 1b, 2b\n"
+            ".popsection\n"
+            : "+c"(remaining), "+D"(dst), "+S"(src)
+            : "r"(arch_smap_enabled)
+            : "memory", "cc");
+        return remaining;
+    }
     if (arch_smap_enabled) {
         __asm__ volatile (
             "   stac\n"
@@ -208,8 +233,7 @@ extern const ex_entry_t __stop_ex_table[];
 
 /* ex_table_lookup — if `rip` is a registered faulting instruction, return its
  * fixup address; else 0. Called from the #PF/#GP path in isr_dispatch for
- * kernel-mode faults only. Linear scan: the table has one entry (the single
- * non-inline __uaccess_copy), so this is O(1) in practice. */
+ * kernel-mode faults only. Linear scan over the few copy instructions. */
 uint64_t
 ex_table_lookup(uint64_t rip)
 {

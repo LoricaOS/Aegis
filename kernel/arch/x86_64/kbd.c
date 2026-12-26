@@ -1,4 +1,5 @@
 #include "kbd.h"
+#include "kbd_layout.h"
 #include "pic.h"
 #include "arch.h"
 #include "printk.h"
@@ -50,46 +51,8 @@ static volatile uint32_t s_tail = 0;  /* next read position  */
 
 static spinlock_t kbd_lock = SPINLOCK_INIT;
 
-/* Shift state */
-static volatile int s_shift = 0;
-
-/* Ctrl state */
-static volatile int s_ctrl = 0;
-
-/* Alt state */
-static volatile int s_alt = 0;
-
-/* US QWERTY scancode set 1 — unshifted (make codes 0x01–0x39).
- * Index 0x01 = Escape. Translates to 0x1B so userspace can act on the
- * Esc key (pre-fix, ESC was 0 here and got silently dropped by the
- * `if (c)` filter below — meaning Escape didn't work anywhere). */
-static const char s_sc_lower[] = {
-    0,   '\033', '1', '2', '3', '4', '5', '6',  /* 0x00–0x07 */
-    '7', '8', '9', '0', '-', '=',  127,  '\t', /* 0x08–0x0F */
-    'q', 'w', 'e', 'r', 't', 'y', 'u', 'i',   /* 0x10–0x17 */
-    'o', 'p', '[', ']', '\r',  0,  'a', 's',   /* 0x18–0x1F */
-    'd', 'f', 'g', 'h', 'j', 'k', 'l', ';',   /* 0x20–0x27 */
-    '\'', '`', 0,  '\\','z', 'x', 'c', 'v',   /* 0x28–0x2F */
-    'b', 'n', 'm', ',', '.', '/',  0,   '*',   /* 0x30–0x37 */
-    0,   ' '                                    /* 0x38–0x39 */
-};
-
-/* US QWERTY scancode set 1 — shifted */
-static const char s_sc_upper[] = {
-    0,   '\033', '!', '@', '#', '$', '%', '^',
-    '&', '*', '(', ')', '_', '+', 127,  '\t',
-    'Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I',
-    'O', 'P', '{', '}', '\r',  0,  'A', 'S',
-    'D', 'F', 'G', 'H', 'J', 'K', 'L', ':',
-    '"', '~',  0,  '|', 'Z', 'X', 'C', 'V',
-    'B', 'N', 'M', '<', '>', '?',  0,   '*',
-    0,   ' '
-};
-
-#define SC_TABLE_SIZE ((int)(sizeof(s_sc_lower) / sizeof(s_sc_lower[0])))
-
 static void
-buf_push(char c)
+buf_push(uint8_t c)
 {
     /* Receive-time ISIG (^C/^\/^Z) for the console tty — runs BEFORE
      * taking kbd_lock (tty_receive_isig takes sched_lock to signal).
@@ -418,85 +381,34 @@ kbd_init(void)
 void
 kbd_feed_scancode(uint8_t sc)
 {
-    /* Extended key prefix — set flag, handle next byte */
+    static uint8_t mods;
     static int s_e0_prefix;
     if (sc == 0xE0) {
         s_e0_prefix = 1;
         return;
     }
 
-    /* E0-prefixed keys: arrow keys → ESC [ A/B/C/D sequences */
+    uint8_t key = sc & 0x7f;
     if (s_e0_prefix) {
         s_e0_prefix = 0;
-        if (sc & 0x80) {
-            /* E0 break code — track modifier releases */
-            uint8_t make = sc & 0x7F;
-            if (make == 0x1D) s_ctrl = 0;  /* right Ctrl release */
-            return;
+        switch (key) {
+        case 0x1c: key = KBD_KPENTER; break;
+        case 0x1d: key = KBD_RCTRL; break;
+        case 0x35: key = KBD_KPSLASH; break;
+        case 0x37: key = KBD_PRINT; break;
+        case 0x38: key = KBD_RALT; break;
+        case 0x47: key = KBD_HOME; break;
+        case 0x48: key = KBD_UP; break;
+        case 0x4b: key = KBD_LEFT; break;
+        case 0x4d: key = KBD_RIGHT; break;
+        case 0x4f: key = KBD_END; break;
+        case 0x50: key = KBD_DOWN; break;
+        default: return;  /* includes PrintScreen's fake E0 Shift */
         }
-        /* E0 make codes */
-        if (sc == 0x1D) { s_ctrl = 1; return; }  /* right Ctrl */
-        char arrow = 0;
-        switch (sc) {
-        case 0x48: arrow = 'A'; break;  /* up */
-        case 0x50: arrow = 'B'; break;  /* down */
-        case 0x4B: arrow = 'D'; break;  /* left */
-        case 0x4D: arrow = 'C'; break;  /* right */
-        case 0x47: arrow = 'H'; break;  /* Home */
-        case 0x4F: arrow = 'F'; break;  /* End */
-        /* PrintScreen makes E0 2A E0 37; the 2A filler falls through
-         * unmapped. ESC[p is the compositor's screenshot key (same
-         * sequence the USB HID path emits for usage 0x46). */
-        case 0x37: arrow = 'p'; break;  /* PrintScreen */
-        }
-        if (arrow) {
-            buf_push('\033');
-            buf_push('[');
-            buf_push(arrow);
-        }
-        return;
+    } else if (key >= KBD_KPENTER) {
+        return;  /* extended evdev keys require E0 on this wire */
     }
-
-    /* Break code (key released) — bit 7 set */
-    if (sc & 0x80) {
-        uint8_t make = sc & 0x7F;
-        /* Track shift releases */
-        if (make == 0x2A || make == 0x36)
-            s_shift = 0;
-        if (make == 0x1D) { s_ctrl = 0; }
-        if (make == 0x38) { s_alt = 0; }
-        return;
-    }
-
-    /* Make code */
-    if (sc == 0x2A || sc == 0x36) {    /* left or right shift */
-        s_shift = 1;
-        return;
-    }
-
-    /* Ctrl key: left Ctrl = 0x1D make, 0x9D break */
-    if (sc == 0x1D) { s_ctrl = 1; return; }
-
-    /* Alt key: left Alt = 0x38 make, 0xB8 break */
-    if (sc == 0x38) { s_alt = 1; return; }
-
-    /* Ctrl-D = EOF: push 0x04 (EOT) into ring buffer for line discipline */
-    if (s_ctrl && sc == 0x20) {
-        buf_push(0x04);
-        return;
-    }
-
-    if (sc < SC_TABLE_SIZE) {
-        char c = s_shift ? s_sc_upper[sc] : s_sc_lower[sc];
-        if (c) {
-            if (s_ctrl) c &= 0x1F;  /* General Ctrl: mask to control char */
-            /* Ctrl+Shift: ESC prefix so compositor can distinguish from plain Ctrl.
-             * e.g., Ctrl+Shift+C = ESC + 0x03, plain Ctrl+C = 0x03 */
-            if (s_ctrl && s_shift) buf_push(0x1B);
-            if (s_alt) buf_push(0x1B);  /* Alt: ESC prefix */
-            buf_push(c);
-        }
-    }
+    kbd_key_event(&mods, key, !(sc & 0x80), buf_push);
 }
 
 void
@@ -555,6 +467,14 @@ kbd_poll(char *out)
     s_tail = (s_tail + 1) & (KBD_BUF_SIZE - 1);
     spin_unlock_irqrestore(&kbd_lock, fl);
     return 1;
+}
+
+void
+kbd_flush_input(void)
+{
+    irqflags_t fl = spin_lock_irqsave(&kbd_lock);
+    s_tail = s_head;
+    spin_unlock_irqrestore(&kbd_lock, fl);
 }
 
 int

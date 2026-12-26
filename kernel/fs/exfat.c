@@ -3,6 +3,7 @@
  * identities encode the starting cluster and slot, not an assumed linear
  * byte range across potentially fragmented directory clusters. */
 #include "exfat.h"
+#include "fat_disk.h"
 #include "kva.h"
 #include "../include/aegis_errno.h"
 
@@ -58,13 +59,22 @@ static void xf_timestamp(uint8_t *e, int create)
     xput16(e+12,time);
     xput16(e+14,date);
     e[21]=(sec%2)*100+ns/10000000;
-    e[23]=0x80;
+    __builtin_memcpy(e+16,e+12,4);
+    e[23]=e[24]=0x80;
     if (create) {
         __builtin_memcpy(e+8,e+12,4);
-        __builtin_memcpy(e+16,e+12,4);
         e[20]=e[21];
-        e[22]=e[24]=0x80;
+        e[22]=0x80;
     }
+}
+
+/* The high bit validates a signed seven-bit offset in quarter hours.
+ * Aegis uses UTC as local time when the offset is unknown. */
+static uint32_t xf_time_unix(const uint8_t *stamp,uint8_t increment,uint8_t offset)
+{
+    int quarters=0;
+    if (offset&0x80) quarters=(offset&0x3f)-(offset&0x40);
+    return fat_time_unix(x16(stamp+2),x16(stamp),increment/100-quarters*900);
 }
 
 static int sector(exfat_t *v,uint64_t lba,uint8_t *b,int write)
@@ -327,9 +337,12 @@ int xf_inode(exfat_t *v,uint64_t id,ext2_inode_t *in)
     entry_set_t set;
     int rc=load_set(v,id,&set);
     if (rc) return rc;
-    uint8_t *s=set.e[1];
-    if (!(set.e[0][4]&XF_DIR)) in->i_mode=EXT2_S_IFREG|0600;
-    if (set.e[0][4]&1) in->i_mode &= ~0200;
+    uint8_t *e=set.e[0], *s=set.e[1];
+    if (!(e[4]&XF_DIR)) in->i_mode=EXT2_S_IFREG|0600;
+    if (e[4]&1) in->i_mode &= ~0200;
+    /* Like FAT32, use mtime for ctime as there is no change timestamp. */
+    in->i_ctime=in->i_mtime=xf_time_unix(e+12,e[21],e[23]);
+    in->i_atime=xf_time_unix(e+16,0,e[24]);
     in->i_flags=s[1];
     in->i_block[0]=x32(s+20);
     in->i_block[1]=x32(s+8);
@@ -603,7 +616,25 @@ static int grow_directory(exfat_t *v,uint64_t id,ext2_inode_t *dir,unsigned slot
     dir->i_flags=s[1];
     xput64(s+8,dir->i_size);
     xput64(s+24,dir->i_size);
+    xf_timestamp(parent.e[0],0);
     return save_set(v,&parent);
+}
+
+static void set_name(exfat_t *v,entry_set_t *set,const uint16_t *units,unsigned len)
+{
+    set->e[0][0]=0x85;
+    set->e[0][1]=1+(len+14)/15;
+    set->e[1][0]=0xc0;
+    set->e[1][3]=len;
+    xput16(set->e[1]+4,name_hash(v,units,len));
+    for (unsigned i=0;i<len;i++) {
+        uint8_t *e=set->e[2+i/15];
+        if (!(i%15)) {
+            __builtin_memset(e,0,32);
+            e[0]=0xc1;
+        }
+        xput16(e+2+i%15*2,units[i]);
+    }
 }
 
 static int named_set(exfat_t *v,uint64_t parent_id,const ext2_inode_t *parent,
@@ -631,18 +662,7 @@ static int named_set(exfat_t *v,uint64_t parent_id,const ext2_inode_t *parent,
         if (e[0]&128) { run=0; continue; }
         if (++run<count) continue;
         set->id=slot_key(&dir,pos+1-count);
-        set->e[0][0]=0x85;
-        set->e[0][1]=count-1;
-        set->e[1][0]=0xc0;
-        set->e[1][3]=len;
-        xput16(set->e[1]+4,name_hash(v,units,len));
-        for (unsigned i=2;i<count;i++)
-            __builtin_memset(set->e[i],0,32);
-        for (int i=0;i<len;i++) {
-            uint8_t *e=set->e[2+i/15];
-            e[0]=0xc1;
-            xput16(e+2+i%15*2,units[i]);
-        }
+        set_name(v,set,units,len);
         return 0;
     }
     return -ENOSPC;
@@ -695,11 +715,23 @@ int xf_rename(exfat_t *v,uint64_t id,uint64_t dest_id,const ext2_inode_t *dest,
     if (load_set(v,id,&src)) return -EIO;
     uint8_t old[32];
     if (replace) {
+        /* Case-insensitive lookup guarantees the same UTF-16 length.
+         * Reuse the target's slots with the requested spelling and
+         * preserve all source attributes and timestamps. */
+        uint16_t units[255];
+        int len=unicode_name(name,units);
+        if (len<0) return len;
+        if (replace==id) {
+            if (len!=src.e[1][3]) return -EINVAL;
+            set_name(v,&src,units,len);
+            return save_set(v,&src);
+        }
         if (load_set(v,replace,&dst)) return -EIO;
+        if (len!=dst.e[1][3]) return -EINVAL;
         __builtin_memcpy(old,dst.e[1],32);
-        dst.e[1][1]=src.e[1][1];
-        __builtin_memcpy(dst.e[1]+8,src.e[1]+8,24);
-        xf_timestamp(dst.e[0],0);
+        dst=src;
+        dst.id=replace;
+        set_name(v,&dst,units,len);
     } else {
         dst=src;
         int rc=named_set(v,dest_id,dest,name,&dst);

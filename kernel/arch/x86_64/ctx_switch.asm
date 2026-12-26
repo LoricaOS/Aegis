@@ -3,9 +3,9 @@
 ; Saves callee-saved registers (rbx, rbp, r12-r15) for the outgoing task
 ; and restores them for the incoming task. Swaps RSP via the TCB's rsp field.
 ; Also swaps the user FPU/SSE state (x87 ST0-7, FCW/FSW/FTW, XMM0-15, MXCSR)
-; via FXSAVE/FXRSTOR on the TCB's fpu_state area — the kernel itself is
-; compiled -mno-sse and never touches these registers, so the live FPU state
-; at any switch point belongs to the outgoing task's user code.
+; via FXSAVE/FXRSTOR on the TCB's fpu_state area. Kernel C is built -mno-sse.
+; The AES-NI leaf restores all borrowed registers before IRQs resume, so the
+; live FPU state at a switch point belongs to the outgoing task's user code.
 ;
 ; The compiler already saves caller-saved registers (rax, rcx, rdx, rsi,
 ; rdi, r8-r11) at any call site, so we only need callee-saved here.
@@ -48,8 +48,8 @@ ON_CPU_OFF equ 8
 
 ; Byte offset of aegis_task_t.is_user (kernel/sched/sched.h).  MUST equal
 ; offsetof(aegis_task_t, is_user) — enforced by a _Static_assert in sched.c.
-; Kernel tasks (is_user == 0) never execute FPU/SSE instructions (the kernel
-; is -mno-sse), so their save/restore of the 512-1024 byte area is skipped.
+; Kernel tasks (is_user == 0) never retain FPU/SSE state across a switch,
+; so their save/restore of the 512-1024 byte area is skipped.
 IS_USER_OFF equ 1108
 
 global ctx_switch
@@ -68,11 +68,8 @@ ctx_switch:
     ; are caller-saved so free to clobber here; rdi/rsi are untouched.
     ; CR4.OSFXSR (+OSXSAVE/XCR0 when g_use_xsave) set by arch_sse_init().
     ;
-    ; Kernel tasks are skipped on both sides: a kernel task never executes
-    ; FPU/SSE code (-mno-sse), so on switch-out the live FPU state is not its
-    ; own (its user predecessor already saved on ITS switch-out), and on
-    ; switch-in it has nothing to restore — the next user task's xrstor
-    ; overwrites the register file anyway.
+    ; Kernel tasks have no FPU state to save or restore at a switch point.
+    ; Any user predecessor saved its own state on switch-out.
     cmp     byte [rdi + IS_USER_OFF], 0
     je      .fpu_restore_check              ; kernel outgoing: nothing to save
     cmp     byte [rel g_use_xsave], 0

@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 
-ROOT = Path(__file__).resolve().parents[1]
+from c_source import ROOT
 
 STUBS = {
     'host_compat.h': r'''#include <assert.h>
@@ -23,8 +23,16 @@ STUBS = {
 typedef unsigned long irqflags_t;
 typedef struct { unsigned held; } spinlock_t;
 #define SPINLOCK_INIT {0}
-static inline void spin_lock(spinlock_t *s) { while (__atomic_exchange_n(&s->held,1,__ATOMIC_ACQUIRE)) {} }
-static inline void spin_unlock(spinlock_t *s) { __atomic_store_n(&s->held,0,__ATOMIC_RELEASE); }
+extern _Thread_local unsigned host_locks;
+static inline void spin_lock(spinlock_t *s) {
+    while (__atomic_exchange_n(&s->held,1,__ATOMIC_ACQUIRE)) {}
+    host_locks++;
+}
+static inline void spin_unlock(spinlock_t *s) {
+    assert(host_locks);
+    host_locks--;
+    __atomic_store_n(&s->held,0,__ATOMIC_RELEASE);
+}
 static inline irqflags_t arch_irq_save(void) { return 0; }
 static inline void arch_irq_restore(irqflags_t f) { (void)f; }
 static inline irqflags_t spin_lock_irqsave(spinlock_t *s) { spin_lock(s); return 0; }
@@ -70,15 +78,23 @@ HARNESS = r'''
 #include "mount.h"
 #include "ramfs.h"
 
-void *kva_alloc_pages(uint64_t n) { return calloc(n, 4096); }
-void kva_free_pages(void *p, uint64_t n) { (void)n; free(p); }
+/* Keep TLB shootdowns out of the filesystem's locked paths. Even a failed
+ * multi-page allocation may have to unmap a partially mapped range. */
+_Thread_local unsigned host_locks;
+void *kva_alloc_pages(uint64_t n) {
+    assert(n == 1 || !host_locks);
+    return calloc(n, 4096);
+}
+void kva_free_pages(void *p, uint64_t n) {
+    assert(!p || !n || !host_locks);
+    free(p);
+}
 extern int image_test(const char *path, const char *mode);
 int ptmx_open(int f, vfs_file_t *o) { (void)f; (void)o; abort(); }
 int pts_open(uint32_t i, int f, vfs_file_t *o) { (void)i; (void)f; (void)o; abort(); }
 int procfs_open(const char *p, int f, vfs_file_t *o) { (void)p; (void)f; (void)o; abort(); }
 int procfs_stat(const char *p, k_stat_t *o) { (void)p; (void)o; abort(); }
-int initrd_open(const char *p, vfs_file_t *o) { (void)p; (void)o; return -ENOENT; }
-int initrd_stat_entry(const char *p, k_stat_t *o) { (void)p; (void)o; return -ENOENT; }
+int dev_table_open(const char *p, vfs_file_t *o) { (void)p; (void)o; abort(); }
 int dev_table_stat(const char *p, k_stat_t *o) { (void)p; (void)o; return -ENOENT; }
 int ramfs_opendir(ramfs_t *r, vfs_file_t *o) { (void)r; (void)o; abort(); }
 int ramfs_open(ramfs_t *r, const char *p, int f, uint16_t m, vfs_file_t *o)
@@ -137,11 +153,62 @@ static void setup(void)
     memcpy(disk[INODE_TABLE] + (SMALL_INO - 1) * sizeof(file), &file, sizeof(file));
 }
 
+static void clean_cache_test(void)
+{
+    static ext2_volume_t v;
+    blkdev_t dev = { .block_count = sizeof(disk) / 512, .block_size = 512,
+                     .read = disk_read };
+    v.dev = &dev;
+    v.sb.s_blocks_count = BLOCKS;
+    v.block_size = BLOCK_SIZE;
+    v.writable = 1;
+    uint8_t out[2 * BLOCK_SIZE];
+    ext2_inode_t in = { .i_mode = EXT2_S_IFREG, .i_size = sizeof(out), .i_block = {6, 7} };
+    memset(disk[6], 0x31, BLOCK_SIZE);
+    memset(disk[7], 0x72, BLOCK_SIZE);
+
+    /* With no extra memory, keep the original batched read. */
+    assert(ext2_volume_read(&v, 1, &in, out, 0, sizeof(out)) == sizeof(out));
+    assert(v.reads == 1 && !memcmp(out, disk[6], sizeof(out)));
+    v.clean = calloc(1, sizeof(*v.clean));
+    assert(v.clean);
+    dev.block_count--; /* second block unreadable, nothing to cache */
+    assert(ext2_volume_read(&v, 1, &in, out, 0, sizeof(out)) == -EIO);
+    dev.block_count++;
+    for (int i = 0; i < 3; i++) {
+        memset(out, 0, sizeof(out));
+        assert(ext2_volume_read(&v, 1, &in, out, 0, sizeof(out)) == sizeof(out));
+        assert(v.reads == 3 && !memcmp(out, disk[6], sizeof(out)));
+    }
+
+    /* A partial edit promotes its block. Reuse must discard every byte
+     * left by the old file, even when the block was read just now. */
+    uint8_t *p = ext2_volume_block(&v, 6);
+    assert(p && !memcmp(p, disk[6], BLOCK_SIZE));
+    p[2] = 0xab;
+    ext2_volume_dirty(&v, 6);
+    assert(ext2_volume_zero(&v, 7));
+    assert(ext2_volume_read(&v, 1, &in, out, 0, sizeof(out)) == sizeof(out));
+    assert(v.reads == 3 && out[2] == 0xab && out[3] == 0x31);
+    for (unsigned i = BLOCK_SIZE; i < sizeof(out); i++) assert(!out[i]);
+    ext2_cache_reset(&v);
+    assert(ext2_volume_read(&v, 1, &in, out, 0, sizeof(out)) == sizeof(out));
+    assert(v.reads == 4 && !memcmp(out, disk[6], sizeof(out)));
+    disk[6][0] = 0x55;  /* simulate rollback replacing a cached block */
+    ext2_cache_reset(&v);
+    assert(ext2_volume_read(&v, 1, &in, out, 0, sizeof(out)) == sizeof(out));
+    assert(v.reads == 5 && out[0] == 0x55);
+    ext2_volume_drop(&v);
+    assert(!v.clean);
+    puts("ext2 cold and warm reads, retry, promotion, block reuse and reset: PASS");
+}
+
 static int64_t fail_file_size(uint32_t ino) { (void)ino; return -1; }
 
 int main(int argc, char **argv)
 {
     if (argc == 3) return image_test(argv[1], argv[2]);
+    clean_cache_test();
     setup();
     assert(ext2_file_size(LARGE_INO) == (int64_t)LARGE_SIZE);
     puts("large inode size: PASS");
@@ -239,6 +306,10 @@ def main():
 
 def check_volumes(temp, exe):
     import shutil
+    from journal_images import run as capture
+    checker = shutil.which('fsck.fat') or shutil.which('fsck_msdos')
+    if not checker:
+        raise SystemExit('--volumes requires fsck.fat or fsck_msdos to verify FAT32 consistency')
     ext, fat = temp / 'data', temp / 'fat'
     def run(*args):
         subprocess.run(args, check=True, timeout=120)
@@ -249,12 +320,8 @@ def check_volumes(temp, exe):
     for phase in ('volumes', 'reopen'):
         run(exe, ext, phase)
         run('e2fsck', '-fn', ext)
-        if shutil.which('fsck.fat'):
-            run('fsck.fat', '-n', fat)
-        elif shutil.which('fsck_msdos'):
-            run('fsck_msdos', '-n', fat)
-        else:
-            print('FAT consistency checker unavailable; checking via mtools only')
+        assert capture('debugfs', '-R', 'cat "/Shared file.txt"', ext) == b'new payload'
+        run(checker, '-n', fat)
         run('mcopy', '-i', fat, '::/Shared file.txt', temp / phase)
         assert (temp / phase).read_bytes() == b'new payload'
 
@@ -283,11 +350,12 @@ def check_images(temp, exe):
     image.unlink()
     for fs in ('ext3', 'ext4'):
         run('mke2fs', '-q', '-F', '-t', fs, '-b', '4096', image, '32M')
-        run(exe, image, 'reject')
+        run('e2fsck', '-fn', image)
+        run(exe, image, 'unsupported')
         image.unlink()
     run('mke2fs', '-q', '-t', 'ext2', '-b', '4096', '-F', image, '32M')
     os.truncate(image, 31 << 20)
-    run(exe, image, 'reject')
+    run(exe, image, 'truncated')
 
 
 if __name__ == '__main__':

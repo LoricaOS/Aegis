@@ -139,9 +139,27 @@ compat_list_has(const uint8_t *val, uint32_t len, const char *want)
     return 0;
 }
 
+/* Bytes at s_buf[val..val+len) equal the C string `want` (NUL included)? */
+static int
+val_str_is(uint32_t val, uint32_t len, const char *want)
+{
+    for (uint32_t k = 0; ; k++) {
+        char w = want[k];
+        char c = (k < len) ? (char)s_buf[val + k] : '\0';
+        if (w != c) return 0;
+        if (w == '\0') return 1;
+    }
+}
+
+static int
+status_ok(uint32_t val, uint32_t len)
+{
+    return val_str_is(val, len, "okay") || val_str_is(val, len, "ok");
+}
+
 /* Walk the structure block. For each node track parent-scope address/size
  * cells so a matched node's reg decodes correctly. If want_reg, fill
- * addr/size from the reg entry at reg_index of the first compatible match;
+ * addr/size from reg[reg_index] of the first enabled compatible match;
  * otherwise just report existence. Returns 1 on the wanted outcome. */
 static int
 walk(const char *compat, int want_reg, int reg_index,
@@ -154,11 +172,11 @@ walk(const char *compat, int want_reg, int reg_index,
      * the cells used to decode the reg of a node opened at depth d+1.
      * Devicetree defaults before any override: 2 address, 1 size. */
     uint32_t ac[FDT_MAX_DEPTH], sc[FDT_MAX_DEPTH];
+    uint8_t enabled[FDT_MAX_DEPTH];
     int depth = 0;
+    enabled[0] = 1;
     ac[0] = 2; sc[0] = 1;
 
-    /* Per current-node state. "compatible" and "reg" can appear in either
-     * order within a node, so stash reg and resolve once both are known. */
     int      matched = 0, reg_seen = 0;
     uint32_t reg_val = 0, reg_len = 0;
 
@@ -166,6 +184,31 @@ walk(const char *compat, int want_reg, int reg_index,
     while (off + 4 <= s_struct_end) {
         uint32_t tok = be32(s_buf + off);
         off += 4;
+
+        /* All properties precede the first child. Wait until that child
+         * or the node's end so even a trailing status applies. */
+        if ((tok == FDT_BEGIN_NODE || tok == FDT_END_NODE) &&
+            matched && enabled[depth]) {
+            if (!want_reg)
+                return 1;
+            if (reg_seen) {
+                uint32_t pac = ac[depth - 1], psc = sc[depth - 1];
+                if (pac == 0 || pac > 2 || psc > 2)
+                    return 0;                   /* unsupported cell width */
+                uint32_t stride = (pac + psc) * 4;
+                uint32_t base = (uint32_t)reg_index * stride;
+                if (base + stride > reg_len)
+                    return 0;                   /* index out of range */
+                uint64_t a = 0, s = 0;
+                for (uint32_t c = 0; c < pac; c++)
+                    a = (a << 32) | be32(s_buf + reg_val + base + c * 4);
+                for (uint32_t c = 0; c < psc; c++)
+                    s = (s << 32) | be32(s_buf + reg_val + base + (pac + c) * 4);
+                if (addr_out) *addr_out = a;
+                if (size_out) *size_out = s;
+                return 1;
+            }
+        }
 
         if (tok == FDT_BEGIN_NODE) {
             /* Node name: NUL-terminated, padded to 4 bytes. */
@@ -175,6 +218,7 @@ walk(const char *compat, int want_reg, int reg_index,
             if (depth + 1 >= FDT_MAX_DEPTH)
                 return 0;                       /* pathological nesting */
             depth++;
+            enabled[depth] = enabled[depth - 1];
             ac[depth] = 2; sc[depth] = 1;       /* defaults until overridden */
             matched = 0; reg_seen = 0;
         } else if (tok == FDT_END_NODE) {
@@ -205,34 +249,12 @@ walk(const char *compat, int want_reg, int reg_index,
                 ac[depth] = be32(s_buf + val);
             else if (str_at_is(nameoff, "#size-cells") && len >= 4)
                 sc[depth] = be32(s_buf + val);
-            else if (str_at_is(nameoff, "compatible")) {
-                if (compat_list_has(s_buf + val, len, compat)) {
-                    if (!want_reg)
-                        return 1;               /* existence query done */
-                    matched = 1;
-                }
-            } else if (str_at_is(nameoff, "reg")) {
+            else if (str_at_is(nameoff, "status"))
+                enabled[depth] &= status_ok(val, len);
+            else if (str_at_is(nameoff, "compatible"))
+                matched = compat_list_has(s_buf + val, len, compat);
+            else if (str_at_is(nameoff, "reg")) {
                 reg_seen = 1; reg_val = val; reg_len = len;
-            }
-
-            /* Resolve as soon as this node has both a matching compatible
-             * and a reg, regardless of which came first. */
-            if (want_reg && matched && reg_seen) {
-                uint32_t pac = ac[depth - 1], psc = sc[depth - 1];
-                if (pac == 0 || pac > 2 || psc > 2)
-                    return 0;                   /* unsupported cell width */
-                uint32_t stride = (pac + psc) * 4;
-                uint32_t base = (uint32_t)reg_index * stride;
-                if (base + stride > reg_len)
-                    return 0;                   /* index out of range */
-                uint64_t a = 0, s = 0;
-                for (uint32_t c = 0; c < pac; c++)
-                    a = (a << 32) | be32(s_buf + reg_val + base + c * 4);
-                for (uint32_t c = 0; c < psc; c++)
-                    s = (s << 32) | be32(s_buf + reg_val + base + (pac + c) * 4);
-                if (addr_out) *addr_out = a;
-                if (size_out) *size_out = s;
-                return 1;
             }
         } else if (tok == FDT_NOP) {
             /* nothing */
@@ -356,18 +378,6 @@ fdt_reg_by_compat_nth(const char *compat, int node_index,
         }
     }
     return 0;
-}
-
-/* Bytes at s_buf[val..val+len) equal the C string `want` (NUL included)? */
-static int
-val_str_is(uint32_t val, uint32_t len, const char *want)
-{
-    for (uint32_t k = 0; ; k++) {
-        char w = want[k];
-        char c = (k < len) ? (char)s_buf[val + k] : '\0';
-        if (w != c) return 0;
-        if (w == '\0') return 1;
-    }
 }
 
 /* Find the node_index-th node matching EITHER `compat` (in its "compatible"
@@ -513,7 +523,9 @@ fdt_memory_regions(uint64_t *addr_out, uint64_t *size_out, int max)
         return 0;
 
     uint32_t ac[FDT_MAX_DEPTH], sc[FDT_MAX_DEPTH];
+    uint8_t enabled[FDT_MAX_DEPTH];
     int depth = 0;
+    enabled[0] = 1;
     ac[0] = 2; sc[0] = 1;
 
     int      is_memory = 0, reg_seen = 0;
@@ -532,11 +544,12 @@ fdt_memory_regions(uint64_t *addr_out, uint64_t *size_out, int max)
             if (depth + 1 >= FDT_MAX_DEPTH)
                 return n;
             depth++;
+            enabled[depth] = enabled[depth - 1];
             ac[depth] = 2; sc[depth] = 1;
             is_memory = 0; reg_seen = 0;
         } else if (tok == FDT_END_NODE) {
             if (depth == 0) break;
-            if (is_memory && reg_seen && n < max) {
+            if (is_memory && enabled[depth] && reg_seen && n < max) {
                 uint32_t pac = ac[depth - 1], psc = sc[depth - 1];
                 if (pac >= 1 && pac <= 2 && psc <= 2) {
                     uint32_t stride = (pac + psc) * 4;
@@ -580,13 +593,11 @@ fdt_memory_regions(uint64_t *addr_out, uint64_t *size_out, int max)
                 ac[depth] = be32(s_buf + val);
             else if (str_at_is(nameoff, "#size-cells") && len >= 4)
                 sc[depth] = be32(s_buf + val);
-            else if (str_at_is(nameoff, "device_type")) {
-                static const char want[] = "memory";
-                int eq = (len >= sizeof(want));
-                for (uint32_t k = 0; eq && k < sizeof(want) - 1; k++)
-                    if (s_buf[val + k] != want[k]) eq = 0;
-                if (eq) is_memory = 1;
-            } else if (str_at_is(nameoff, "reg")) {
+            else if (str_at_is(nameoff, "status"))
+                enabled[depth] &= status_ok(val, len);
+            else if (str_at_is(nameoff, "device_type"))
+                is_memory = val_str_is(val, len, "memory");
+            else if (str_at_is(nameoff, "reg")) {
                 reg_seen = 1; reg_val = val; reg_len = len;
             }
         } else if (tok == FDT_NOP) {

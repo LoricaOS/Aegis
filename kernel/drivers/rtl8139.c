@@ -80,15 +80,6 @@ static spinlock_t s_tx_lock;
 static uint32_t  s_tx_drops;
 static netdev_t  s_dev;
 
-static void
-_memcpy(void *dst, const void *src, uint32_t n)
-{
-    uint8_t *d = dst;
-    const uint8_t *s = src;
-    while (n--)
-        *d++ = *s++;
-}
-
 static inline uint8_t  r8 (uint32_t o) { return *(volatile uint8_t  *)(s_mmio + o); }
 static inline uint16_t r16(uint32_t o) { return *(volatile uint16_t *)(s_mmio + o); }
 static inline uint32_t r32(uint32_t o) { return *(volatile uint32_t *)(s_mmio + o); }
@@ -224,7 +215,7 @@ rtl8139_send(netdev_t *dev, const void *pkt, uint16_t len)
             arch_pause();
     }
 
-    _memcpy(s_tx_buf[idx], pkt, len);
+    __builtin_memcpy(s_tx_buf[idx], pkt, len);
     /* RTL8139 pads runts itself only if length >= 60; pad short frames to the
      * 60-byte Ethernet minimum so the wire frame is valid. */
     uint16_t xlen = len < 60u ? 60u : len;
@@ -255,7 +246,7 @@ rtl8139_poll(netdev_t *dev)
         uint16_t dlen = 0;
         if ((status & RX_ROK) && len >= 4u + 14u && len <= sizeof(rx_copy) + 4u) {
             dlen = (uint16_t)(len - 4u);   /* strip CRC */
-            _memcpy(rx_copy, p + 4, dlen);
+            __builtin_memcpy(rx_copy, p + 4, dlen);
         } else if (len == 0u || len > RX_BUF_BYTES) {
             /* Corrupt header — bail to avoid runaway; resync to CBR. */
             s_rx_offset = (uint32_t)r16(REG_CBR) % RX_RING_SIZE;

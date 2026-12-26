@@ -1,29 +1,11 @@
 #!/usr/bin/env python3
 """Focused source-level guard for descriptor lifetime regression fixes."""
 
-from pathlib import Path
-import re
+from c_source import kernel_function as body
 
-root = Path(__file__).resolve().parents[1]
-file_src = (root / "kernel/syscall/sys_file.c").read_text()
-dir_src = (root / "kernel/syscall/sys_dir.c").read_text()
-exec_src = (root / "kernel/syscall/sys_exec.c").read_text()
-
-
-def body(source: str, name: str) -> str:
-    match = re.search(rf"\b{name}\s*\([^)]*\)\s*\{{", source)
-    assert match, f"missing {name}"
-    start = match.end()
-    depth = 1
-    pos = start
-    while depth:
-        if source[pos] == "{":
-            depth += 1
-        elif source[pos] == "}":
-            depth -= 1
-        pos += 1
-    return source[start : pos - 1]
-
+file_src = "kernel/syscall/sys_file.c"
+dir_src = "kernel/syscall/sys_dir.c"
+exec_src = "kernel/syscall/sys_exec.c"
 
 for function, source in (
     ("sys_fstat", file_src),
@@ -60,45 +42,42 @@ dup3 = body(file_src, "sys_dup3")
 assert "flags & ~0x80000ULL" in dup3, "dup3 must reject unsupported flags"
 assert "fd_dup_exact" in dup3, "dup3 CLOEXEC installation must be atomic"
 
-open_body = body(file_src, "sys_open")
-open_build = open_body.index("vfs_file_t opened")
-publish = body(file_src, "install_opened")
-open_lock = publish.index("spin_lock_irqsave(&proc->fd_table->lock)")
-open_install = publish.index("proc->fd_table->fds[fd] = *opened", open_lock)
-open_unlock = publish.index("spin_unlock_irqrestore", open_install)
-assert open_lock < open_install < open_unlock
+publish = body(file_src, "finish_open")
+open_lock = publish.index("spin_lock_irqsave(&table->lock)")
+open_install = publish.index("table->fds[fd] = *opened")
+open_unlock = publish.index("spin_unlock_irqrestore(&table->lock")
+assert open_lock < open_install < publish.index("table->opening[fd] = 0") < open_unlock
 assert publish.index("opened->flags = flags") < open_lock
-assert publish.index("opened->ops->close", open_unlock) > open_unlock
-assert open_body.index("opened.kflags", open_build) < open_body.index(
-    "install_opened(proc, &opened", open_build
-)
+for name, backend in (("sys_open", "vfs_open_ex("), ("sys_openat", "vfs_openat_ext2(")):
+    opening = body(file_src, name)
+    call = opening.index(backend)
+    assert opening.index("reserve_open(") < call < opening.index("opened.kflags", call)
+    assert opening.index("opened.kflags", call) < opening.index("return finish_open(")
 
 pipe2 = body(file_src, "sys_pipe2")
-pipe_lock = pipe2.index("spin_lock_irqsave(&proc->fd_table->lock)")
+pipe_copy = pipe2.index("if (copy_to_user(")
+pipe_lock = pipe2.index("spin_lock_irqsave(&proc->fd_table->lock)", pipe_copy)
 read_install = pipe2.index("proc->fd_table->fds[rfd] = read_end")
 write_install = pipe2.index("proc->fd_table->fds[wfd] = write_end")
 pipe_unlock = pipe2.index("spin_unlock_irqrestore", write_install)
+assert pipe2.index("spin_unlock_irqrestore") < pipe_copy < pipe_lock
 assert pipe_lock < read_install < write_install < pipe_unlock
+assert "spin_unlock_irqrestore" not in pipe2[read_install:write_install]
 assert pipe2.index("g_pipe_read_ops.close(p)", pipe_unlock) > pipe_unlock
 assert pipe2.index("g_pipe_write_ops.close(p)", pipe_unlock) > pipe_unlock
 
 execve = body(exec_src, "sys_execve")
-cloexec = execve.split("Close all O_CLOEXEC", 1)[1].split(
-    "Redirect return to new ELF", 1
-)[0]
-assert "spin_lock_irqsave(&proc->fd_table->lock)" in cloexec
-assert cloexec.index("__builtin_memset(slot") < cloexec.index(
-    "spin_unlock_irqrestore"
-) < cloexec.index("ops->close(priv)")
+lock = execve.index("spin_lock_irqsave(&proc->fd_table->lock)")
+detach = execve.index("__builtin_memset(slot", lock)
+unlock = execve.index("spin_unlock_irqrestore(&proc->fd_table->lock", lock)
+close = execve.index("ops->close(priv)")
+assert lock < detach < unlock < close, "exec must close detached slots after unlocking"
 
 spawn = body(exec_src, "sys_spawn")
-stdio = spawn.split("File descriptor table", 1)[1].split(
-    "Add child to scheduler", 1
-)[0]
-parent_lock = stdio.index("spin_lock_irqsave(&parent->fd_table->lock)")
-first_ref = stdio.index("source.ops->dup(source.priv)")
-parent_unlock = stdio.index("spin_unlock_irqrestore(&parent->fd_table->lock")
-child_install = stdio.index("child->fd_table->fds[fd_i] = source")
+parent_lock = spawn.index("spin_lock_irqsave(&parent->fd_table->lock)")
+first_ref = spawn.index("source.ops->dup(source.priv)")
+parent_unlock = spawn.index("spin_unlock_irqrestore(&parent->fd_table->lock")
+child_install = spawn.index("child->fd_table->fds[fd_i] = source")
 assert parent_lock < first_ref < parent_unlock < child_install
 
 print("fd lifetime static checks: PASS")

@@ -5,19 +5,9 @@ import re
 import subprocess
 import tempfile
 
+from c_source import kernel_function as function
+
 root = Path(__file__).resolve().parents[1]
-
-
-def function(path, name):
-    source = (root / path).read_text()
-    match = re.search(r'\n(?:static\s+)?void\s+' + name + r'\s*\(', source)
-    assert match, name
-    start = source.index('{', match.start())
-    depth, end = 1, start + 1
-    while depth:
-        depth += (source[end] == '{') - (source[end] == '}')
-        end += 1
-    return source[match.start():end]
 
 
 paths = {

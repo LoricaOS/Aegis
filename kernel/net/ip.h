@@ -45,6 +45,9 @@ void net_get_config(netdev_t *dev, ip4_addr_t *ip, ip4_addr_t *mask,
 /* Lookup for a new flow, never under tcp_lock or in RX context. Destination
  * zero requests the preferred interface for status and DNS publication. */
 netdev_t *ip_route(ip4_addr_t dst, ip4_addr_t source, ip4_addr_t *selected_ip);
+/* Same selection on a supplied list, without reentering the registry. */
+netdev_t *ip_route_from(netdev_t *const *devices, unsigned count,
+                        ip4_addr_t dst, ip4_addr_t source, ip4_addr_t *selected_ip);
 
 /* net_config_from_cmdline: apply a static address from the kernel cmdline token
  * ip=<A.B.C.D>/<prefix>,<gateway>. No-op if absent/malformed. */

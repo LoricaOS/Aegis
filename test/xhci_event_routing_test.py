@@ -1,22 +1,17 @@
 #!/usr/bin/env python3
 """Run the real xHCI ring readers with interleaved storage and ASIX completions."""
 from pathlib import Path
-import re
 import subprocess
 import tempfile
+
+from c_source import function
 
 root = Path(__file__).resolve().parents[1]
 source = (root / 'kernel/drivers/xhci.c').read_text()
 
 
 def functions(*names):
-    bodies = []
-    for name in names:
-        start = re.search(r'\n(?:static )?(?:inline )?\w+[ \n]' + name + r'\([^)]*\)\n\{', source)
-        assert start, name
-        end = source.index('\n}', start.end()) + 2
-        bodies.append(source[start.start():end])
-    return '\n'.join(bodies)
+    return ''.join(function(source, name) for name in names)
 
 
 def declarations(start, stop):
@@ -56,19 +51,26 @@ static void spin_unlock_irqrestore(spinlock_t *lock, irqflags_t old) {
     arch_irq_restore(old);
 }
 static void arch_wmb(void) {}
-static void xhci_relax(void) {}
+static unsigned polls, spins;
+static void xhci_relax(void) { assert(++spins < 8); }
 static uint64_t xhci_ticks_per_ms(void) { return 1; }
 static uint64_t s_cycles_per_ms = 1;
 static volatile uint32_t s_poll_inflight;
+void tlb_poll_incoming(void) {
+    /* The other CPU owns the ring. Its hotplug shootdown arrives only
+     * after we start waiting, and it needs our ack before unlocking. */
+    assert(irq_disabled && s_poll_inflight);
+    if (++polls == 2) s_poll_inflight = 0;
+}
 volatile int g_in_isr_poll;
 '''
-harness += declarations('#define XHCI_MAX_SLOTS', '/* Extended capability IDs')
-harness += declarations('#define XHCI_MAX_PORTS', '/* Input Context entry size')
-harness += declarations('#define XHCI_OP_USBCMD_OFF', '/* ---')
-harness += declarations('#ifndef XHCI_MAX_HC', '/* ---')
-harness += declarations('typedef struct {\n    int      present;', '/* netdev RX-in-ISR')
-harness += declarations('typedef struct {\n    int       registered;', '_Static_assert(XHCI_MSC_MAX <= 10,')
-harness += declarations('#define XHCI_PORTSC_RW1C_MASK', '/* Compute a "clean"')
+harness += declarations('#define XHCI_MAX_SLOTS', 'static volatile uint32_t s_poll_inflight')
+harness += declarations('#ifndef XHCI_MAX_HC', function(source, 'op_read32'))
+for device, stop in [('usb_eth_dev_t', 'extern volatile int g_in_isr_poll'),
+                     ('usb_msc_dev_t', '_Static_assert(XHCI_MSC_MAX')]:
+    start = source.rindex('typedef struct {', 0, source.index('} ' + device + ';'))
+    harness += source[start:source.index(stop, start)]
+harness += declarations('#define XHCI_PORTSC_RW1C_MASK', '\n') + '\n'
 harness += r'''
 static unsigned deliveries, link_resets;
 static int overlap_poll;
@@ -214,7 +216,9 @@ int main(void) {
     cbw[76] = 0;                                                  /* bCSWStatus */
 
     s_cur = &s_hc[1];
+    s_poll_inflight = 1;
     assert(msc_request(&m->blk, 0, 1, 0, block, 0) == 0);
+    assert(polls == 2 && !s_poll_inflight);
     assert(!irq_disabled && s_cur == &s_hc[1]);
     assert(memcmp(block, data, sizeof(block)) == 0);
     /* The synchronous wait consumed exactly the pre-filled run on hc0: the

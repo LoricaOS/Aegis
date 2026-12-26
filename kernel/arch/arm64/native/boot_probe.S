@@ -469,23 +469,13 @@ kern_l1:
     skip_stub                  /* 0x180 serror,EL1t */
     .balign 128
 .Lvec_sync_spx:                /* 0x200 sync,  current EL (SP_ELx) -- real handler */
-    /* Not just a milestone-2 diagnostic -- keep this past cleanup. Dumps
-     * ESR/ELR/FAR over UART and hangs, turning a silent real-hardware stall
-     * into readable data, same information QEMU's `-d int` gives for the
-     * emulated side. TF-A hands off at EL2 with SP_ELx already selected
-     * (SPSR MODE_SP_ELX), so this slot can fire during EL2 setup too, not
-     * just at EL1 -- read the EL2-banked regs in that case, or esr_el1 et
-     * al reads back all-zero garbage (bit us once already, see
-     * rpi5-port-research memory).
+    /* Dump ESR/ELR/FAR over UART and stop. TF-A hands off at EL2 with
+     * SP_ELx selected (SPSR MODE_SP_ELX), so faults can enter this slot
+     * during EL2 setup as well as EL1. Read the current EL's banked
+     * registers. The EL1 registers can all read zero for an EL2 fault.
      *
-     * BLIND SPOT, confirmed the hard way: this handler reports over the
-     * SAME UART it's diagnosing. If the actual fault is a bad/missing UART
-     * mapping (e.g. wrong page-table block index), .Lemit below faults
-     * again trying to report it, re-entering this vector in a silent loop
-     * -- "no output" then means "fault taken but unreportable," NOT "no
-     * fault taken." Don't conclude the latter without ruling this out
-     * first (e.g. does whatever eventually fixes it touch the UART
-     * mapping/access path itself?). */
+     * A missing or incorrect UART mapping can fault again inside .Lemit
+     * and re-enter this vector indefinitely without any serial output. */
     mrs     x20, CurrentEL
     lsr     x20, x20, #2
     cmp     x20, #2
@@ -558,13 +548,10 @@ kern_l1:
     blr     x2
     mov     x30, x5
 
-    /* ── Bridge into the real kernel (kernel/arch/arm64/native_entry.c) ──
-     * Milestones 3a (C + stack) and 3b (.bss zeroing) proved the calling
-     * convention and memory model this depends on, both on real hardware
-     * -- see rpi5-port-research memory for that history. This call is
-     * permanent: the real kernel's kernel_main_native() never returns
-     * (falls into the shared kernel_main_arm64(), which ends in
-     * sched_start()/__builtin_unreachable(), same as the Limine path). */
+    /* Set up the C stack and clear .bss before calling kernel_main_native()
+     * in native_entry.c. Both steps have been verified on Pi 5 hardware.
+     * The shared kernel_main_arm64() reaches sched_start() and never
+     * returns, as on the Limine path. */
     ldr     x9, =.Lboot_stack_top
     mov     sp, x9
 

@@ -15,7 +15,7 @@
  *   PADS_BANK0 0x0f0000, ETH 0x100000, PCIE_APBS(MSI-X) 0x108000,
  *   USB dwc3 0x200000/0x300000.
  *
- * Step 0 (this file, for now): map the window and read SYSINFO.CHIP_ID. It must
+ * First map the window and read SYSINFO.CHIP_ID. It must
  * read 0x20001927 (C0 silicon; 0x10001927 = B0). SYSINFO is always-on, so a
  * correct value proves the domain-2 outbound window works with zero clock/reset
  * dependencies — the gate everything else (fan, USB, Ethernet) hangs on.
@@ -51,7 +51,18 @@ rp1_reg(uint32_t off)
 static inline void     rp1_w(uint32_t off, uint32_t v) { *rp1_reg(off) = v; }
 static inline uint32_t rp1_r(uint32_t off)             { return *rp1_reg(off); }
 
-static void rp1_delay_ms(uint32_t ms);    /* defined below (timer busy-wait) */
+#if defined(CONFIG_USB) || defined(CONFIG_NET)
+/* rp1_delay_ms — busy-wait using the physical counter (self-contained). */
+static void
+rp1_delay_ms(uint32_t ms)
+{
+    uint64_t freq, start, now;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(start));
+    uint64_t target = start + (freq * ms) / 1000u;
+    do { __asm__ volatile("mrs %0, cntpct_el0" : "=r"(now)); } while (now < target);
+}
+#endif
 
 /* RP1 GPIO/PAD/RIO for bank 2 (GPIOs 34-53). Per-pin CTRL @ bank+n*8+4
  * (FUNCSEL in bits[4:0]); pad @ pads+4+n*4 (OUT_DISABLE=bit7); RIO OUT@+0, OE@+4
@@ -147,6 +158,7 @@ rp1_fan_set(uint32_t permille)
     rp1_w(RP1_PWM1 + PWM_GLOBAL_CTRL, g | PWM_CHAN_ENABLE(FAN_PWM_CHAN) | PWM_SET_UPDATE);
 }
 
+#ifdef CONFIG_USB
 /* dwc3 host controllers (RP1 offsets 0x200000/0x300000). xHCI regs at the
  * controller base (+0), dwc3 globals at +0xc100 (GSNPSID @ +0xc120 reads the
  * Synopsys core id 0x5533xxxx). Step-0 USB probe: confirm the dwc3 answers
@@ -215,7 +227,9 @@ rp1_usb_init(void)
     rp1_dwc3_host_init(RP1_USB1);
     xhci_init_at(RP1_USB1_XHCI_PHYS);
 }
+#endif
 
+#ifdef CONFIG_NET
 /* RP1 clocks bank (per-peripheral gates; PLLs already locked by firmware). */
 #define RP1_CLOCKS        0x018000
 #define CLK_ETH_CTRL      0x064
@@ -233,17 +247,6 @@ rp1_usb_init(void)
 #define BMSR_AN_COMPLETE  (1u << 5)
 #define PHY_POLL_MS       50u
 #define PHY_TIMEOUT_MS    4000u
-
-/* rp1_delay_ms — busy-wait using the physical counter (self-contained). */
-static void
-rp1_delay_ms(uint32_t ms)
-{
-    uint64_t freq, start, now;
-    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
-    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(start));
-    uint64_t target = start + (freq * ms) / 1000u;
-    do { __asm__ volatile("mrs %0, cntpct_el0" : "=r"(now)); } while (now < target);
-}
 
 /* gem_mdio_wait — spin until the MDIO PHY-maintenance op finishes (NSR.IDLE). */
 static int
@@ -499,11 +502,12 @@ rp1_eth_probe(void)
         if ((bmsr & ready) == ready)
             break;
     }
-    pr_dbg("[RP1] eth: PHY@%u id=0x%x%x BMSR=0x%x link=%u autoneg_done=%u\n",
+    pr_dbg("[RP1] eth: PHY@%u id=0x%04x%04x BMSR=0x%x link=%u autoneg_done=%u\n",
            ETH_PHY_ADDR, id1, id2, bmsr, (bmsr >> 2) & 1u, (bmsr >> 5) & 1u);
     if ((bmsr & ready) == ready)
         gem_setup();
 }
+#endif
 
 /* rp1_init — map the BAR1 window and verify the chip is reachable. Leaves
  * s_rp1 set on success so later peripheral bring-up (fan/USB/eth) can reuse it.
@@ -529,8 +533,12 @@ rp1_init(void)
         printk("[RP1] OK: CHIP_ID 0x%x — reachable over PCIe (firmware-configured)\n",
                id);
         rp1_fan_full();       /* thermal relief now that the RP1 is reachable */
+#ifdef CONFIG_NET
         rp1_eth_probe();      /* Ethernet: GEM + PHY + link + netdev            */
+#endif
+#ifdef CONFIG_USB
         rp1_usb_init();       /* USB: dwc3 host mode + xHCI keyboard             */
+#endif
         return 1;
     }
 

@@ -6,17 +6,13 @@ import re
 import subprocess
 import tempfile
 
+from c_source import function
+
 ROOT = Path(__file__).resolve().parents[1] / "kernel"
 
 
 def source(path):
     return re.sub(r"(?m)^#include.*\n", "", (ROOT / path).read_text())
-
-
-def function(src, name):
-    match = re.search(r"(?m)^(?:static )?(?:inline )?\w+\s+" + name + r"\([^;]*?\)\n\{", src)
-    assert match, name
-    return src[match.start():src.index("\n}", match.end()) + 2] + "\n"
 
 
 core = source("drivers/virtio_core.c")
@@ -28,8 +24,10 @@ program = r"""
 #define CONFIG_VIRTIO_MMIO 1
 typedef int spinlock_t;
 typedef int pcie_device_t;
+static inline void arch_wmb(void) { __atomic_thread_fence(__ATOMIC_RELEASE); }
 """ + source("net/netdev.h") + source("drivers/virtio.h") + source("drivers/virtio_net.h")
-for name in ("mmio_rd", "mmio_wr", "virtio_reset", "virtio_negotiate",
+for name in ("mmio_rd", "mmio_wr", "virtio_read_status", "virtio_add_status",
+             "virtio_reset", "virtio_fail", "virtio_negotiate",
              "virtio_negotiate_optional", "virtio_driver_ok"):
     program += function(core, name)
 

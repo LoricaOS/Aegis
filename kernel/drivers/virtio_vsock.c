@@ -72,19 +72,6 @@ static uint64_t  s_rx_pa[VIRTQ_SIZE];
 static uintptr_t s_tx_va;
 static uint64_t  s_tx_pa;
 
-static void
-_memset(void *d, int v, uint32_t n)
-{
-    uint8_t *p = d;
-    while (n--) *p++ = (uint8_t)v;
-}
-static void
-_memcpy(void *d, const void *s, uint32_t n)
-{
-    uint8_t *dd = d; const uint8_t *ss = s;
-    while (n--) *dd++ = *ss++;
-}
-
 /* Post one RX buffer (device-writable) using descriptor id; record its VA. */
 static void
 vsock_post_rx(uint16_t id, uint64_t pa, uintptr_t va)
@@ -100,7 +87,7 @@ static int
 vsock_send(uint16_t op, const void *payload, uint32_t plen)
 {
     vsock_hdr_t *h = (vsock_hdr_t *)s_tx_va;
-    _memset(h, 0, sizeof(*h));
+    __builtin_memset(h, 0, sizeof(*h));
     h->src_cid   = s_cid;
     h->dst_cid   = VMADDR_CID_HOST;
     h->src_port  = VSOCK_GUEST_PORT;
@@ -111,7 +98,7 @@ vsock_send(uint16_t op, const void *payload, uint32_t plen)
     h->buf_alloc = VSOCK_BUF_ALLOC;
     h->fwd_cnt   = 0;
     if (plen)
-        _memcpy((uint8_t *)s_tx_va + sizeof(*h), payload, plen);
+        __builtin_memcpy((uint8_t *)s_tx_va + sizeof(*h), payload, plen);
 
     virtq_buf_t seg = { s_tx_pa, sizeof(*h) + plen, 0 };
     uint16_t head;

@@ -7,6 +7,10 @@
 
 typedef struct {
     vfs_file_t fds[PROC_MAX_FDS];
+    /* An open in progress owns its number but has no published file yet.
+     * Only allocators need to see this state. A fork copies files, never
+     * reservations belonging to the source table. */
+    uint8_t opening[PROC_MAX_FDS];
     uint32_t   refcount;
     /* Liveness marker, checked on every ref/unref. A freed table is stamped
      * with FD_TABLE_POISON, so touching one after it is gone is caught at the
@@ -30,6 +34,19 @@ typedef struct {
     spinlock_t lock;
 } fd_table_t;
 
+/* Callers hold the table lock across selection and publication. */
+static inline int fd_slot_free_locked(const fd_table_t *t, uint32_t fd)
+{
+    return !t->fds[fd].ops && !t->opening[fd];
+}
+
+static inline int fd_first_free_locked(const fd_table_t *t, uint32_t floor)
+{
+    for (uint32_t fd = floor; fd < PROC_MAX_FDS; fd++)
+        if (fd_slot_free_locked(t, fd)) return (int)fd;
+    return -1;
+}
+
 /* Stable copy of one descriptor slot. If the backing object is refcounted,
  * fd_table_pin takes its ->dup reference while holding fd_table.lock, closing
  * the check/use race with sys_close/dup2. Drivers without ->dup have
@@ -47,6 +64,8 @@ fd_table_t *fd_table_alloc(void);
 void fd_table_ref(fd_table_t *t);
 void fd_table_unref(fd_table_t *t);
 fd_table_t *fd_table_copy(fd_table_t *src);
+/* Publish a complete file, or return -1 with ownership left to the caller. */
+int fd_table_install(fd_table_t *t, const vfs_file_t *file);
 int  fd_table_pin(fd_table_t *t, int fd, fd_table_pin_t *out);
 void fd_table_unpin(fd_table_pin_t *pin);
 void fd_table_advance_offset(fd_table_t *t, int fd,

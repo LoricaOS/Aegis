@@ -24,6 +24,30 @@ typedef struct {
     char     interp[256];
 } elf_load_result_t;
 
+/* Nine pairs at most, including AT_BASE, AT_SECURE and AT_NULL. Spawn
+ * patches the value at secure_index once its final authority is known. */
+typedef struct {
+    uint64_t words[18];
+    size_t nwords, secure_index;
+} elf_auxv_t;
+
+#define ELF_AUXV_NO_SECURE (-1)  /* boot init has no inherited environment */
+
+void elf_build_auxv(elf_auxv_t *auxv, const elf_load_result_t *image,
+                    uint64_t random_va, int secure);
+
+/* Read a regular executable from the root filesystem. On success the
+ * caller owns *pages KVA pages at *buf and receives the image byte count.
+ * Errors are negative errno values and transfer no ownership. */
+enum elf_image_kind { ELF_PROGRAM, ELF_INTERPRETER, ELF_PROTECTED_INTERPRETER };
+int elf_read_image(const char *path, uint16_t uid, uint16_t gid,
+                   enum elf_image_kind kind, void **buf, uint64_t *pages);
+
+struct aegis_process;
+int elf_load_interp(struct aegis_process *proc, const char *path,
+                    uint16_t uid, uint16_t gid, int require_protected,
+                    uint64_t *entry);
+
 /* elf_load -- parse ELF64; map all PT_LOAD segments into pml4_phys.
  * Returns 0 on success; fills *out. Returns -1 on parse error.
  * base is added to all virtual addresses (0 for ET_EXEC, INTERP_BASE for interp).
@@ -38,12 +62,6 @@ typedef struct {
  * eventually exhausts the spawner's vma_table).  May be NULL, or have a NULL
  * vma_table (e.g. early init before vma_init), in which case VMA recording is
  * skipped. */
-struct aegis_process;
-/* Gate a PT_INTERP interpreter before loading it — see elf.c for the threat
- * model. Returns 1 if it may be loaded, 0 to refuse. */
-int elf_interp_trusted(const char *interp, uint16_t uid, uint16_t gid,
-                       int require_protected);
-
 int elf_load(struct aegis_process *proc, uint64_t pml4_phys, const uint8_t *data,
              size_t len, uint64_t base, elf_load_result_t *out);
 

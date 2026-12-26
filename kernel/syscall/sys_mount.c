@@ -62,7 +62,7 @@ uint64_t
 sys_mount(uint64_t source, uint64_t target_u, uint64_t fstype_u,
           uint64_t mountflags, uint64_t data)
 {
-    (void)source; (void)mountflags; (void)data;
+    (void)source; /* No source device for tmpfs or builds without disk mounts. */
 
     if (!mount_capable())
         return SYS_ERR(ENOCAP);
@@ -120,11 +120,16 @@ sys_mount(uint64_t source, uint64_t target_u, uint64_t fstype_u,
         return SYS_ERR(ENODEV);
 #endif
     }
+    /* The in-memory filesystem always mounts writable with fixed limits.
+     * Do not publish a writable tree for MS_RDONLY or silently discard
+     * options such as size= and mode=. */
+    if (mountflags || data) return SYS_ERR(EOPNOTSUPP);
+
     /* A tmpfs instance is ~553 KB — kva, allocated on demand, never BSS. */
     uint64_t pages = (sizeof(ramfs_t) + 4095) / 4096;
     ramfs_t *r = (ramfs_t *)kva_alloc_pages(pages);
     if (!r) return SYS_ERR(ENOMEM);
-    ramfs_init(r);
+    ramfs_init(r, 0755);
 
     int rc = mount_add(target, MOUNT_FS_TMPFS, r);
     if (rc != 0) {
@@ -190,7 +195,7 @@ void mount_selftest(void)
     uint64_t pages = (sizeof(ramfs_t) + 4095) / 4096;
     ramfs_t *r = (ramfs_t *)kva_alloc_pages(pages);
     if (!r) { printk("[MOUNTTEST] FAIL: kva\n"); return; }
-    ramfs_init(r);
+    ramfs_init(r, 0755);
     if (mount_add(mp, MOUNT_FS_TMPFS, r) != 0) {
         printk("[MOUNTTEST] FAIL: mount_add\n");
         kva_free_pages(r, pages);
@@ -203,8 +208,10 @@ void mount_selftest(void)
     if (vfs_open("/mnt/selftest/hi", VFS_O_CREAT | 1 /*O_WRONLY*/, 0644, &f) != 0) {
         printk("[MOUNTTEST] FAIL: create routed open\n"); ok = 0;
     } else {
-        if (!f.ops || !f.ops->write ||
-            f.ops->write(f.priv, "hello", 5) != 5) { printk("[MOUNTTEST] FAIL: write\n"); ok = 0; }
+        if (!f.ops || !f.ops->write_at ||
+            f.ops->write_at(f.priv, "hello", 5, &f.offset, 0) != 5) {
+            printk("[MOUNTTEST] FAIL: write\n"); ok = 0;
+        }
         if (f.ops && f.ops->close) f.ops->close(f.priv);
     }
     /* read back */

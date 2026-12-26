@@ -19,7 +19,7 @@
  * Law 2: VGA is written only if vga_available is set by vga_init().
  *        VGA failure never silences serial.
  *
- * Supported conversions: %s %c %u %lu %x %lx %%
+ * Supported conversions: %s %c %d %i %ld %u %lu %x %01x..%09x %lx %%
  * No dynamic allocation. No VLAs. Stack buffer for integer formatting only.
  *
  * printk_lock serialises output so two CPUs (or an ISR and a thread) cannot
@@ -210,6 +210,14 @@ printk(const char *fmt, ...)
             break;
         }
 
+        /* Adjacent bytes and words in hardware IDs need leading zeroes.
+         * Accept only a single width digit and leave unknown formats literal. */
+        int hex_width = 0;
+        if (*fmt == '0' && fmt[1] >= '1' && fmt[1] <= '9' && fmt[2] == 'x') {
+            hex_width = fmt[1] - '0';
+            fmt += 2;
+        }
+
         switch (*fmt) {
         case '%':
             emit_char('%');
@@ -248,12 +256,15 @@ printk(const char *fmt, ...)
         case 'x': {
             uint32_t v = va_arg(ap, uint32_t);
             const char *p = fmt_uint64((uint64_t)v, 16, numbuf, (int)sizeof(numbuf));
+            int digits = (int)(numbuf + sizeof(numbuf) - 1 - p);
+            while (digits++ < hex_width)
+                emit_char('0');
             emit_string(p);
             break;
         }
 
         case 'l': {
-            /* Expect 'u' or 'x' after 'l'. */
+            /* Expect 'd', 'u' or 'x' after 'l'. */
             fmt++;
             if (*fmt == 'u') {
                 uint64_t v = va_arg(ap, uint64_t);

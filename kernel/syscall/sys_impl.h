@@ -66,12 +66,6 @@ typedef struct {
     char     d_name[1];  /* flexible — actual size determined by d_reclen */
 } __attribute__((packed)) linux_dirent64_t;
 
-/* Canonical values live in limits.h (AEGIS_USER_STACK_*); these are the
- * exec/spawn-path aliases. Single-sourced — see proc.c for the init-path ones. */
-#define USER_STACK_TOP_EXEC   AEGIS_USER_STACK_TOP
-#define USER_STACK_NPAGES     AEGIS_USER_STACK_PAGES
-#define USER_STACK_BASE_EXEC  AEGIS_USER_STACK_BASE
-
 /* execve_argbuf_t — argv+envp working storage allocated from kva.
  *
  * FLAT string buffers (not [N][256]): a single argv string can be large — a
@@ -143,6 +137,8 @@ uint64_t sys_brk(uint64_t a1);
 uint64_t sys_mmap(uint64_t a1, uint64_t a2, uint64_t a3,
                   uint64_t a4, uint64_t a5, uint64_t a6);
 uint64_t sys_munmap(uint64_t a1, uint64_t a2);
+uint64_t sys_madvise(uint64_t addr, uint64_t len, uint64_t advice);
+uint64_t sys_munlock(uint64_t addr, uint64_t len);
 uint64_t sys_mprotect(uint64_t a1, uint64_t a2, uint64_t a3);
 
 /* ── sys_process.c ──────────────────────────────────────────────────────── */
@@ -166,7 +162,6 @@ uint64_t sys_getpid(void);
 uint64_t sys_gettid(void);
 uint64_t sys_getppid(void);
 uint64_t sys_set_tid_address(uint64_t a1);
-uint64_t sys_set_robust_list(uint64_t a1, uint64_t a2);
 uint64_t sys_arch_prctl(uint64_t a1, uint64_t a2);
 uint64_t sys_setuid(uint64_t uid_arg);
 uint64_t sys_setgid(uint64_t gid_arg);
@@ -240,6 +235,8 @@ uint64_t sys_clock_nanosleep(uint64_t clk_id, uint64_t flags, uint64_t req_uptr,
 uint64_t sys_sched_yield(void);
 uint64_t sys_tgkill(uint64_t a1, uint64_t a2, uint64_t a3);
 uint64_t sys_clock_gettime(uint64_t clk_id, uint64_t timespec_uptr);
+uint64_t sys_gettimeofday(uint64_t tv_uptr, uint64_t tz_uptr);
+uint64_t sys_time(uint64_t seconds_uptr);
 uint64_t sys_clock_settime(uint64_t clk_id, uint64_t timespec_uptr);
 
 /* ── sys_dir.c ─────────────────────────────────────────────────────────── */

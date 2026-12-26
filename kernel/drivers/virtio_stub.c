@@ -40,9 +40,9 @@ void virtio_input_init(void) {}
 void virtio_input_poll(void) {}
 #endif
 #ifndef CONFIG_VIRTIO_GPU
-void     virtio_gpu_init(void) {}
+void     virtio_gpu_init(int defer_scanout) { (void)defer_scanout; }
 int      virtio_gpu_active(void) { return 0; }
 uint8_t *virtio_gpu_framebuffer(uint32_t *w, uint32_t *h, uint32_t *pitch)
              { (void)w; (void)h; (void)pitch; return 0; }
-void     virtio_gpu_flush(void) {}
+int      virtio_gpu_flush(void) { return 0; }
 #endif

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise x86 ECAM and LAPIC fallback with host-side firmware and MMIO."""
+"""Exercise x86 ECAM, LAPIC fallback and timekeeping with simulated hardware."""
 
 import os
 from pathlib import Path
@@ -7,14 +7,10 @@ import re
 import subprocess
 import tempfile
 
+from c_source import function, run_host_c
+
 ROOT = Path(__file__).resolve().parents[1]
 ARCH = ROOT / "kernel/arch/x86_64"
-
-
-def function(source, name):
-    match = re.search(r"(?m)^(?:static )?[\w *]+\s*" + name + r"\([^;]*?\)\n\{", source)
-    assert match, name
-    return source[match.start():source.index("\n}", match.end()) + 2]
 
 
 pcie = (ARCH / "pcie.c").read_text()
@@ -28,6 +24,9 @@ acpi = (ARCH / "acpi.c").read_text()
 lapic = (ARCH / "lapic.c").read_text()
 
 code = r'''
+#ifdef NDEBUG
+#error "x86 platform host checks require assertions"
+#endif
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -39,7 +38,7 @@ static struct __attribute__((packed)) {
     acpi_mcfg_t header;
     acpi_mcfg_alloc_t entry[5];
 } mcfg = {
-    .header.header = { .signature = "MCFG", .length = sizeof(mcfg) },
+    .header.header = { .signature = {'M', 'C', 'F', 'G'}, .length = sizeof(mcfg) },
     .entry = {
         { .base_address = 0x80000000, .start_bus = 0x20, .end_bus = 0x29 },
         { .base_address = 0x90000000, .segment = 1, .start_bus = 0x2a, .end_bus = 0x2a },
@@ -135,7 +134,7 @@ int main(void)
     assert(pcie_read8(0xff, 31, 7, 0xfff) == 0x12);
     pcie_write32(0xff, 31, 7, 0x1000, 0);
     assert(pcie_read32(0xff, 31, 7, 0) == 0x20031003);
-    puts("x86 ECAM ranges: ok");
+    puts("ECAM complete");
 
     g_bsp_apic_id = 7;
     current_apic = 0;
@@ -150,7 +149,7 @@ int main(void)
     hyperv = 1;
     lapic_timer_handler();    /* Hyper-V uses LAPIC fallback even with an I/O APIC */
     assert(scheduled == 4 && polled == 2);
-    puts("x86 LAPIC fallback identity: ok");
+    puts("LAPIC complete");
 }
 '''
 
@@ -163,4 +162,54 @@ with tempfile.TemporaryDirectory(prefix="aegis-x86-platform-") as tmp:
         "-I", str(ARCH), "-I", str(ROOT / "kernel/core"), "-I", str(ROOT / "kernel/mm"),
         str(source), "-o", str(binary),
     ], check=True, timeout=30)
-    subprocess.run([str(binary)], check=True, timeout=10)
+    output = subprocess.check_output([binary], text=True, timeout=10)
+    if output != "ECAM complete\nLAPIC complete\n":
+        raise AssertionError(f"unexpected x86 host output: {output!r}")
+print("x86 ECAM ranges and LAPIC fallback identity (simulated firmware and MMIO): ok")
+
+# Drive the real PIT/TSC conversion, replacing the CPU's two hardware reads.
+pit = (ARCH / "pit.c").read_text()
+clock = pit[pit.index("#define PIT_CHANNEL0"):pit.index("static volatile int s_shutdown")]
+clock += "".join(function(pit, name) for name in (
+    "arch_get_ticks", "arch_tsc_calibrate", "arch_tsc_hz", "arch_clock_mono_ns"))
+clock = re.sub(r'uint32_t eax, ebx, ecx, edx;\s*__asm__ volatile\("cpuid".*?\);',
+               'uint32_t edx = 0;', clock, flags=re.S)
+code = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+static uint64_t counter;
+static uint64_t arch_get_cycles(void) { return counter; }
+static void printk(const char *fmt, ...) { (void)fmt; }
+""" + clock + r"""
+int main(void)
+{
+    s_ticks = 73;
+    arch_tsc_calibrate(0);
+    arch_tsc_calibrate(1000000001);
+    arch_tsc_calibrate(UINT64_MAX / 100 + 30000000);
+    assert(arch_tsc_hz() == 0 && arch_get_ticks() == 73);
+    assert(arch_clock_mono_ns() == 730000000);
+
+    const uint64_t rates[] = {100000000, 2400000000, 3000000000, 3000000100, 100000000000};
+    const uint64_t days[] = {1, 30, 365, 730};
+    for (unsigned i = 0; i < sizeof(rates) / sizeof(*rates); i++) {
+        const uint64_t hz = rates[i], start = 9876543210ULL;
+        counter = start;
+        arch_tsc_calibrate(hz / 100);
+        assert(arch_tsc_hz() == hz && arch_clock_mono_ns() == 730000000);
+        for (unsigned j = 0; j < sizeof(days) / sizeof(*days); j++) {
+            uint64_t boundary = start + days[j] * 86400 * hz + 37 * (hz / 100);
+            for (counter = boundary - 1; counter <= boundary + 1; counter++) {
+                /* Host-only wide arithmetic gives an independent reference. */
+                uint64_t ns = 730000000 + (__uint128_t)(counter - start) * 1000000000 / hz;
+                assert(arch_clock_mono_ns() == ns);
+                assert(arch_get_ticks() == ns / 10000000 && pit_ticks() == arch_get_ticks());
+            }
+        }
+    }
+    puts("TSC complete");
+}
+"""
+assert run_host_c(code, "-O2") == "TSC complete\n"
+print("x86 TSC calibration, tick boundaries and long-uptime conversion: ok")

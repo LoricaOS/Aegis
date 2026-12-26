@@ -1,4 +1,4 @@
-/* sys_cap.c — Capability syscalls: auth_session, grant_runtime, query, install_commit */
+/* sys_cap.c — Authentication, admin sessions, capability queries and policy reloads. */
 #include "sys_impl.h"
 #include "fs_ops.h"
 #include "sched.h"
@@ -18,7 +18,8 @@ extern spinlock_t sched_lock;
  * with the just-authenticated user's uid/gid. Two effects, both surviving
  * this process's exec and copied for CLONE_THREAD, never default-inherited
  * by an independent child:
- *   1. proc->authenticated = 1 — admin-tier policy caps are granted at exec.
+ *   1. proc->authenticated = 1 qualifies the session for ordinary admin-tier
+ *      grants at exec. Sensitive grants still require admin_session.
  *   2. proc->auth_uid/auth_gid = uid/gid — the ONLY values sys_setuid/setgid
  *      will subsequently permit.  This removes the "SETUID cap ⇒ become ANY
  *      uid including 0" ambient-authority hole: a SETUID holder can only drop
@@ -50,14 +51,6 @@ sys_auth_session(uint64_t uid_arg, uint64_t gid_arg)
     spin_unlock_irqrestore(&sched_lock, fl);
     return 0;
 }
-
-/*
- * sys_cap_grant_runtime (syscall 363) was REMOVED here: retired in the Phase 46c
- * cap-policy redesign (caps now come from kernel policy at exec time), it had no
- * userspace callers, and a runtime "inject a capability into any PID" primitive
- * is exactly the kind of standing authority the capability model exists to avoid.
- * The dispatch entry is gone (falls through to ENOSYS).
- */
 
 /*
  * sys_cap_query — syscall 362
@@ -108,9 +101,8 @@ sys_cap_query(uint64_t pid_arg, uint64_t buf_uptr, uint64_t buflen)
 
     copy_bytes = nslots * sizeof(cap_slot_t);
 
-    if (!user_ptr_valid(buf_uptr, copy_bytes))
+    if (!copy_to_user_checked_(buf_uptr, snapshot, copy_bytes))
         return SYS_ERR(EFAULT);
-    copy_to_user((void *)buf_uptr, snapshot, copy_bytes);
 
     return nslots;
 }
@@ -133,8 +125,7 @@ admin_session_active(aegis_process_t *proc)
 /* sched_lock must be held. SELF is for trusted login after exec reduced its
  * group to one live thread. Per-thread authority snapshots cannot safely
  * represent issuance while another live thread shares the address space.
- * Scan the list: a nonleader can be the sole survivor, and the leader's
- * thread_count is not an authoritative test of which siblings are live. */
+ * Scan the list because a nonleader can be the sole survivor. */
 static int
 admin_self_eligible_locked(aegis_process_t *proc)
 {

@@ -5,19 +5,10 @@ import re
 import subprocess
 import tempfile
 
+from c_source import kernel_function as function
+
 root = Path(__file__).resolve().parents[1]
 
-def function(path, name):
-    source = (root / path).read_text()
-    m = re.search(r"\n(?:static\s+)?(?:inline\s+)?(?:int|void|uint64_t|uint32_t)\s+" + name + r"\s*\(", source)
-    assert m, name
-    start = source.index("{", m.start())
-    depth = 1
-    end = start + 1
-    while depth:
-        depth += (source[end] == "{") - (source[end] == "}")
-        end += 1
-    return source[m.start():end]
 
 def run_c(source):
     with tempfile.TemporaryDirectory(prefix="aegis-memory-test-") as tmp:
@@ -213,8 +204,13 @@ assert clone.index('child->vfork_parent = parent_task') < clone.index('sched_add
 
 # Exercise the actual authorization prefixes; success returns before mapping.
 memory = (root / 'kernel/syscall/sys_memory.c').read_text()
-prefix = function('kernel/syscall/sys_memory.c', 'sys_mmap_impl').split('    /* Read-only MAP_SHARED', 1)[0] + 'return 123;\n}'
-mprotect = function('kernel/syscall/sys_memory.c', 'sys_mprotect_impl').split('    /* Update the VMA table FIRST so', 1)[0] + 'return 123;\n}'
+def before_mapping(name, statement):
+    body = function('kernel/syscall/sys_memory.c', name)
+    return body[:body.index(statement)] + 'return 123;\n}'
+
+
+prefix = before_mapping('sys_mmap_impl', 'if (is_shared && file_backed && !(prot & PROT_WRITE))')
+mprotect = before_mapping('sys_mprotect_impl', 'if (vma_update_prot(')
 authority = r'''
 #include <assert.h>
 #include <stdint.h>

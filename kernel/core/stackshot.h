@@ -3,11 +3,14 @@
 
 #include <stdint.h>
 
-/* print_backtrace_from — walk the frame-pointer chain starting at rbp and print
+/* print_backtrace_from — walk the frame-pointer chain starting at fp and print
  * up to `max` return addresses, symbolized via ksym_lookup when a symbol table
  * is present (else bare hex, resolvable with `make sym ADDR=`).  Each frame:
  * "    [i] 0x<ret> <sym>+0x<off>". */
-void print_backtrace_from(uint64_t rbp, int max);
+void print_backtrace_from(uint64_t fp, int max);
+
+/* For a suspended task, only dereference frame records within [base, top). */
+void print_backtrace_in_stack(uint64_t fp, int max, uint64_t base, uint64_t top);
 
 /* dump_all_tasks — "stackshot": print every task with state / on_cpu / last
  * syscall / wait target, plus a kernel backtrace (live frame for the current

@@ -231,15 +231,8 @@ sys_eventfd2(uint64_t initval, uint64_t flags)
                  ((uint32_t)flags & (VFS_O_NONBLOCK | VFS_FD_CLOEXEC)),
         .kflags = 0,
     };
-    irqflags_t fl = spin_lock_irqsave(&proc->fd_table->lock);
-    for (int fd = 0; fd < PROC_MAX_FDS; fd++) {
-        if (!proc->fd_table->fds[fd].ops) {
-            proc->fd_table->fds[fd] = file;
-            spin_unlock_irqrestore(&proc->fd_table->lock, fl);
-            return (uint64_t)fd;
-        }
-    }
-    spin_unlock_irqrestore(&proc->fd_table->lock, fl);
+    int fd = fd_table_install(proc->fd_table, &file);
+    if (fd >= 0) return (uint64_t)fd;
     eventfd_close_fn(e);
     return SYS_ERR(EMFILE);
 }

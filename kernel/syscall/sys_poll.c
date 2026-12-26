@@ -9,55 +9,54 @@
 #include "waitq.h"
 #include "wait_event.h"
 #include "fd_waitq.h"
+#include "poll_timeout.h"
 #include "proc.h"
 #include "vfs.h"
 #include "epoll.h"
 #include "arch.h"
 #include "signal.h"
-#include "fd_resolve.h"
 #include "../include/aegis_errno.h"
 #include <stdint.h>
 #include <stddef.h>
+
+#define NS_PER_MS 1000000ULL
+#define US_PER_MS 1000ULL
+
+/* LP64 timeval and timespec have the same layout. Round up at each
+ * conversion so a positive interval survives even below one timer tick.
+ * Reserve UINT64_MAX for NULL, including when just the fraction overflows. */
+static int
+poll_timeout_ms(uint64_t ptr, uint64_t units_per_ms, uint64_t *ms)
+{
+    if (!ptr) {
+        *ms = UINT64_MAX;
+        return 0;
+    }
+    struct { int64_t sec, fraction; } t;
+    if (!copy_from_user_checked(&t, ptr)) return -EFAULT;
+    if (t.sec < 0 || (uint64_t)t.fraction >= 1000 * units_per_ms) return -EINVAL;
+
+    uint64_t extra = ((uint64_t)t.fraction + units_per_ms - 1) / units_per_ms;
+    *ms = (uint64_t)t.sec > (UINT64_MAX - 1 - extra) / 1000
+        ? UINT64_MAX - 1 : (uint64_t)t.sec * 1000 + extra;
+    return 0;
+}
 
 /* ── sys_ppoll ─────────────────────────────────────────────────────────── */
 /* aarch64 (and other generic-ABI arches) have NO poll(2) syscall — musl's
  * poll() wrapper issues ppoll(fds, nfds, timespec*, sigmask, sigsetsize).
  * Without this every poll() returned ENOSYS on arm64, so e.g. Lumen's event
  * loop never saw its listen socket become readable and never accepted GUI
- * clients (the dock/apps hung in connect()). Convert the timespec to a
- * millisecond timeout and delegate to sys_poll; the signal mask is ignored
- * (poll() callers pass none, and v1 has no poll-with-sigmask semantics). */
+ * clients (the dock/apps hung in connect()). Only unmasked waits can
+ * delegate to sys_poll. Like epoll_pwait, reject atomic mask-and-wait. */
 uint64_t
 sys_ppoll(uint64_t fds_ptr, uint64_t nfds, uint64_t ts_ptr,
           uint64_t sigmask, uint64_t sigsetsize)
 {
-    (void)sigmask; (void)sigsetsize;
+    if (sigmask) return SYS_ERR(ENOSYS);
+    (void)sigsetsize;  /* immaterial with a NULL mask */
     uint64_t timeout_ms;
-    if (ts_ptr == 0) {
-        timeout_ms = (uint64_t)-1;    /* NULL timespec → block indefinitely */
-    } else {
-        struct { int64_t tv_sec; int64_t tv_nsec; } ts;
-        /* Validate before copying — sys_select and pselect6 both do. Without
-         * it the copy's success or failure is a mapped/unmapped probe, and the
-         * fault-fixup path a timing oracle. */
-        if (!user_ptr_valid(ts_ptr, sizeof(ts)))
-            return SYS_ERR(EFAULT);
-        if (copy_from_user(&ts, (const void *)(uintptr_t)ts_ptr, sizeof(ts)) != 0)
-            return SYS_ERR(EFAULT);
-        /* Validate before converting (audit L2). tv_nsec was unchecked, and
-         * `tv_sec * 1000` is SIGNED overflow — undefined behaviour near
-         * INT64_MAX/1000, and in practice it wrapped negative, hit the `ms < 0`
-         * clamp, and silently turned a long wait into a zero-timeout poll.
-         * Compare in unsigned and saturate instead. (sys_nanosleep already
-         * range-checks its timespec; this brings ppoll in line.) */
-        if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000LL)
-            return SYS_ERR(EINVAL);
-        if ((uint64_t)ts.tv_sec > (uint64_t)-2 / 1000ULL)
-            timeout_ms = (uint64_t)-2;      /* saturate; -1 means "forever" */
-        else
-            timeout_ms = (uint64_t)ts.tv_sec * 1000ULL +
-                         (uint64_t)ts.tv_nsec / 1000000ULL;
-    }
+    SC_PROPAGATE(poll_timeout_ms(ts_ptr, NS_PER_MS, &timeout_ms));
     return sys_poll(fds_ptr, nfds, timeout_ms);
 }
 
@@ -101,10 +100,7 @@ sys_poll(uint64_t fds_ptr, uint64_t nfds, uint64_t timeout_ms)
 
     aegis_process_t *proc = current_proc();
 
-    uint64_t now0 = arch_get_ticks();
-    uint64_t deadline = (timeout_ms == (uint64_t)-1) ? 0
-                       : (timeout_ms == 0)           ? now0
-                                                     : now0 + (timeout_ms / 10);
+    uint64_t start = poll_clock(timeout_ms);
 
     waitq_entry_t fd_entries[64];
     waitq_t      *fd_queues[64];
@@ -162,7 +158,7 @@ sys_poll(uint64_t fds_ptr, uint64_t nfds, uint64_t timeout_ms)
                 return SYS_ERR(EFAULT);
         }
         if (ready > 0 || timeout_ms == 0) return (uint64_t)ready;
-        if (deadline && arch_get_ticks() >= deadline) return 0;
+        if (poll_expired(start, timeout_ms)) return 0;
 
         /* Register on every fd's waitq + g_timer_waitq (always, see below).
          * Then sched_block. fd values come from fds_cached
@@ -231,10 +227,7 @@ static int64_t
 do_poll_k(k_pollfd_t *pf, uint64_t nfds, uint64_t timeout_ms)
 {
     aegis_process_t *proc = current_proc();
-    uint64_t now0 = arch_get_ticks();
-    uint64_t deadline = (timeout_ms == (uint64_t)-1) ? 0
-                       : (timeout_ms == 0)           ? now0
-                                                     : now0 + (timeout_ms / 10);
+    uint64_t start = poll_clock(timeout_ms);
     waitq_entry_t fd_entries[64];
     waitq_t      *fd_queues[64];
     fd_pin_t      fd_pins[64];      /* object refs held across the block */
@@ -251,7 +244,7 @@ do_poll_k(k_pollfd_t *pf, uint64_t nfds, uint64_t timeout_ms)
             if (pf[i].revents) ready++;
         }
         if (ready > 0 || timeout_ms == 0) return ready;
-        if (deadline && arch_get_ticks() >= deadline) return 0;
+        if (poll_expired(start, timeout_ms)) return 0;
 
         /* Pinned for the duration — see fd_waitq.h and sys_poll above. */
         for (i = 0; i < nfds; i++) {
@@ -335,36 +328,24 @@ uint64_t
 sys_select(uint64_t nfds, uint64_t rfds, uint64_t wfds,
            uint64_t efds, uint64_t timeout)
 {
-    uint64_t timeout_ms = (uint64_t)-1;
-    if (timeout) {
-        struct { long tv_sec; long tv_usec; } tv;
-        if (!user_ptr_valid(timeout, sizeof(tv))) return SYS_ERR(EFAULT);
-        if (copy_from_user(&tv, (const void *)(uintptr_t)timeout,
-                           sizeof(tv)) != 0)
-            return SYS_ERR(EFAULT);
-        if (tv.tv_sec < 0 || tv.tv_usec < 0) return SYS_ERR(EINVAL);
-        timeout_ms = (uint64_t)tv.tv_sec * 1000 + (uint64_t)tv.tv_usec / 1000;
-    }
+    uint64_t timeout_ms;
+    SC_PROPAGATE(poll_timeout_ms(timeout, US_PER_MS, &timeout_ms));
     return do_select(nfds, rfds, wfds, efds, timeout_ms);
 }
 
-/* pselect6(2): timeout is `struct timespec { long tv_sec, tv_nsec; }`; the 6th
- * arg (sigmask) is ignored — same as sys_ppoll, v1 has no poll-with-sigmask. */
+/* Linux pselect6 packs the mask pointer and its size into the sixth
+ * argument. musl may supply this pair even when the mask itself is NULL. */
 uint64_t
 sys_pselect6(uint64_t nfds, uint64_t rfds, uint64_t wfds,
              uint64_t efds, uint64_t ts_ptr, uint64_t sigmask)
 {
-    (void)sigmask;
-    uint64_t timeout_ms = (uint64_t)-1;
-    if (ts_ptr) {
-        struct { long tv_sec; long tv_nsec; } ts;
-        if (!user_ptr_valid(ts_ptr, sizeof(ts))) return SYS_ERR(EFAULT);
-        if (copy_from_user(&ts, (const void *)(uintptr_t)ts_ptr,
-                           sizeof(ts)) != 0)
-            return SYS_ERR(EFAULT);
-        if (ts.tv_sec < 0 || ts.tv_nsec < 0) return SYS_ERR(EINVAL);
-        timeout_ms = (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+    if (sigmask) {
+        struct { uint64_t mask, size; } arg;
+        COPY_FROM_USER(&arg, sigmask);
+        if (arg.mask) return SYS_ERR(ENOSYS);
     }
+    uint64_t timeout_ms;
+    SC_PROPAGATE(poll_timeout_ms(ts_ptr, NS_PER_MS, &timeout_ms));
     return do_select(nfds, rfds, wfds, efds, timeout_ms);
 }
 
@@ -373,11 +354,12 @@ sys_pselect6(uint64_t nfds, uint64_t rfds, uint64_t wfds,
 uint64_t
 sys_epoll_create1(uint64_t flags)
 {
-    (void)flags;
+    /* EPOLL_CLOEXEC has the same value as O_CLOEXEC on both ABIs. */
+    if (flags & ~(uint64_t)VFS_O_CLOEXEC) return SYS_ERR(EINVAL);
     int eid = epoll_alloc();
     if (eid < 0) return SYS_ERR(EMFILE);
     aegis_process_t *proc = current_proc();
-    int fd = epoll_open_fd((uint32_t)eid, proc);
+    int fd = epoll_open_fd((uint32_t)eid, proc, (uint32_t)flags);
     if (fd < 0) { epoll_free((uint32_t)eid); return SYS_ERR(EMFILE); }
     return (uint64_t)fd;
 }
@@ -447,10 +429,7 @@ sys_epoll_wait(uint64_t epfd, uint64_t events_ptr, uint64_t maxevents, uint64_t 
         return SYS_ERR(EFAULT);
     }
 
-    uint32_t ticks = (timeout_ms == (uint64_t)-1) ? 0xFFFFFFFFU :
-                     (timeout_ms == 0) ? 0 :
-                     (uint32_t)(timeout_ms / 10);
-    int r = epoll_wait_impl(eid, events_ptr, (int)maxevents, ticks);
+    int r = epoll_wait_impl(eid, events_ptr, (int)maxevents, timeout_ms);
     fd_table_unpin(&pin);
     return r < 0 ? (uint64_t)(int64_t)r : (uint64_t)r;
 }
@@ -486,27 +465,7 @@ sys_epoll_pwait2(uint64_t epfd, uint64_t events_ptr, uint64_t maxevents,
     if (sigmask != 0)
         return SYS_ERR(ENOSYS);
 
-    /* epoll_pwait2 takes a `const struct timespec *`, not milliseconds.
-     * NULL means block indefinitely. */
     uint64_t timeout_ms;
-    if (ts_ptr == 0) {
-        timeout_ms = (uint64_t)-1;
-    } else {
-        struct { int64_t tv_sec; int64_t tv_nsec; } ts;
-        if (!user_ptr_valid(ts_ptr, sizeof(ts)))
-            return SYS_ERR(EFAULT);
-        if (copy_from_user(&ts, (const void *)(uintptr_t)ts_ptr, sizeof(ts)) != 0)
-            return SYS_ERR(EFAULT);
-        if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000L)
-            return SYS_ERR(EINVAL);
-        /* Clamp rather than overflow: a caller asking for a ~300-million-year
-         * timeout gets the longest finite wait we can express, not a wrapped
-         * tiny one. */
-        if (ts.tv_sec > 4000000LL)
-            timeout_ms = (uint64_t)-1;
-        else
-            timeout_ms = (uint64_t)ts.tv_sec * 1000ULL +
-                         (uint64_t)(ts.tv_nsec / 1000000L);
-    }
+    SC_PROPAGATE(poll_timeout_ms(ts_ptr, NS_PER_MS, &timeout_ms));
     return sys_epoll_wait(epfd, events_ptr, maxevents, timeout_ms);
 }

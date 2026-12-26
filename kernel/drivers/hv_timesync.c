@@ -43,7 +43,7 @@ timesync_body(uint16_t msgtype, uint8_t *body, uint32_t bodylen)
     if ((ts->flags & ICTIMESYNCFLAG_SYNC) ||
         (!s_synced && (ts->flags & ICTIMESYNCFLAG_SAMPLE))) {
         uint64_t unix_sec = ts->parenttime / 10000000ULL - FILETIME_TO_UNIX_BIAS;
-        arch_clock_settime(unix_sec);
+        arch_clock_settime(unix_sec, ts->parenttime % 10000000ULL * 100);
         s_synced = 1;
         printk("[HV-TIMESYNC] clock set: unix=%lu (flags=0x%x)\n",
                (unsigned long)unix_sec, (unsigned)ts->flags);

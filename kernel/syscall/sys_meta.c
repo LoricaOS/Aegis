@@ -42,6 +42,19 @@ resolve_path(const char *kpath, const char *cwd, char *out, uint32_t outsz)
     return 0;
 }
 
+/* The caller holds the root lock from lookup through mutation. */
+static int
+meta_inode_gate_locked(uint32_t ino, aegis_process_t *proc)
+{
+    ext2_inode_t inode;
+    int r = g_rootfs->read_inode(ino, &inode);
+    if (r != 0) return r;
+    /* No uid=0 bypass. The installer owns the files it creates and chowns. */
+    if (proc->uid != inode.i_uid)
+        return -EACCES;
+    return sensitive_write_gate(ino);
+}
+
 /* meta_gate_locked — owner + sensitive-inode authority for a path mutation.
  *
  * CALLER MUST ALREADY HOLD ext2_lock, and must perform the mutation before
@@ -65,20 +78,10 @@ meta_gate_locked(const char *resolved, aegis_process_t *proc, int follow)
 {
     if (mount_covers(resolved)) return -EOPNOTSUPP;
     uint32_t ino;
-    if (g_rootfs->open_ex(resolved, &ino, follow) != 0)
-        return 0;   /* not an ext2 path (or absent) — mutator reports it */
+    int r = g_rootfs->open_ex(resolved, &ino, follow);
+    if (r != 0) return r;
 
-    ext2_inode_t inode;
-    if (g_rootfs->read_inode(ino, &inode) == 0) {
-        /* No uid=0 bypass — uid 0 is cosmetic in Aegis; only the file owner may
-         * chmod/chown (authority comes from capabilities, not ambient root).
-         * The installer owns the files it creates+chowns. */
-        if (proc->uid != inode.i_uid)
-            return -EACCES;
-    }
-    /* Sensitive-inode gate: mutating /etc/shadow or the account DB needs the
-     * same authority as any other mutation of it (owner-uid-0 DAC is not it). */
-    return sensitive_write_gate(ino);
+    return meta_inode_gate_locked(ino, proc);
 }
 
 /* ── Sensitive-inode mutation gate ──────────────────────────────────────
@@ -343,6 +346,24 @@ sys_chmod(uint64_t arg1, uint64_t arg2)
     return (r < 0) ? (uint64_t)(int64_t)r : 0;
 }
 
+/* Only root descriptors share the protected inode numbers. FAT has no stat
+ * hook, so check its synthesized inode directly. Never retry a failed stat
+ * through a different lookup and then proceed without its authorization. */
+static int
+fd_meta_gate_locked(const vfs_file_t *f, aegis_process_t *proc)
+{
+    uint32_t ino = g_rootfs->ino_of(f->ops, f->priv);
+    if (!ino) return -EINVAL;
+    if (!f->ops->stat) return meta_inode_gate_locked(ino, proc);
+
+    k_stat_t ks;
+    int r = f->ops->stat(f->priv, &ks);
+    if (r != 0) return r < -1 ? r : -EIO;  /* ext2 stat returns -1 on I/O failure */
+    if (ks.st_ino != ino) return -EIO;
+    if (proc->uid != ks.st_uid) return -EACCES;
+    return sensitive_write_gate(ino);
+}
+
 /*
  * sys_fchmod — syscall 91
  * arg1 = fd, arg2 = mode (permission bits)
@@ -377,29 +398,12 @@ sys_fchmod(uint64_t arg1, uint64_t arg2)
         ret = (uint64_t)(int64_t)f->ops->chmod(f->priv, (uint16_t)arg2);
         goto out;
     }
-    /* Ownership check via stat: only file owner may fchmod */
-    if (f->ops->stat) {
-        k_stat_t ks;
-        if (f->ops->stat(f->priv, &ks) == 0) {
-            /* Sensitive-inode gate (parity with path-based sys_chmod): fchmod'ing
-             * an fd onto /etc/shadow, /etc/passwd, … needs the same authority a
-             * path chmod would — owner-uid-0 DAC is not it. Keyed on the fd's
-             * resolved inode, so it can't be bypassed via an fd opened O_RDONLY. */
-            int g = sensitive_write_gate((uint32_t)ks.st_ino);
-            if (g != 0) {
-                ret = (uint64_t)(int64_t)g;
-                goto out;
-            }
-            /* No uid=0 bypass (see sys_chmod): only the owner may fchmod/fchown. */
-            if (proc->uid != ks.st_uid) {
-                ret = SYS_ERR(EACCES);
-                goto out;
-            }
-        }
-    }
 
-    int r = vfs_fchmod(f, (uint16_t)arg2);
-    if (r < 0) ret = SYS_ERR(EINVAL); /* EINVAL — not an ext2 fd */
+    irqflags_t fl = g_rootfs->lock();
+    int r = fd_meta_gate_locked(f, proc);
+    if (r == 0) r = vfs_fchmod(f, (uint16_t)arg2);
+    g_rootfs->unlock(fl);
+    ret = sc_ret(r);
 out:
     fd_table_unpin(&pin);
     return ret;
@@ -474,28 +478,11 @@ sys_fchown(uint64_t arg1, uint64_t arg2, uint64_t arg3)
         goto out;
     }
 
-    /* Ownership check via stat: only file owner (or uid 0) may fchown */
-    if (f->ops->stat) {
-        k_stat_t ks;
-        if (f->ops->stat(f->priv, &ks) == 0) {
-            /* Sensitive-inode gate (parity with path-based sys_chown): fchown'ing
-             * an fd onto /etc/shadow, /etc/passwd, … needs the same authority a
-             * path chown would. Keyed on the fd's resolved inode. */
-            int g = sensitive_write_gate((uint32_t)ks.st_ino);
-            if (g != 0) {
-                ret = (uint64_t)(int64_t)g;
-                goto out;
-            }
-            /* No uid=0 bypass (see sys_chmod): only the owner may fchmod/fchown. */
-            if (proc->uid != ks.st_uid) {
-                ret = SYS_ERR(EACCES);
-                goto out;
-            }
-        }
-    }
-
-    int r = vfs_fchown(f, (uint16_t)arg2, (uint16_t)arg3);
-    if (r < 0) ret = SYS_ERR(EINVAL); /* EINVAL — not an ext2 fd */
+    irqflags_t fl = g_rootfs->lock();
+    int r = fd_meta_gate_locked(f, proc);
+    if (r == 0) r = vfs_fchown(f, (uint16_t)arg2, (uint16_t)arg3);
+    g_rootfs->unlock(fl);
+    ret = sc_ret(r);
 out:
     fd_table_unpin(&pin);
     return ret;
@@ -518,72 +505,54 @@ out:
 uint64_t
 sys_utimensat(uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4)
 {
-    (void)arg1;  /* dirfd — only AT_FDCWD (-100) or absolute paths handled */
     aegis_process_t *proc = current_proc();
     if (cap_check(proc->caps, CAP_TABLE_SIZE,
                   CAP_KIND_VFS_WRITE, CAP_RIGHTS_WRITE) != 0)
         return SYS_ERR(ENOCAP);
 
+    if (arg4 & ~0x100ULL) return SYS_ERR(EINVAL);  /* AT_SYMLINK_NOFOLLOW */
+    int follow = !(arg4 & 0x100);
     char path[256], resolved[256];
-    if (copy_path_from_user(path, arg2, sizeof(path)) != 0)
-        return SYS_ERR(EFAULT);
-    if (resolve_path(path, proc->cwd, resolved, sizeof(resolved)) != 0)
-        return SYS_ERR(ENAMETOOLONG);
+    SC_PROPAGATE(copy_path_from_user(path, arg2, sizeof(path)));
+    if (!path[0]) return SYS_ERR(ENOENT);
+    if (path[0] != '/' && (int32_t)arg1 != -100)  /* AT_FDCWD */
+        return SYS_ERR(EOPNOTSUPP);
+    SC_PROPAGATE(resolve_path(path, proc->cwd, resolved, sizeof(resolved)));
 
-    if (mount_covers(resolved)) return SYS_ERR(EOPNOTSUPP);
     /* Install-tree gate enforced atomically inside ext2_utimes. */
     int has_install = (cap_check(proc->caps, CAP_TABLE_SIZE, CAP_KIND_INSTALL,
                                  CAP_RIGHTS_WRITE) == 0);
 
-    /* Ownership check: only the file owner may set times. */
-    {
-        uint32_t ino;
-        if (g_rootfs->open(resolved, &ino) == 0) {
-            ext2_inode_t inode;
-            if (g_rootfs->read_inode(ino, &inode) == 0 && proc->uid != inode.i_uid)
-                return SYS_ERR(EACCES);
-        }
-    }
-
+    /* Both architectures pass two 64-bit timespecs. A NULL pointer means
+     * UTIME_NOW for both. Finish all user copies before taking the lock. */
+    struct { int64_t sec, nsec; } ts[2] = {{0, UTIME_NOW}, {0, UTIME_NOW}};
+    if (arg3) COPY_FROM_USER(&ts, arg3);
     uint64_t now_sec = 0, now_nsec = 0;
     arch_clock_gettime(&now_sec, &now_nsec);
-
-    uint32_t atime, mtime;
-    if (arg3 == 0) {
-        /* NULL times → set both to now */
-        atime = mtime = (uint32_t)now_sec;
-    } else {
-        /* struct timespec[2]: two {int64 tv_sec; int64 tv_nsec} = 32 bytes.
-         * Validate first: copy_from_user does not range-check, and ts[0]/ts[2]
-         * land in the inode where stat() reads them back — an unvalidated arg3
-         * is a 4-byte-at-a-time arbitrary kernel read oracle. */
-        int64_t ts[4];
-        if (!user_ptr_valid(arg3, sizeof(ts)))
-            return SYS_ERR(EFAULT);
-        if (copy_from_user(ts, (const void *)(uintptr_t)arg3, sizeof(ts)) != 0)
-            return SYS_ERR(EFAULT);
-        int64_t a_nsec = ts[1], m_nsec = ts[3];
-        atime = (a_nsec == UTIME_OMIT) ? EXT2_UTIME_KEEP
-              : (a_nsec == UTIME_NOW)  ? (uint32_t)now_sec
-              :                          (uint32_t)ts[0];
-        mtime = (m_nsec == UTIME_OMIT) ? EXT2_UTIME_KEEP
-              : (m_nsec == UTIME_NOW)  ? (uint32_t)now_sec
-              :                          (uint32_t)ts[2];
+    uint32_t seconds[2];
+    for (int i = 0; i < 2; i++) {
+        if (ts[i].nsec == UTIME_OMIT) {
+            seconds[i] = EXT2_UTIME_KEEP;
+            continue;
+        }
+        uint64_t sec = now_sec;
+        if (ts[i].nsec != UTIME_NOW) {
+            if ((uint64_t)ts[i].nsec >= 1000000000) return SYS_ERR(EINVAL);
+            sec = (uint64_t)ts[i].sec;
+        }
+        /* Round down to whole seconds. Reject negatives, overflow and
+         * the reserved KEEP value before narrowing to the inode format. */
+        if (sec >= EXT2_UTIME_KEEP) return SYS_ERR(EINVAL);
+        seconds[i] = (uint32_t)sec;
     }
 
-    int follow = (arg4 & 0x100) ? 0 : 1;  /* AT_SYMLINK_NOFOLLOW */
-
-    /* Validate and mutate under ONE ext2_lock hold — see meta_gate_locked. The
-     * copy_from_user above deliberately happens BEFORE the acquire: it can
-     * fault, and faulting under the lock is a needless hazard when the value is
-     * not needed until now. */
+    /* Both OMIT must also leave ctime alone. */
     irqflags_t fl = g_rootfs->lock();
     int r = meta_gate_locked(resolved, proc, follow);
-    if (r == 0)
-        r = g_rootfs->utimes(resolved, atime, mtime, follow, has_install);
+    if (r == 0 && (seconds[0] != EXT2_UTIME_KEEP || seconds[1] != EXT2_UTIME_KEEP))
+        r = g_rootfs->utimes(resolved, seconds[0], seconds[1], follow, has_install);
     g_rootfs->unlock(fl);
-    if (r == -EPERM) return SYS_ERR(EPERM);   /* protected-tree without INSTALL */
-    return (r < 0) ? SYS_ERR(ENOENT) : 0;
+    return sc_ret(r);
 }
 
 /*

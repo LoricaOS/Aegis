@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Static regression checks for close-safe descriptor dispatch."""
 
-import pathlib
 import re
 
+from c_source import ROOT
 
-ROOT = pathlib.Path(__file__).resolve().parents[1]
 TABLE = (ROOT / "kernel/fs/fd_table.c").read_text()
 IO = (ROOT / "kernel/syscall/sys_io.c").read_text()
 POLL = (ROOT / "kernel/syscall/sys_poll.c").read_text()
@@ -73,9 +72,7 @@ for source, signature in (
     (UNIX_SOCKET, "unix_sock_open_fd(uint32_t sock_id"),
 ):
     install = source.split(signature, 1)[1].split("\n}", 1)[0]
-    assert "spin_lock_irqsave(&proc->fd_table->lock)" in install
-    assert "proc->fd_table->fds" in install
-    assert "spin_unlock_irqrestore(&proc->fd_table->lock" in install
+    assert "return fd_table_install(proc->fd_table, &file)" in install
 
 pair_install = UNIX_SOCKET.split("unix_sock_open_pair_fds(", 1)[1].split("\n}", 1)[0]
 assert "spin_lock_irqsave(&proc->fd_table->lock)" in pair_install

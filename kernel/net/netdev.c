@@ -5,6 +5,7 @@
  */
 #include "netdev.h"
 #include "eth.h"
+#include "ip.h"
 #include "ipv6.h"
 #include "arch.h"
 #include "spinlock.h"
@@ -52,6 +53,32 @@ void netdev_link_snapshot(netdev_t *dev, uint8_t *link, uint8_t *generation)
     spin_unlock_irqrestore(&netdev_lock, fl);
 }
 
+static void sample_links(void)
+{
+    for (int i = 0; i < s_count; ++i)
+        if (s_devices[i]->link_state) sample_link(s_devices[i]);
+}
+
+netdev_t *netdev_status(unsigned index, uint8_t *link, uint8_t *generation,
+                        uint8_t *preferred)
+{
+    irqflags_t fl = spin_lock_irqsave(&netdev_lock);
+    if (!s_count || index > (unsigned)s_count) {
+        spin_unlock_irqrestore(&netdev_lock, fl);
+        return NULL;
+    }
+    /* A different adapter may just have recovered. Keep all samples stable
+     * through selection and report the same reading that won the route. */
+    sample_links();
+    netdev_t *best = ip_route_from(s_devices, s_count, 0, 0, NULL);
+    netdev_t *dev = index ? s_devices[index-1] : best;
+    *link = dev->link;
+    *generation = dev->link_generation;
+    *preferred = dev == best;
+    spin_unlock_irqrestore(&netdev_lock, fl);
+    return dev;
+}
+
 /* Observe changes even between userland reads. Use elapsed ticks rather
  * than poll invocations: on ARM more than one core can run a poll. */
 static void poll_links(void)
@@ -60,8 +87,7 @@ static void poll_links(void)
     uint64_t now = arch_get_ticks();
     if (now - last < 10) return; /* 100 Hz clock, 10 Hz sampling */
     last = now;
-    for (int i = 0; i < s_count; ++i)
-        if (s_devices[i]->link_state) sample_link(s_devices[i]);
+    sample_links();
 }
 
 int

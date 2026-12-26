@@ -25,6 +25,7 @@
 #include "netdev.h"
 #include "blkdev.h"
 #include "spinlock.h"
+#include "tlb.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -2122,7 +2123,12 @@ msc_request(blkdev_t *dev, uint64_t lba, uint32_t count, int is_write, uint8_t *
 {
     usb_msc_dev_t *m = dev->priv;
     irqflags_t fl = arch_irq_save();
-    while (__atomic_exchange_n(&s_poll_inflight,1u,__ATOMIC_ACQUIRE)) xhci_relax();
+    /* Hotplug can free DMA pages while owning the event ring. With IRQs
+     * masked here, acknowledge its TLB shootdown before it can release us. */
+    while (__atomic_exchange_n(&s_poll_inflight, 1u, __ATOMIC_ACQUIRE)) {
+        tlb_poll_incoming();
+        xhci_relax();
+    }
     struct xhci_ctrl *saved = s_cur;
     s_cur = m->hc;
     int rc = -1;

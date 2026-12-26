@@ -193,6 +193,27 @@ sys_rt_sigreturn(syscall_frame_t *frame)
         __builtin_unreachable();
     }
 
+#ifdef __x86_64__
+    /* FXRSTOR/XRSTOR require a supported MXCSR and XRSTOR also needs
+     * a valid standard-format header. Obtain this CPU's MXCSR_MASK from
+     * FXSAVE, ignoring the user's copy. Zero means the architectural
+     * fallback (no denormals-are-zero bit). */
+    uint32_t mxcsr, mask;
+    __asm__ volatile("fxsave %0" : "=m"(proc->task.fpu_state));
+    __builtin_memcpy(&mask, proc->task.fpu_state + 28, sizeof(mask));
+    __builtin_memcpy(&mxcsr, sf.fp_state + 24, sizeof(mxcsr));
+    if (mxcsr & ~(mask ? mask : 0xffbfU)) {
+        sched_exit();
+        __builtin_unreachable();
+    }
+    /* Rebuild the header with only the enabled x87, SSE and AVX bits. */
+    uint8_t present = sf.fp_state[512] & 7;
+    __builtin_memset(sf.fp_state + 512, 0, 64);
+    sf.fp_state[512] = present;
+#endif
+    __builtin_memcpy(proc->task.fpu_state, sf.fp_state, sizeof(sf.fp_state));
+    fpu_state_restore_live(&proc->task);
+
     /* Restore interrupted execution context */
 #ifdef __aarch64__
     /* Full GPR restore: signal_deliver saved x0-x30 into gregs[0..30];

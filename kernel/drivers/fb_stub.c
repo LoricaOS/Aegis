@@ -5,7 +5,7 @@
  * These stubs satisfy the console / compositor / panic / screenshot symbols the
  * rest of the tree references, so a headless build links without the ~80 KB
  * framebuffer driver. Everything reports "no framebuffer". */
-#include <stdint.h>
+#include "fb.h"
 #include "printk.h"
 
 /* panic_halt / panic_bluescreen live in fb.c (they render a panic screen). With
@@ -27,7 +27,9 @@ void panic_bluescreen(uint64_t vector, uint64_t rip, uint64_t error_code,
 #endif
 
 int  fb_available = 0;
-void fb_init(void) {}
+void fb_init(int sunrise) { (void)sunrise; }
+void fb_sunrise(int risen) { (void)risen; }
+void fb_sunrise_poll(void) {}
 void fb_putchar(char c) { (void)c; }
 void fb_write_string(const char *s) { (void)s; }
 void fb_check_amd(void) {}
@@ -36,4 +38,4 @@ void fb_boot_splash_end(void) {}
 void fb_lock_compositor(void) {}
 void fb_heartbeat(void) {}
 int  fb_get_phys_info(uint64_t *phys, uint32_t *w, uint32_t *h, uint32_t *pitch)
-     { (void)phys; (void)w; (void)h; (void)pitch; return -1; }
+     { (void)phys; (void)w; (void)h; (void)pitch; return 0; }

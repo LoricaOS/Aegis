@@ -1,11 +1,10 @@
 #include "tty.h"
 #include "pty.h"
 #include "printk.h"
-#include "uaccess.h"
+#include "../mm/uaccess_user.h"
 #include "signal.h"
 #include "proc.h"
 #include "sched.h"
-#include "syscall_util.h"
 #include "spinlock.h"
 #include "cap.h"
 #include "kbd_vfs.h"
@@ -17,7 +16,7 @@ static spinlock_t tty_global_lock = SPINLOCK_INIT;
 /* sched_lock guards the scheduler's circular task list.  Declared in
  * sched.c; mirrored here the same way proc.c/signal.c/sys_identity.c reach
  * it.  Required by tty_pgrp_in_session() to walk processes safely.  Lock
- * ordering (canonical, see .claude/CLAUDE.md): sched_lock > tty_global_lock,
+ * ordering is sched_lock > tty_global_lock,
  * so any code that needs both MUST take sched_lock first and MUST NOT hold
  * tty_global_lock while taking sched_lock. */
 extern spinlock_t sched_lock;
@@ -233,8 +232,7 @@ void tty_init_defaults(tty_t *tty)
     tty->termios.c_cc[K_VSUSP]  = 0x1A; /* Ctrl-Z */
     tty->termios.c_cc[K_VMIN]   = 1;
     tty->termios.c_cc[K_VTIME]  = 0;
-    tty->rows = 25;
-    tty->cols = 80;
+    tty->winsize = (k_winsize_t){ .rows = 25, .cols = 80 };
 }
 
 /* ── Foreground check ────────────────────────────────────────────── */
@@ -257,10 +255,12 @@ int tty_is_fg(tty_t *tty)
 
 /* ── Echo helper ─────────────────────────────────────────────────── */
 
-static void tty_echo(tty_t *tty, const char *s, uint32_t n)
+/* PTY output wakes the master via sched_lock. Emit only after dropping
+ * tty_global_lock, using the echo setting observed for this character. */
+static void tty_echo(tty_t *tty, uint32_t lflag, const char *s, uint32_t n)
 {
-    if (tty->termios.c_lflag & K_ECHO)
-        tty->write_out(tty, s, n);
+    if (lflag & K_ECHO)
+        tty->write_out(tty, s, n, 0);
 }
 
 /* ── Read ────────────────────────────────────────────────────────── */
@@ -296,10 +296,10 @@ int tty_read(tty_t *tty, char *buf, uint32_t len)
     char cc_verase = (char)tty->termios.c_cc[K_VERASE];
     uint8_t vmin   = tty->termios.c_cc[K_VMIN];
     uint8_t vtime  = tty->termios.c_cc[K_VTIME];
-    spin_unlock_irqrestore(&tty_global_lock, fl);
 
-    /* RAW mode: return one byte at a time */
-    if (!(lflag & K_ICANON)) {
+    /* On a switch to raw mode, drain any earlier input first. */
+    if (!(lflag & K_ICANON) && !tty->line_ready) {
+        spin_unlock_irqrestore(&tty_global_lock, fl);
         /* VMIN=0 starts one first-byte timer for the entire read, even
          * when ISIG consumes a character. VTIME is in deciseconds. */
         uint64_t deadline = TTY_WAIT_FOREVER;
@@ -339,33 +339,11 @@ int tty_read(tty_t *tty, char *buf, uint32_t len)
         }
     }
 
-    /* COOKED mode: return from line buffer if data available */
-    fl = spin_lock_irqsave(&tty_global_lock);
-    if (tty->line_pos < tty->line_len) {
-        while (copied < len && tty->line_pos < tty->line_len) {
-            buf[copied++] = tty->linebuf[tty->line_pos++];
-        }
-        /* Reset buffer when fully consumed */
-        if (tty->line_pos >= tty->line_len) {
-            tty->line_len = 0;
-            tty->line_pos = 0;
-            tty->line_ready = 0;
-        }
+    /* EINTR/EAGAIN leave an editable prefix in linebuf. Only a completed
+     * line can be delivered immediately, resuming after any short read. */
+    uint32_t newline_echo = 0;
+    while (!tty->line_ready) {
         spin_unlock_irqrestore(&tty_global_lock, fl);
-        return (int)copied;
-    }
-
-    /* Fill line buffer by reading raw characters */
-    tty->line_len = 0;
-    tty->line_pos = 0;
-    tty->line_ready = 0;
-    spin_unlock_irqrestore(&tty_global_lock, fl);
-
-    while (1) {
-        fl = spin_lock_irqsave(&tty_global_lock);
-        int ready = tty->line_ready;
-        spin_unlock_irqrestore(&tty_global_lock, fl);
-        if (ready) break;
 
         /* read_raw may block (sched_block) — lock is NOT held */
         int rc = tty->read_raw(tty, &ch, TTY_WAIT_FOREVER);
@@ -377,95 +355,62 @@ int tty_read(tty_t *tty, char *buf, uint32_t len)
             ch = '\n';
 
         fl = spin_lock_irqsave(&tty_global_lock);
+        uint32_t echo_flags = tty->termios.c_lflag;
 
         /* Signal generation (ISIG) */
-        if (lflag & K_ISIG) {
-            if (ch == cc_vintr) {
-                tty_echo(tty, "^C", 2);
-                tty->write_out(tty, "\n", 1);
-                tty->line_len = 0;
-                uint32_t fg = tty->fg_pgrp;
-                spin_unlock_irqrestore(&tty_global_lock, fl);
-                if (fg)
-                    signal_send_pgrp(fg, SIGINT);
-                return -4;
-            }
-            if (ch == cc_vsusp) {
-                tty_echo(tty, "^Z", 2);
-                tty->write_out(tty, "\n", 1);
-                tty->line_len = 0;
-                uint32_t fg = tty->fg_pgrp;
-                spin_unlock_irqrestore(&tty_global_lock, fl);
-                if (fg)
-                    signal_send_pgrp(fg, SIGTSTP);
-                return -4;
-            }
-            if (ch == cc_vquit) {
-                tty_echo(tty, "^\\", 2);
-                tty->write_out(tty, "\n", 1);
-                tty->line_len = 0;
-                uint32_t fg = tty->fg_pgrp;
-                spin_unlock_irqrestore(&tty_global_lock, fl);
-                if (fg)
-                    signal_send_pgrp(fg, SIGQUIT);
-                return -4;
-            }
+        if ((lflag & K_ISIG) && (ch == cc_vintr || ch == cc_vsusp || ch == cc_vquit)) {
+            int sig = ch == cc_vintr ? SIGINT : ch == cc_vsusp ? SIGTSTP : SIGQUIT;
+            tty->line_len = 0;
+            uint32_t fg = tty->fg_pgrp;
+            spin_unlock_irqrestore(&tty_global_lock, fl);
+            tty_echo(tty, echo_flags, sig == SIGINT ? "^C" : sig == SIGTSTP ? "^Z" : "^\\", 2);
+            tty->write_out(tty, "\n", 1, 0);
+            if (fg)
+                signal_send_pgrp(fg, sig);
+            return -4;
         }
 
-        /* Newline → flush line */
-        if (ch == '\n') {
-            if (tty->line_len < sizeof(tty->linebuf))
+        /* A bare EOF returns zero. After text it ends the line without
+         * adding a byte. Keep the lock through the first copy below. */
+        if (ch == '\n' || ch == cc_veof) {
+            if (ch == '\n' && tty->line_len < sizeof(tty->linebuf)) {
                 tty->linebuf[tty->line_len++] = '\n';
-            tty_echo(tty, "\n", 1);
-            tty->line_ready = 1;
-            spin_unlock_irqrestore(&tty_global_lock, fl);
-            break;
-        }
-
-        /* EOF (Ctrl-D) */
-        if (ch == cc_veof) {
-            if (tty->line_len == 0) {
-                spin_unlock_irqrestore(&tty_global_lock, fl);
-                return 0; /* EOF: no data */
+                newline_echo = echo_flags;
             }
-            /* Flush what we have without adding EOF char */
-            tty->line_ready = 1;
-            spin_unlock_irqrestore(&tty_global_lock, fl);
             break;
         }
 
         /* Erase (backspace / DEL) */
         if (ch == cc_verase || ch == '\b') {
-            if (tty->line_len > 0) {
+            int erased = tty->line_len > 0;
+            if (erased)
                 tty->line_len--;
-                tty_echo(tty, "\b \b", 3);
-            }
             spin_unlock_irqrestore(&tty_global_lock, fl);
-            continue;
-        }
-
-        /* Printable characters */
-        if ((uint8_t)ch >= 0x20) {
-            if (tty->line_len < sizeof(tty->linebuf)) {
+            if (erased)
+                tty_echo(tty, echo_flags, "\b \b", 3);
+        } else {
+            /* Reserve one byte for the terminating newline. */
+            int stored = (uint8_t)ch >= 0x20 && tty->line_len < sizeof(tty->linebuf) - 1;
+            if (stored)
                 tty->linebuf[tty->line_len++] = ch;
-                tty_echo(tty, &ch, 1);
-            }
+            spin_unlock_irqrestore(&tty_global_lock, fl);
+            if (stored)
+                tty_echo(tty, echo_flags, &ch, 1);
         }
-        spin_unlock_irqrestore(&tty_global_lock, fl);
+        fl = spin_lock_irqsave(&tty_global_lock);
     }
 
-    /* Copy from line buffer to user */
-    fl = spin_lock_irqsave(&tty_global_lock);
-    tty->line_pos = 0;
+    /* Copy to the caller's kernel buffer, resuming at the saved offset. */
     while (copied < len && tty->line_pos < tty->line_len) {
         buf[copied++] = tty->linebuf[tty->line_pos++];
     }
     if (tty->line_pos >= tty->line_len) {
         tty->line_len = 0;
         tty->line_pos = 0;
-        tty->line_ready = 0;
     }
+    tty->line_ready = tty->line_len != 0;
     spin_unlock_irqrestore(&tty_global_lock, fl);
+    tty_echo(tty, newline_echo, "\n", 1);
     return (int)copied;
 }
 
@@ -473,7 +418,8 @@ int tty_read(tty_t *tty, char *buf, uint32_t len)
 
 int tty_write(tty_t *tty, const char *buf, uint32_t len)
 {
-    uint32_t i;
+    if (!len)
+        return 0;
 
     /* SIGTTOU: background process writing with TOSTOP set */
     irqflags_t fl = spin_lock_irqsave(&tty_global_lock);
@@ -490,23 +436,33 @@ int tty_write(tty_t *tty, const char *buf, uint32_t len)
         return -4; /* EINTR */
     }
 
-    /* Output processing: OPOST + ONLCR maps \n → \r\n */
-    if ((oflag & K_OPOST) && (oflag & K_ONLCR)) {
-        uint32_t start = 0;
-        for (i = 0; i < len; i++) {
-            if (buf[i] == '\n') {
-                if (i > start)
-                    tty->write_out(tty, buf + start, i - start);
-                tty->write_out(tty, "\r\n", 2);
-                start = i + 1;
-            }
-        }
-        if (start < len)
-            tty->write_out(tty, buf + start, len - start);
-        return (int)len;
-    }
+    unsigned flags = sched_current()->write_nonblock ? 0 : TTY_WRITE_WAIT;
+    if (!(oflag & K_OPOST) || !(oflag & K_ONLCR))
+        return tty->write_out(tty, buf, len, flags);
 
-    return tty->write_out(tty, buf, len);
+    /* Count source bytes. A short span stops the write before the next
+     * newline, and a newline counts only once both output bytes fit. */
+    uint32_t done = 0;
+    while (done < len) {
+        uint32_t end = done;
+        while (end < len && buf[end] != '\n')
+            end++;
+        if (end > done) {
+            int rc = tty->write_out(tty, buf + done, end - done, flags);
+            if (rc <= 0)
+                return done ? (int)done : rc;
+            done += (uint32_t)rc;
+            if (done < end || done == len)
+                break;
+            flags = 0;
+        }
+        int rc = tty->write_out(tty, "\r\n", 2, flags | TTY_WRITE_ATOMIC);
+        if (rc != 2)
+            return done ? (int)done : (rc < 0 ? rc : -EIO);
+        done++;
+        flags = 0;
+    }
+    return (int)done;
 }
 
 /* ── Ioctl ───────────────────────────────────────────────────────── */
@@ -532,9 +488,8 @@ int tty_ioctl(tty_t *tty, uint32_t cmd, uint64_t arg)
      * must also complete before taking either spinlock. */
     if (cmd == TIOCSPGRP) {
         uint32_t val;
-        if (!user_ptr_readable(arg, sizeof(val)) ||
-            copy_from_user(&val, (const void *)arg, sizeof(val)) != 0)
-            return -14; /* EFAULT */
+        if (!copy_from_user_checked(&val, arg))
+            return -EFAULT;
 
         aegis_task_t *t = sched_current();
         if (!t || !t->is_user)
@@ -576,75 +531,75 @@ int tty_ioctl(tty_t *tty, uint32_t cmd, uint64_t arg)
         return tty_claim(tty, proc->sid, proc->pgid);
     }
 
-    /* Pre-validate (and therefore pre-fault) the termios buffer BEFORE taking
-     * tty_global_lock. user_ptr_valid falls through to mm_populate_fault,
-     * which for a lazy file-backed page does a full ext2 read through the
-     * block layer — so `ioctl(0, TCGETS, untouched_lazy_page)` used to force a
-     * disk read inside an IF=0 critical section every other CPU spins on. The
-     * check inside the switch stays as the authoritative one; this just makes
-     * it hit a page that is already present. */
-    if (cmd == TCGETS || cmd == TCSETS || cmd == TCSETSW || cmd == TCSETSF) {
-        if (!user_ptr_valid(arg, sizeof(k_termios_t)))
-            return -14;   /* -EFAULT */
-    }
-
-    irqflags_t fl = spin_lock_irqsave(&tty_global_lock);
-    int rc;
+    /* User copies can fault. Snapshot getters under the lock and commit
+     * setters only after a full copy, so faults cannot partially edit a tty. */
     switch (cmd) {
-    case TCGETS:
-        if (!user_ptr_valid(arg, sizeof(k_termios_t)))
-            { rc = -14; break; }
-        copy_to_user((void *)arg, &tty->termios, sizeof(k_termios_t));
-        rc = 0; break;
-
+    case TCGETS: {
+        k_termios_t term;
+        irqflags_t fl = spin_lock_irqsave(&tty_global_lock);
+        __builtin_memcpy(&term, &tty->termios, sizeof(term));
+        spin_unlock_irqrestore(&tty_global_lock, fl);
+        return copy_to_user_checked(arg, &term) ? 0 : -EFAULT;
+    }
     case TCSETS:
     case TCSETSW:
-    case TCSETSF:
-        if (!user_ptr_valid(arg, sizeof(k_termios_t)))
-            { rc = -14; break; }
-        copy_from_user(&tty->termios, (const void *)arg, sizeof(k_termios_t));
-        rc = 0; break;
-
-    case TIOCGPGRP: {
-        uint32_t val = tty->fg_pgrp;
-        if (!user_ptr_valid(arg, sizeof(uint32_t)))
-            { rc = -14; break; }
-        copy_to_user((void *)arg, &val, sizeof(uint32_t));
-        rc = 0; break;
-    }
-
-    /* TIOCSPGRP is fully handled above, before the lock — never reaches
-     * this switch (it would otherwise be an unauthenticated fg_pgrp write). */
-
-    case TIOCGWINSZ: {
-        uint16_t ws[4];
-        if (!user_ptr_valid(arg, sizeof(ws)))
-            { rc = -14; break; }
-        ws[0] = tty->rows;
-        ws[1] = tty->cols;
-        ws[2] = 0; /* xpixel */
-        ws[3] = 0; /* ypixel */
-        copy_to_user((void *)arg, ws, sizeof(ws));
-        rc = 0; break;
-    }
-
-    case TIOCSWINSZ: {
-        uint16_t ws[4];
-        if (!user_ptr_valid(arg, sizeof(ws)))
-            { rc = -14; break; }
-        copy_from_user(ws, (const void *)arg, sizeof(ws));
-        tty->rows = ws[0];
-        tty->cols = ws[1];
-        /* Release lock before signal delivery to avoid lock-ordering issues */
+    case TCSETSF: {
+        k_termios_t term;
+        if (cmd == TCSETSF && !tty->flush_input)
+            return -EOPNOTSUPP;
+        if (!copy_from_user_checked(&term, arg))
+            return -EFAULT;
+        /* Writes go straight to the console or the PTY master's queue.
+         * There is no pending tty output to drain for TCSETSW/TCSETSF. */
+        irqflags_t fl = spin_lock_irqsave(&tty_global_lock);
+        if (cmd == TCSETSF) {
+            /* Discarding input requires the same foreground access as
+             * consuming it. Check after the potentially faulting copy. */
+            if (!tty_is_fg(tty)) {
+                spin_unlock_irqrestore(&tty_global_lock, fl);
+                return -EPERM;
+            }
+            tty->flush_input(tty);
+            tty->line_len = tty->line_pos = 0;
+            tty->line_ready = 0;
+        } else if (!(term.c_lflag & K_ICANON) && tty->line_len) {
+            /* A switch to raw mode releases even an unfinished prefix. */
+            tty->line_ready = 1;
+        }
+        tty->termios = term;
         spin_unlock_irqrestore(&tty_global_lock, fl);
-        if (tty->fg_pgrp)
-            signal_send_pgrp(tty->fg_pgrp, SIGWINCH);
+        if (cmd == TCSETSF && tty->input_space)
+            tty->input_space(tty);
         return 0;
     }
-
-    default:
-        rc = -25; break; /* ENOTTY */
+    case TIOCGPGRP: {
+        irqflags_t fl = spin_lock_irqsave(&tty_global_lock);
+        uint32_t val = tty->fg_pgrp;
+        spin_unlock_irqrestore(&tty_global_lock, fl);
+        return copy_to_user_checked(arg, &val) ? 0 : -EFAULT;
     }
-    spin_unlock_irqrestore(&tty_global_lock, fl);
-    return rc;
+    case TIOCGWINSZ: {
+        irqflags_t fl = spin_lock_irqsave(&tty_global_lock);
+        k_winsize_t ws = tty->winsize;
+        spin_unlock_irqrestore(&tty_global_lock, fl);
+        return copy_to_user_checked(arg, &ws) ? 0 : -EFAULT;
+    }
+    case TIOCSWINSZ: {
+        k_winsize_t ws;
+        if (!copy_from_user_checked(&ws, arg))
+            return -EFAULT;
+        irqflags_t fl = spin_lock_irqsave(&tty_global_lock);
+        uint32_t fg = 0;
+        if (__builtin_memcmp(&tty->winsize, &ws, sizeof(ws))) {
+            tty->winsize = ws;
+            fg = tty->fg_pgrp;
+        }
+        spin_unlock_irqrestore(&tty_global_lock, fl);
+        if (fg)
+            signal_send_pgrp(fg, SIGWINCH);
+        return 0;
+    }
+    default:
+        return -ENOTTY;
+    }
 }

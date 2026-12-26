@@ -3,11 +3,9 @@
 
 /* fs_ops — the pluggable disk-filesystem backend interface.
  *
- * The VFS routes every path that is NOT a special mount (/proc, initrd, /tmp,
- * /run) to a single "root/disk" backend. Historically that backend was ext2,
- * called directly. This vtable makes it pluggable: ext2 is one implementation
- * (`ext2_ops`), FAT will be another, and `nullfs_ops` (a build with no disk fs)
- * fails every op so an initrd-only kernel still links and boots.
+ * The VFS routes paths outside /proc, /dev, /tmp, /run and dynamic mounts
+ * to the root backend. Builds without a disk filesystem use nullfs_ops,
+ * which fails all root lookups.
  *
  * `g_rootfs` is ALWAYS a complete vtable (never NULL, no NULL members), so call
  * sites dispatch with a plain `g_rootfs->op(...)` and never null-check.

@@ -7,6 +7,7 @@ test syscall or runtime switch in the production kernel.
 """
 import argparse
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -61,6 +62,8 @@ def main():
         for item in (makefile, "VERSION", "Kconfig", ".config", "build/auto.conf", "build/generated/autoconf.h"):
             (root / item).parent.mkdir(exist_ok=True, parents=True)
             shutil.copy2(source / item, root / item)
+        if (source / "PRERELEASE").is_file():
+            shutil.copy2(source / "PRERELEASE", root / "PRERELEASE")
         for item in ("kernel", "tools", "configs", "test"):
             shutil.copytree(source / item, root / item)
         # Init still gets 1. Only the next cursor changes; run the real
@@ -88,14 +91,19 @@ def main():
             vm = ["qemu-system-x86_64", "-machine", "pc", "-vga", "std", "-boot", "order=d",
                   "-device", "virtio-rng-pci,rng=rng0"]
         subprocess.run([*make, iso], cwd=root, check=True)
-        subprocess.run(["bash", "tools/qemu_boot.sh", "serial.log", "System halted", "60", "--",
+        vm_result = subprocess.run(["bash", "tools/qemu_boot.sh", "serial.log", "[AEGIS] System halted.", "60", "--",
                         *vm, "-object", "rng-random,id=rng0,filename=/dev/urandom",
                         "-smp", "4", "-m", "2048M", "-cdrom", iso, "-display", "none",
                         "-nodefaults", "-serial", "stdio", "-no-reboot"], cwd=root, check=False)
         log = (root / "serial.log").read_text(errors="replace")
-        if (log.count("[PID] PASS exact waits and ENOSPC") != 1 or "System halted" not in log
-                or "PANIC" in log or "[PID] FAIL" in log):
-            raise RuntimeError(log[-1800:])
+        # A partial match or a VM crash after the pass line is still a failure.
+        lines = [re.sub(r"^\[cpu\d+ t\d+\.\d+\] ", "", line) for line in log.splitlines()]
+        records = [line for line in lines if line.startswith(("[PID]", "[INIT] PID", "[AEGIS] System halted"))]
+        if (vm_result.returncode or "PANIC" in log or "] FAIL" in log or
+                records != ["[PID] PASS exact waits and ENOSPC",
+                            "[INIT] PID 1 exited with status 0 — halting",
+                            "[AEGIS] System halted."]):
+            raise RuntimeError(f"Boot command exited {vm_result.returncode}\n{log[-1800:]}")
         print(f"{makefile}: exact waits and ENOSPC before/after reap: PASS")
 
 

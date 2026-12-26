@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run production TIOCSPGRP, fd dispatch, cap and uaccess checks on the host.
+"""Run production tty ioctl, fd dispatch, cap and uaccess checks on the host.
 
 Run: python3 test/tty_pgrp_authority_test.py
 Requires a host C compiler. Scheduler, fd pins, VMA snapshots and fault-contained
@@ -16,20 +16,15 @@ import re
 import subprocess
 import tempfile
 
+from c_source import kernel_function as function
+
 ROOT = Path(__file__).resolve().parents[1]
-
-
-def function(path, name):
-    source = (ROOT / path).read_text()
-    match = re.search(
-        rf"(?m)^(?:static )?[\w *]+\s*{name}\([^;]*?\)\n\{{", source)
-    assert match, name
-    return source[match.start():source.index("\n}", match.end()) + 2] + "\n"
 
 
 C = r"""
 #define _DEFAULT_SOURCE
 #include <assert.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,6 +34,7 @@ C = r"""
 #include "cap.h"
 #include "tty.h"
 #include "vmm.h"
+#include "../lib/ringbuf.h"
 #define USER_ADDR_MAX 0x7fffffffffffULL
 #define PROC_MAX_FDS 8
 #define VFS_O_RDONLY 0
@@ -93,16 +89,22 @@ static aegis_process_t *current_proc(void) { return (aegis_process_t *)running; 
 static fd_table_t table;
 static tty_t console, other;
 static tty_t *s_console_tty = &console;
-static const vfs_ops_t s_kbd_ops = {1}, slave_ops = {2}, master_ops = {3}, plain_ops = {4};
-typedef struct { tty_t tty; int index, locked; } pty_pair_t;
+static const vfs_ops_t s_kbd_ops = {1}, s_slave_ops = {2}, s_master_ops = {3}, plain_ops = {4};
+static const vfs_ops_t output_ops = {6};
+static vfs_file_t s_console_file = {&output_ops, NULL, VFS_O_WRONLY};
+static spinlock_t kbd_lock;
+static uint32_t s_head, s_tail;
+typedef struct {
+    tty_t tty;
+    int index, locked;
+    spinlock_t lock;
+    uint32_t input_head, input_tail, output_head, output_tail;
+} pty_pair_t;
 static pty_pair_t pair;
 tty_t *tty_console(void) { return s_console_tty; }
 static tty_t *pty_find_by_session(uint32_t sid) {
     return pair.tty.session_id == sid ? &pair.tty : NULL;
 }
-static int pty_is_slave(const vfs_file_t *f) { return f->ops == &slave_ops; }
-static int pty_is_master(const vfs_file_t *f) { return f->ops == &master_ops; }
-static tty_t *pty_get_tty(const vfs_file_t *f) { return &((pty_pair_t *)f->priv)->tty; }
 typedef struct { vfs_file_t file; int active; } fd_table_pin_t;
 static unsigned pins;
 static int fd_table_pin(fd_table_t *t, int fd, fd_table_pin_t *pin) {
@@ -118,7 +120,7 @@ static int fd_table_update_flags(fd_table_t *t, int fd, fd_table_pin_t *p,
                                  unsigned clear, unsigned set) {
     (void)t; (void)fd; (void)p; (void)clear; (void)set; abort();
 }
-typedef struct { unsigned count; } pipe_t;
+typedef struct { unsigned count; spinlock_t lock; } pipe_t;
 static const vfs_ops_t g_pipe_read_ops = {5};
 typedef struct { int nonblocking; } sock_t;
 typedef sock_t unix_sock_t;
@@ -128,7 +130,13 @@ static uint32_t sock_id_from_file(vfs_file_t *f) { (void)f; abort(); }
 static uint32_t unix_sock_id_from_file(vfs_file_t *f) { (void)f; abort(); }
 static sock_t *sock_get(uint32_t id) { (void)id; abort(); }
 static unix_sock_t *unix_sock_get(uint32_t id) { (void)id; abort(); }
-static void signal_send_pgrp(uint32_t pgid, int sig) { (void)pgid; (void)sig; abort(); }
+#ifndef SIGWINCH
+#define SIGWINCH 28
+#endif
+static unsigned resizes;
+static void signal_send_pgrp(uint32_t pgid, int sig) {
+    assert(!held && pgid == 11 && sig == SIGWINCH); resizes++;
+}
 static void signal_send_pid(uint32_t pid, int sig) { (void)pid; (void)sig; abort(); }
 static void kbd_set_tty_pgrp(uint32_t pgid) { (void)pgid; abort(); }
 typedef struct { uint64_t base, len; uint32_t prot; } vma_entry_t;
@@ -153,29 +161,26 @@ static uint64_t copy_from_user(void *to, const void *from, uint64_t n) {
     return residual;
 }
 static uint64_t copy_to_user(void *to, const void *from, uint64_t n) {
-    assert(!held); memcpy(to, from, n); return 0;
+    assert(!held && residual <= n); copies++;
+    memcpy(to, from, n - residual);
+    return residual;
 }
-#define COPY_FROM_USER(to, from) do { \
-    if (copy_from_user((to), (const void *)(uintptr_t)(from), sizeof(*(to)))) \
-        return SYS_ERR(EFAULT); \
-} while (0)
-#define COPY_TO_USER(to, from) do { \
-    if (copy_to_user((void *)(uintptr_t)(to), (from), sizeof(*(from)))) \
-        return SYS_ERR(EFAULT); \
-} while (0)
 """
 for state in ("TASK_RUNNING", "TASK_ZOMBIE", "TASK_STOPPED"):
     C += re.search(rf"(?m)^#define {state}\s+[^\n]+",
                    (ROOT / "kernel/sched/sched.h").read_text()).group(0) + "\n"
 C += function("kernel/syscall/uaccess_check.c", "uaccess_range_accessible")
 C += function("kernel/syscall/uaccess_check.c", "uaccess_range_mapped")
-C += re.sub(r"(?m)^#include[^\n]*\n", "",
-            (ROOT / "kernel/syscall/syscall_util.h").read_text())
+for header in ("kernel/syscall/syscall_util.h", "kernel/mm/uaccess_user.h"):
+    C += re.sub(r"(?m)^#include[^\n]*\n", "", (ROOT / header).read_text())
 for path, names in (
     ("kernel/cap/cap.c", ("cap_grant", "cap_check")),
-    ("kernel/fs/kbd_vfs.c", ("kbd_vfs_is_tty", "kbd_vfs_has_input_fd")),
+    ("kernel/fs/console.c", ("console_open",)),
+    ("kernel/tty/pty.c", ("pty_is_slave", "pty_is_master", "pty_get_tty", "pty_slave_flush_input")),
+    ("kernel/arch/x86_64/kbd.c", ("kbd_has_data", "kbd_flush_input")),
+    ("kernel/fs/kbd_vfs.c", ("kbd_vfs_is_tty", "kbd_vfs_has_input_fd", "console_tty_flush_input")),
     ("kernel/tty/tty.c", ("tty_pgrp_in_session", "tty_find_controlling",
-                        "tty_claim", "tty_console_allowed", "tty_ioctl")),
+                        "tty_init_defaults", "tty_claim", "tty_console_allowed", "tty_is_fg", "tty_ioctl")),
     ("kernel/syscall/sys_file.c", ("sys_ioctl",)),
     ("kernel/syscall/sys_signal.c", ("sys_setfg", "sys_kill")),
 ):
@@ -188,8 +193,12 @@ static void reset(void) {
     memset(&job, 0, sizeof(job));
     memset(&stranger, 0, sizeof(stranger));
     memset(&table, 0, sizeof(table));
-    memset(&console, 0, sizeof(console));
+    tty_init_defaults(&console);
+    console.flush_input = console_tty_flush_input;
     memset(&pair, 0, sizeof(pair));
+    tty_init_defaults(&pair.tty);
+    pair.tty.ctx = &pair;
+    pair.tty.flush_input = pty_slave_flush_input;
     other = (tty_t){.session_id=99, .fg_pgrp=99};
     caller.task = (aegis_task_t){1, TASK_RUNNING, &job.task};
     job.task = (aegis_task_t){1, TASK_RUNNING, &stranger.task};
@@ -202,11 +211,11 @@ static void reset(void) {
     running=&caller.task;
     pair.tty.session_id=console.session_id=11;
     pair.tty.fg_pgrp=console.fg_pgrp=11;
-    table.fds[0]=(vfs_file_t){&slave_ops, &pair, VFS_O_RDWR};
+    table.fds[0]=(vfs_file_t){&s_slave_ops, &pair, VFS_O_RDWR};
     table.fds[1]=(vfs_file_t){&s_kbd_ops, NULL, VFS_O_RDONLY};
-    table.fds[2]=(vfs_file_t){&master_ops, &pair, VFS_O_RDWR};
+    table.fds[2]=(vfs_file_t){&s_master_ops, &pair, VFS_O_RDWR};
     table.fds[3]=(vfs_file_t){&plain_ops, &other, VFS_O_RDWR};
-    residual=copies=membership_walks=pte_lookups=0;
+    residual=copies=membership_walks=pte_lookups=resizes=0;
     region=(vma_entry_t){0};
     reclaim_on_lock=NULL;
 }
@@ -223,7 +232,103 @@ static void unchanged(void) {
     assert(pair.tty.fg_pgrp==11 && console.fg_pgrp==11 && other.fg_pgrp==99);
     assert(!held && !pins);
 }
+static void check_ioctl(void) {
+    reset();
+    pipe_t pipe = {.count=37};
+    table.fds[4] = (vfs_file_t){&g_pipe_read_ops, &pipe, VFS_O_RDONLY};
+    table.fds[5] = *console_open();
+    k_winsize_t win = {31, 122, 976, 496}, out = {0};
+    const unsigned fionread = 0x541b;
+    uint32_t n = 42;
+    assert(sys_ioctl(3, TIOCGWINSZ, (uintptr_t)&out) == SYS_ERR(ENOTTY));
+    assert(sys_ioctl(4, TIOCGWINSZ, UINT64_MAX) == SYS_ERR(ENOTTY));
+    assert(sys_ioctl(0x100000000ULL, TIOCGWINSZ, (uintptr_t)&out) == SYS_ERR(EBADF));
+    assert(sys_ioctl(3, fionread, (uintptr_t)&n) == SYS_ERR(ENOTTY));
+    assert(sys_ioctl(0, fionread, (uintptr_t)&n) == SYS_ERR(ENOTTY));
+    assert(sys_ioctl(2, TCGETS, UINT64_MAX) == SYS_ERR(ENOTTY));
+    assert(sys_ioctl(5, TIOCSWINSZ, (uintptr_t)&win) == SYS_ERR(ENOTTY));
+    assert(!copies && !pins && !resizes && n == 42 && !out.rows);
+    assert(sys_ioctl(4, fionread, (uintptr_t)&n) == 0 && n == 37);
+    pipe.count = 0;
+    assert(sys_ioctl(4, fionread, (uintptr_t)&n) == 0 && n == 0);
+    assert(sys_ioctl(2, TIOCSWINSZ, (uintptr_t)&win) == 0 && resizes == 1);
+    assert(sys_ioctl(0, TIOCGWINSZ, (uintptr_t)&out) == 0 && !memcmp(&out,&win,sizeof win));
+    assert(sys_ioctl(0, TIOCSWINSZ, (uintptr_t)&win) == 0 && resizes == 1);
+    win.xpixel++;
+    assert(sys_ioctl(0, TIOCSWINSZ, (uintptr_t)&win) == 0 && resizes == 2);
+    assert(sys_ioctl(2, TIOCGWINSZ, (uintptr_t)&out) == 0 && !memcmp(&out,&win,sizeof win));
+    assert(sys_ioctl(5, TIOCGWINSZ, (uintptr_t)&out) == 0 && out.rows == 25);
+    assert(sys_ioctl(1, TIOCSWINSZ, (uintptr_t)&win) == 0 && resizes == 3);
+    assert(sys_ioctl(5, TIOCGWINSZ, (uintptr_t)&out) == 0 && !memcmp(&out,&win,sizeof win));
+    console.session_id = 99;
+    table.fds[1].flags = VFS_O_WRONLY;
+    assert(sys_ioctl(5, TIOCGWINSZ, (uintptr_t)&out) == SYS_ERR(ENOCAP));
+
+    k_termios_t saved, raw;
+    assert(sys_ioctl(0, TCGETS, (uintptr_t)&saved) == 0);
+    raw = saved;
+    raw.c_lflag = 0;
+    out.rows++;
+    residual = 1;
+    assert(sys_ioctl(4, fionread, (uintptr_t)&n) == SYS_ERR(EFAULT));
+    assert(sys_ioctl(0, TIOCGPGRP, (uintptr_t)&n) == SYS_ERR(EFAULT));
+    assert(sys_ioctl(2, TIOCSWINSZ, (uintptr_t)&out) == SYS_ERR(EFAULT));
+    assert(sys_ioctl(0, TIOCGWINSZ, (uintptr_t)&out) == SYS_ERR(EFAULT));
+    assert(!memcmp(&pair.tty.winsize, &win, sizeof win) && resizes == 3);
+    assert(sys_ioctl(0, TCSETS, (uintptr_t)&raw) == SYS_ERR(EFAULT));
+    assert(sys_ioctl(0, TCSETSW, (uintptr_t)&raw) == SYS_ERR(EFAULT));
+    assert(sys_ioctl(0, TCSETSF, (uintptr_t)&raw) == SYS_ERR(EFAULT));
+    assert(!memcmp(&pair.tty.termios, &saved, sizeof saved));
+    assert(sys_ioctl(0, TCGETS, (uintptr_t)&saved) == SYS_ERR(EFAULT));
+    residual = 0;
+    assert(sys_ioctl(0, TCSETSF, (uintptr_t)&raw) == 0);
+    assert(sys_ioctl(0, TCGETS, (uintptr_t)&saved) == 0 && !saved.c_lflag);
+    assert(!held && !pins);
+    puts("TTY size and mode round trips, pipe counts, unsupported fds and copy faults: ok");
+}
+static void check_flush(void) {
+    reset();
+    k_termios_t raw = {0};
+    pair.input_head = 2;
+    pair.input_tail = UINT32_MAX;
+    pair.output_head = 5;
+    pair.tty.line_len = 4;
+    pair.tty.line_pos = pair.tty.line_ready = 1;
+    residual = 1;
+    assert(sys_ioctl(0, TCSETSF, (uintptr_t)&raw) == SYS_ERR(EFAULT));
+    residual = 0;
+    caller.pgid = 22;
+    assert(sys_ioctl(0, TCSETSF, (uintptr_t)&raw) == SYS_ERR(EPERM));
+    caller.pgid = 11;
+    reclaim_on_lock = &pair.tty;
+    assert(sys_ioctl(0, TCSETSF, (uintptr_t)&raw) == SYS_ERR(EPERM));
+    assert(pair.tty.session_id == 99 && pair.tty.termios.c_lflag & K_ICANON);
+    pair.tty.session_id = 11;
+    assert(sys_ioctl(0, TCSETSW, (uintptr_t)&raw) == 0);
+    assert(pair.input_tail == UINT32_MAX && pair.tty.line_len == 4);
+    assert(sys_ioctl(0, TCSETSF, (uintptr_t)&raw) == 0);
+    assert(pair.input_tail == 2 && pair.output_head == 5 && !pair.output_tail);
+    assert(!pair.tty.line_len && !pair.tty.line_pos && !pair.tty.line_ready);
+
+    s_head = 3;
+    s_tail = 1;
+    console.line_len = 3;
+    console.session_id = 99;
+    table.fds[1].flags = VFS_O_WRONLY;
+    assert(sys_ioctl(1, TCSETSF, (uintptr_t)&raw) == SYS_ERR(ENOCAP));
+    table.fds[1].flags = VFS_O_RDONLY;
+    console.fg_pgrp = 99;
+    assert(sys_ioctl(1, TCSETSF, (uintptr_t)&raw) == SYS_ERR(EPERM));
+    assert(kbd_has_data() && console.line_len == 3 && console.termios.c_lflag & K_ICANON);
+    console.fg_pgrp = caller.pgid; /* foreground plus explicitly delegated input */
+    assert(sys_ioctl(1, TCSETSF, (uintptr_t)&raw) == 0);
+    assert(!kbd_has_data() && !console.line_len && !console.termios.c_lflag);
+    assert(!held && !pins);
+    puts("TCSETSF flushes only authorized foreground input and preserves output: ok");
+}
 int main(void) {
+    check_ioctl();
+    check_flush();
     reset();
     /* Fresh service identity: neither authenticated/admin nor PROC_READ. */
     ipc(CAP_RIGHTS_READ);
@@ -338,6 +443,10 @@ int main(void) {
     *(uint32_t *)none=22;
     assert(mprotect(none,(size_t)pagesize,PROT_READ)==0);
     region=(vma_entry_t){(uintptr_t)none,(uint64_t)pagesize,1};
+    assert(sys_ioctl(0,TCGETS,(uintptr_t)none)==SYS_ERR(EFAULT));
+    assert(sys_ioctl(0,TIOCGWINSZ,(uintptr_t)none)==SYS_ERR(EFAULT));
+    assert(sys_ioctl(0,TIOCGPGRP,(uintptr_t)none)==SYS_ERR(EFAULT));
+    assert(copies==before && !pins);
     assert((int64_t)sys_ioctl(0,TIOCSPGRP,(uintptr_t)none)==0);
     assert(pair.tty.fg_pgrp==22 && set(0,11)==0);
     before=copies;

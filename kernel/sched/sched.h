@@ -168,17 +168,12 @@ fpu_state_init(aegis_task_t *task)
 static inline void
 fpu_state_save_live(aegis_task_t *task)
 {
+    /* Both formats leave reserved bytes untouched. Signal frames copy the
+     * snapshot to userspace, and XRSTOR requires a clean standard header. */
+    __builtin_memset(task->fpu_state, 0, sizeof(task->fpu_state));
     if (g_use_xsave) {
-        /* XSAVE writes XSTATE_BV + the in-use components but NOT XCOMP_BV or
-         * the header's reserved bytes.  TCB pages from kva_alloc are NOT
-         * zeroed, so an unzeroed area leaves XCOMP_BV garbage — and a later
-         * XRSTOR #GPs unless XCOMP_BV is 0 (standard, non-compacted format).
-         * Zero the whole area first so the XSAVE header is well-formed.
-         * (mask EAX:EDX = 7 via mov, with eax/edx clobbered so the "r" pointer
+        /* (mask EAX:EDX = 7 via mov, with eax/edx clobbered so the "r" pointer
          * is never allocated to rax/rdx.) */
-        int i;
-        for (i = 0; i < 1024; i++)
-            task->fpu_state[i] = 0;
         __asm__ volatile("mov $7, %%eax\n\t"
                          "xor %%edx, %%edx\n\t"
                          "xsave (%0)"
@@ -287,6 +282,7 @@ void sched_add(aegis_task_t *task);
  * Called from sys_exit (syscall 60). Does not return.
  * TCB and kernel stack are freed via deferred kva_free_pages at the next sched_exit call. */
 void sched_exit(void);
+void sched_exit_task(int init_exit);
 
 /* Returns the currently running task for this CPU via per-CPU GS.base. */
 static inline aegis_task_t *
@@ -295,15 +291,16 @@ sched_current(void)
     return percpu_current();
 }
 
+/* vfork freezes the parent group until the child execs or exits.
+ * Only the _locked variant requires the caller to hold sched_lock. */
+void vfork_freeze_add(uint32_t tgid);
+void vfork_freeze_remove(uint32_t tgid);
+void vfork_freeze_remove_locked(uint32_t tgid);
+
 /* sched_block — mark current task TASK_BLOCKED and yield.
  * Unlinks current from the run queue; switches to the next RUNNING task,
  * or to the idle task when the run queue is empty.
  * REQUIRES: sched_spawn_idle has run (true for any post-boot caller). */
-/* vfork thread-group freeze set (see sched.c). Both require the caller to hold
- * sched_lock. add() freezes a tgid's non-vforking threads for the vfork window;
- * remove() thaws it (on the child's execve or death). */
-void vfork_freeze_add(uint32_t tgid);
-void vfork_freeze_remove(uint32_t tgid);
 void sched_block(void);
 
 /* sched_block_locked — block the current task when the caller ALREADY holds

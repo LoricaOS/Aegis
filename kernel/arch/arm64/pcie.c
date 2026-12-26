@@ -108,14 +108,9 @@ pcie_init(void)
     uint64_t ecam, sz;
     int from_dtb = fdt_reg_by_compat("pci-host-ecam-generic", 0, &ecam, &sz);
     if (!from_dtb) {
-        /* No generic-ECAM PCIe host in this board's DTB (real Pi 5/BCM2712:
-         * its PCIe root complex is a proprietary Broadcom controller, not
-         * ECAM at all) -- do NOT fall back to a hardcoded QEMU-only ECAM
-         * address here. Reading undecoded MMIO on this SoC stalls the bus
-         * forever with no exception (confirmed during this session's
-         * native-boot bring-up), so a blind fallback read would hang the
-         * whole kernel instead of failing loudly. Skip cleanly instead;
-         * real PCIe support on this board needs its own driver. */
+        /* The Pi 5 uses native/pcie_brcmstb.c. Falling back to QEMU's
+         * ECAM address on BCM2712 can stall the bus indefinitely with
+         * no exception, as observed on hardware. */
         printk("[PCIE] skip: no pci-host-ecam-generic in DTB\n");
         return;
     }

@@ -5,8 +5,6 @@
  * inode*) is never aliased to the wrong file. */
 #include "ramfs.h"
 #include "kva.h"
-#include "uaccess.h"
-#include "syscall_util.h"
 #include "spinlock.h"
 #include "sched.h"
 #include "proc.h"
@@ -242,48 +240,60 @@ ramfs_read_fn(void *priv, void *buf, uint64_t off, uint64_t len)
     return (int)len;
 }
 
+/* sys_io supplies a staged kernel buffer. One page of input may straddle
+ * two file pages. Allocate outside the lock, then recheck EOF and holes so
+ * a concurrent append or truncate cannot split the staged write. */
 static int
-ramfs_write_fn(void *priv, const void *buf, uint64_t len)
+ramfs_write_at(void *priv, const void *buf, uint32_t len, uint64_t *pos, int append)
 {
-    ramfs_inode_t *n = (ramfs_inode_t *)priv;
-    uint64_t done = 0;
+    ramfs_inode_t *n = priv;
+    uint8_t *fresh[2];
+    uint32_t count = 0, done = 0;
+    if (n->is_dir) return -EISDIR;
     while (done < len) {
-        uint8_t staged[256];
-        uint64_t chunk = len - done;
-        if (chunk > sizeof(staged)) chunk = sizeof(staged);
-        if (copy_from_user(staged, (const uint8_t *)buf + done, chunk) != 0)
-            return done ? (int)done : -EFAULT;
-        uint8_t *candidate = 0;
-        for (;;) {
-            irqflags_t fl = spin_lock_irqsave(&n->owner->lock);
-            uint32_t pos = n->size;
-            if (pos >= RAMFS_MAX_SIZE || n->is_dir) {
-                spin_unlock_irqrestore(&n->owner->lock, fl);
-                if (candidate) kva_free_pages(candidate, 1);
-                return done ? (int)done : n->is_dir ? -EISDIR : -ENOSPC;
+        irqflags_t fl = spin_lock_irqsave(&n->owner->lock);
+        uint64_t start = append ? n->size : *pos;
+        if (start >= RAMFS_MAX_SIZE) {
+            spin_unlock_irqrestore(&n->owner->lock, fl);
+            rfs_free_pages(fresh, count);
+            return done ? (int)done : -ENOSPC;
+        }
+        uint32_t at = (uint32_t)start;
+        uint32_t bytes = len - done;
+        if (bytes > 4096) bytes = 4096;
+        if (bytes > RAMFS_MAX_SIZE - at) bytes = RAMFS_MAX_SIZE - at;
+        uint32_t end = at + bytes;
+        uint32_t need = 0;
+        for (uint32_t i = at / 4096; i <= (end - 1) / 4096; i++)
+            if (!n->pages[i]) need++;
+        if (need > count) {
+            spin_unlock_irqrestore(&n->owner->lock, fl);
+            uint8_t *page = kva_alloc_pages(1);
+            if (!page) {
+                rfs_free_pages(fresh, count);
+                return done ? (int)done : -ENOMEM;
             }
-            uint32_t idx = pos / 4096, off = pos % 4096;
-            if (!n->pages[idx] && !candidate) {
-                spin_unlock_irqrestore(&n->owner->lock, fl);
-                candidate = kva_alloc_pages(1);
-                if (!candidate) return done ? (int)done : -ENOMEM;
-                __builtin_memset(candidate, 0, 4096);
-                continue;
-            }
+            __builtin_memset(page, 0, 4096);
+            fresh[count++] = page;
+            continue;
+        }
+        while (at < end) {
+            uint32_t idx = at / 4096, off = at % 4096;
             if (!n->pages[idx]) {
-                n->pages[idx] = candidate;
-                candidate = 0;
+                n->pages[idx] = fresh[--count];
                 if (idx + 1 > n->npages) n->npages = (uint16_t)(idx + 1);
             }
-            if (chunk > 4096u - off) chunk = 4096u - off;
-            __builtin_memcpy(n->pages[idx] + off, staged, chunk);
-            n->size += (uint32_t)chunk;
-            spin_unlock_irqrestore(&n->owner->lock, fl);
-            if (candidate) kva_free_pages(candidate, 1);
+            uint32_t chunk = 4096 - off;
+            if (chunk > end - at) chunk = end - at;
+            __builtin_memcpy(n->pages[idx] + off, (const uint8_t *)buf + done, chunk);
+            at += chunk;
             done += chunk;
-            break;
         }
+        if (end > n->size) n->size = end;
+        *pos = end;
+        spin_unlock_irqrestore(&n->owner->lock, fl);
     }
+    rfs_free_pages(fresh, count);
     return (int)done;
 }
 
@@ -310,10 +320,9 @@ ramfs_dup_fn(void *priv)
     spin_unlock_irqrestore(&n->owner->lock, fl);
 }
 
-static int
-ramfs_stat_fn(void *priv, k_stat_t *st)
+static void
+inode_stat_locked(ramfs_inode_t *n, k_stat_t *st)
 {
-    ramfs_inode_t *n = (ramfs_inode_t *)priv;
     __builtin_memset(st, 0, sizeof(*st));
     st->st_dev   = 3;
     /* Real, distinct inode number (index+1). Every ramfs file used to report
@@ -324,13 +333,22 @@ ramfs_stat_fn(void *priv, k_stat_t *st)
     st->st_uid   = n->uid;
     st->st_gid   = n->gid;
     st->st_size  = (int64_t)n->size;
+}
+
+static int
+ramfs_stat_fn(void *priv, k_stat_t *st)
+{
+    ramfs_inode_t *n = priv;
+    irqflags_t fl = spin_lock_irqsave(&n->owner->lock);
+    inode_stat_locked(n, st);
+    spin_unlock_irqrestore(&n->owner->lock, fl);
     return 0;
 }
 
 static const vfs_ops_t s_ramfs_ops = {
     .seekable = 1,
     .read    = ramfs_read_fn,
-    .write   = ramfs_write_fn,
+    .write_at = ramfs_write_at,
     .close   = ramfs_close_fn,
     .readdir = 0,
     .dup     = ramfs_dup_fn,
@@ -388,13 +406,25 @@ ramfs_dir_dup_fn(void *priv)
     spin_unlock_irqrestore(&inst->lock, fl);
 }
 
+static int
+ramfs_dir_stat_fn(void *priv, k_stat_t *st)
+{
+    ramfs_t *inst = priv;
+    __builtin_memset(st, 0, sizeof(*st));
+    st->st_dev   = 1;
+    st->st_ino   = 1;
+    st->st_nlink = 2;
+    st->st_mode  = S_IFDIR | inst->root_mode;
+    return 0;
+}
+
 static const vfs_ops_t s_ramfs_dir_ops = {
     .read    = 0,
     .write   = 0,
     .close   = ramfs_dir_close_fn,
     .readdir = ramfs_dir_readdir_fn,
     .dup     = ramfs_dir_dup_fn,
-    .stat    = 0,
+    .stat    = ramfs_dir_stat_fn,
     .poll    = 0,
 };
 
@@ -429,7 +459,7 @@ void ramfs_destroy(ramfs_t *inst)
 }
 
 void
-ramfs_init(ramfs_t *inst)
+ramfs_init(ramfs_t *inst, uint16_t root_mode)
 {
     uint32_t i;
     for (i = 0; i < RAMFS_MAX_INODES; i++)
@@ -437,6 +467,7 @@ ramfs_init(ramfs_t *inst)
     for (i = 0; i < RAMFS_MAX_DENTS; i++)
         inst->dents[i].in_use = 0;
     inst->open_dirs = 0;
+    inst->root_mode = root_mode & 07777;
     spinlock_t init = SPINLOCK_INIT;
     inst->lock = init;
 }
@@ -487,13 +518,14 @@ ramfs_open(ramfs_t *inst, const char *name, int flags, uint16_t mode, vfs_file_t
 int
 ramfs_stat(ramfs_t *inst, const char *name, k_stat_t *st)
 {
+    if (!*name) return ramfs_dir_stat_fn(inst, st);
     irqflags_t fl = spin_lock_irqsave(&inst->lock);
     int rc = rfs_path_may(inst, name, 0);
     ramfs_dent_t *d = rc ? 0 : dent_find(inst, name);
     if (!d) { spin_unlock_irqrestore(&inst->lock, fl); return rc ? rc : -ENOENT; }
-    rc = ramfs_stat_fn(&inst->inodes[d->inode], st);
+    inode_stat_locked(&inst->inodes[d->inode], st);
     spin_unlock_irqrestore(&inst->lock, fl);
-    return rc;
+    return 0;
 }
 
 int

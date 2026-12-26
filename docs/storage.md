@@ -11,6 +11,14 @@ before the first write. The limit is 16,384 groups, or **2 TiB** with 32,768
 writable table plus bitmap search hints takes 576 KiB. The data cache does
 not scale with disk capacity.
 
+VirtIO SCSI and VMware PVSCSI use the logical block size reported by
+`READ CAPACITY(10)` for both capacity and transfers. They accept 512-byte
+and 4 KiB blocks. They skip devices with other sizes or a saturated last
+LBA (`0xffffffff`), which requires `READ CAPACITY(16)`. A timeout or a
+completion for the wrong request takes the device offline until reboot.
+The driver retains its transfer buffers because the adapter may still
+access them. An ordinary completed command error affects only that request.
+
 Only regular files interpret `i_dir_acl` as high size bits. Sizes beyond
 `INT32_MAX` require dynamic revision and `large_file`. The block tree,
 32-bit sector counter and indirect-block overhead all constrain dense files.
@@ -245,6 +253,7 @@ python3 test/ext2_filesize_test.py --journal-bench --no-sanitize  # CPU time, no
 python3 test/ext2_filesize_test.py --exfat        # mkfs.exfat + fsck.exfat; sparse 5 GiB host image
 python3 test/ext2_parent_type_test.py
 python3 test/fs_security_test.py
+python3 test/scsi_geometry_test.py     # both SCSI drivers, 512-byte and 4 KiB blocks
 make test
 make -f Makefile.arm64 test
 ```

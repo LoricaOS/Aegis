@@ -1,7 +1,6 @@
 #include "pty.h"
 #include "tty.h"
 #include "vfs.h"
-#include "uaccess.h"
 #include "sched.h"
 #include "proc.h"
 #include "signal.h"
@@ -55,11 +54,15 @@ static uint16_t
 master_poll_fn(void *priv)
 {
 	pty_pair_t *pair = (pty_pair_t *)priv;
-	uint16_t events = 0x0004; /* POLLOUT always */
+	irqflags_t fl = spin_lock_irqsave(&pair->lock);
+	uint16_t events = 0;
+	if (pair->slave_open && !ringbuf_full(pair->input_head, pair->input_tail, PTY_BUF_SIZE))
+		events |= 0x0004; /* POLLOUT */
 	if (ringbuf_count(pair->output_head, pair->output_tail, PTY_BUF_SIZE) > 0 || !pair->slave_open)
 		events |= 0x0001; /* POLLIN */
 	if (!pair->slave_open)
 		events |= 0x0010; /* POLLHUP */
+	spin_unlock_irqrestore(&pair->lock, fl);
 	return events;
 }
 
@@ -67,15 +70,21 @@ static uint16_t
 slave_poll_fn(void *priv)
 {
 	pty_pair_t *pair = (pty_pair_t *)priv;
-	uint16_t events = 0x0004; /* POLLOUT always */
-	if (ringbuf_count(pair->input_head, pair->input_tail, PTY_BUF_SIZE) > 0 || !pair->master_open)
+	irqflags_t fl = spin_lock_irqsave(&pair->lock);
+	uint16_t events = 0;
+	if (pair->master_open && !ringbuf_full(pair->output_head, pair->output_tail, PTY_BUF_SIZE))
+		events |= 0x0004; /* POLLOUT */
+	if (pair->tty.line_ready || !ringbuf_empty(pair->input_head, pair->input_tail)
+	    || !pair->master_open)
 		events |= 0x0001; /* POLLIN */
 	if (!pair->master_open)
 		events |= 0x0010; /* POLLHUP */
+	spin_unlock_irqrestore(&pair->lock, fl);
 	return events;
 }
 
 static const vfs_ops_t s_master_ops = {
+	.write_wait_first_only = 1,
 	.read      = master_read_fn,
 	.write     = master_write_fn,
 	.close     = master_close_fn,
@@ -87,6 +96,7 @@ static const vfs_ops_t s_master_ops = {
 };
 
 static const vfs_ops_t s_slave_ops = {
+	.write_wait_first_only = 1,
 	.read      = slave_read_fn,
 	.write     = slave_write_fn,
 	.close     = slave_close_fn,
@@ -102,39 +112,56 @@ static const vfs_ops_t s_slave_ops = {
 /*
  * pty_slave_write_out -- called by tty_write/tty_echo to emit processed
  * output.  Pushes bytes into output_buf for the master to read.
- * Returns bytes written or -5 (EIO) if master closed.
+ * Reserve a complete CRLF under the same lock as the push. Ordinary
+ * spans may be short. Echo and writes with progress never sleep.
  */
 static int
-pty_slave_write_out(tty_t *tty, const char *buf, uint32_t len)
+pty_slave_write_out(tty_t *tty, const char *buf, uint32_t len, unsigned flags)
 {
 	pty_pair_t *pair = (pty_pair_t *)tty->ctx;
-	uint32_t i;
-
-	if (!pair->master_open)
-		return -5; /* EIO */
-
-	/*
-	 * Push bytes UNDER pair->lock so the ring indices are not raced against
-	 * a concurrent master_read_fn.  The wake is deferred until AFTER the
-	 * lock is dropped: waitq_wake_all takes sched_lock, and the canonical
-	 * ordering is sched_lock > (all others), so we must not acquire it
-	 * under pair->lock (deferred-wake pattern, per kernel/sched/waitq.c).
-	 */
-	irqflags_t fl = spin_lock_irqsave(&pair->lock);
-	for (i = 0; i < len; i++) {
-		if (ringbuf_space(pair->output_head, pair->output_tail, PTY_BUF_SIZE) == 0)
-			break; /* output_buf full; partial write */
-		ringbuf_push(pair->output_buf, &pair->output_head, (uint8_t)buf[i], PTY_BUF_SIZE);
+	uint32_t need = (flags & TTY_WRITE_ATOMIC) ? len : 1;
+	for (;;) {
+		irqflags_t fl = spin_lock_irqsave(&pair->lock);
+		if (!pair->master_open) {
+			spin_unlock_irqrestore(&pair->lock, fl);
+			return -EIO;
+		}
+		uint32_t space = ringbuf_space(pair->output_head, pair->output_tail, PTY_BUF_SIZE);
+		if (space >= need) {
+			uint32_t n = len < space ? len : space;
+			for (uint32_t i = 0; i < n; i++)
+				ringbuf_push(pair->output_buf, &pair->output_head,
+				    (uint8_t)buf[i], PTY_BUF_SIZE);
+			spin_unlock_irqrestore(&pair->lock, fl);
+			waitq_wake_all(&pair->master_waiters);
+			return (int)n;
+		}
+		spin_unlock_irqrestore(&pair->lock, fl);
+		if (!(flags & TTY_WRITE_WAIT))
+			return -EAGAIN;
+		int rc;
+		wait_event_interruptible(&pair->slave_waiters,
+		    ringbuf_space(pair->output_head, pair->output_tail, PTY_BUF_SIZE) >= need
+		    || !pair->master_open, rc);
+		if (rc == BLOCK_EINTR)
+			return -EINTR;
 	}
-	spin_unlock_irqrestore(&pair->lock, fl);
+}
 
-	/* Deposited data — wake the master end (blocked master reader via
-	 * wait_event AND sys_poll waiters; one unified waitq).  The woken
-	 * reader re-validates the ring under pair->lock in its retry loop, so
-	 * it observes the freshly written bytes — no lost wakeup. */
-	if (i > 0)
-		waitq_wake_all(&pair->master_waiters);
-	return (int)i;
+static void
+pty_slave_input_space(tty_t *tty)
+{
+	pty_pair_t *pair = (pty_pair_t *)tty->ctx;
+	waitq_wake_all(&pair->master_waiters);
+}
+
+static void
+pty_slave_flush_input(tty_t *tty)
+{
+	pty_pair_t *pair = (pty_pair_t *)tty->ctx;
+	irqflags_t fl = spin_lock_irqsave(&pair->lock);
+	pair->input_tail = pair->input_head;
+	spin_unlock_irqrestore(&pair->lock, fl);
 }
 
 /*
@@ -143,8 +170,8 @@ pty_slave_write_out(tty_t *tty, const char *buf, uint32_t len)
  * data available, master closes (hangup), or a signal interrupts.
  * Woken by master_write_fn / master_close_fn (waitq_wake_all(slave_waiters)).
  *
- * Returns 1 on success, 0 for empty poll or timeout, -EINTR on signal
- * or -EIO on hangup.
+ * Returns 1 on success, 0 for empty VMIN=0 poll or timeout, -EAGAIN
+ * if a nonblocking read would wait, -EINTR on signal or -EIO on hangup.
  */
 static int
 pty_slave_read_raw(tty_t *tty, char *out, uint64_t deadline_ns)
@@ -167,9 +194,12 @@ pty_slave_read_raw(tty_t *tty, char *out, uint64_t deadline_ns)
 
 		/* Data available? */
 		if (ringbuf_count(pair->input_head, pair->input_tail, PTY_BUF_SIZE) > 0) {
+			int full = ringbuf_full(pair->input_head, pair->input_tail, PTY_BUF_SIZE);
 			*out = (char)ringbuf_pull(pair->input_buf,
 			    &pair->input_tail, PTY_BUF_SIZE);
 			spin_unlock_irqrestore(&pair->lock, fl);
+			if (full)
+				pty_slave_input_space(tty);
 			return 1;
 		}
 		if (!deadline_ns) {
@@ -180,6 +210,10 @@ pty_slave_read_raw(tty_t *tty, char *out, uint64_t deadline_ns)
 		if (!pair->master_open) {
 			spin_unlock_irqrestore(&pair->lock, fl);
 			return -EIO;
+		}
+		if (sched_current()->read_nonblock) {
+			spin_unlock_irqrestore(&pair->lock, fl);
+			return -EAGAIN;
 		}
 		/* Check for pending signals before blocking */
 		if (signal_check_pending()) {
@@ -262,7 +296,7 @@ try_acquire_ctty_locked(pty_pair_t *pair)
  * buf is a kernel buffer (kbuf from sys_read). Blocks via wait_event on
  * master_waiters until data available or slave closes.  Woken by
  * pty_slave_write_out / slave_close_fn (waitq_wake_all(master_waiters)).
- * Respects vfs_read_nonblock (O_NONBLOCK): returns -EAGAIN immediately.
+ * With O_NONBLOCK, returns -EAGAIN if the read would block.
  */
 static int
 master_read_fn(void *priv, void *buf, uint64_t off, uint64_t len)
@@ -305,6 +339,10 @@ master_read_fn(void *priv, void *buf, uint64_t off, uint64_t len)
 				((char *)buf)[n] = (char)ringbuf_pull(
 				    pair->output_buf, &pair->output_tail, PTY_BUF_SIZE);
 			spin_unlock_irqrestore(&pair->lock, fl);
+			/* An expanding newline may have been waiting for a
+			 * second free slot even if the ring wasn't full. */
+			if (avail >= PTY_BUF_SIZE - 2)
+				waitq_wake_all(&pair->slave_waiters);
 			return (master_close_fn(priv), (int)n);
 		}
 		/* Slave closed and buffer empty -- EOF */
@@ -312,9 +350,6 @@ master_read_fn(void *priv, void *buf, uint64_t off, uint64_t len)
 			spin_unlock_irqrestore(&pair->lock, fl);
 			return (master_close_fn(priv), 0);
 		}
-		/* O_NONBLOCK: return -EAGAIN instead of blocking.
-		 * Use per-task flag (safe under preemption) rather than
-		 * the global vfs_read_nonblock which can be clobbered. */
 		if (sched_current()->read_nonblock) {
 			spin_unlock_irqrestore(&pair->lock, fl);
 			return (master_close_fn(priv), -11); /* EAGAIN */
@@ -339,77 +374,53 @@ master_read_fn(void *priv, void *buf, uint64_t off, uint64_t len)
 	}
 }
 
-/*
- * master_write_fn -- push bytes into input_buf for the slave to read.
- * buf is a USER pointer -- must use copy_from_user.
- * Page-boundary clamping like console_write_fn.
- */
+/* write/writev hold a descriptor pin across waits and pass a checked
+ * kernel buffer. A signal character can be consumed even on a full ring. */
 static int
 master_write_fn(void *priv, const void *buf, uint64_t len)
 {
 	pty_pair_t *pair = (pty_pair_t *)priv;
-	char kbuf[256];
-	uint64_t n;
-	uint32_t i;
+	const char *bytes = buf;
+	uint32_t done = 0;
+	if (!len)
+		return 0;
 
-	if (!pair->slave_open)
-		return -5; /* EIO */
-
-	n = (len > 256) ? 256 : len;
-	/* Page-boundary clamp */
-	{
-		uint64_t page_off = (uint64_t)(uintptr_t)buf & 0xFFFULL;
-		uint64_t to_end   = 0x1000ULL - page_off;
-		if (n > to_end)
-			n = to_end;
-	}
-	copy_from_user(kbuf, buf, n);
-
-	/*
-	 * tty_receive_isig MUST be called WITHOUT pair->lock held: it calls
-	 * signal_send_pgrp, which takes sched_lock, and the canonical ordering
-	 * is sched_lock > (all others) (its own doc-comment also forbids
-	 * callers holding ring locks).  So ISIG runs unlocked; only the ring
-	 * push runs under pair->lock, and the wake is deferred until after the
-	 * lock is dropped (see pty_slave_write_out for the same producer
-	 * pattern / lost-wakeup rationale).
-	 *
-	 * Byte ordering is preserved: signal characters are consumed (never
-	 * buffered), so pre-filtering them out before taking the lock does not
-	 * reorder the bytes that actually reach the input ring.  Consumed
-	 * signal chars still count as written (matches prior semantics), and a
-	 * full ring still stops the count early.
-	 */
-	{
-		irqflags_t fl;
-
-		for (i = 0; i < (uint32_t)n; i++) {
-			/* Receive-time ISIG: ^C from the terminal emulator
-			 * signals the slave's foreground pgrp immediately, even
-			 * if the foreground process never reads the tty.
-			 * Consumed bytes are not buffered but still count as
-			 * written. */
-			if (tty_receive_isig(&pair->tty, kbuf[i]))
-				continue;
-			fl = spin_lock_irqsave(&pair->lock);
-			if (ringbuf_space(pair->input_head, pair->input_tail, PTY_BUF_SIZE) == 0) {
-				spin_unlock_irqrestore(&pair->lock, fl);
-				break; /* input_buf full; partial write */
-			}
-			ringbuf_push(pair->input_buf, &pair->input_head,
-			    (uint8_t)kbuf[i], PTY_BUF_SIZE);
-			spin_unlock_irqrestore(&pair->lock, fl);
+	irqflags_t fl = spin_lock_irqsave(&pair->lock);
+	while (done < len && pair->slave_open) {
+		/* ISIG takes tty_global_lock and can signal the foreground
+		 * group via sched_lock. Neither may nest under pair->lock. */
+		spin_unlock_irqrestore(&pair->lock, fl);
+		int consumed = tty_receive_isig(&pair->tty, bytes[done]);
+		fl = spin_lock_irqsave(&pair->lock);
+		if (consumed) {
+			done++;
+			continue;
 		}
-
-		/* Deposited data — wake the slave end (blocked slave reader via
-		 * wait_event AND sys_poll waiters; one unified waitq), AFTER the
-		 * lock is dropped (sched_lock > pair->lock).  The woken reader
-		 * re-validates the ring under pair->lock, so it observes the
-		 * freshly written bytes — no lost wakeup. */
-		if (i > 0)
-			waitq_wake_all(&pair->slave_waiters);
+		if (!pair->slave_open)
+			break;
+		if (ringbuf_full(pair->input_head, pair->input_tail, PTY_BUF_SIZE)) {
+			if (done)
+				break;
+			spin_unlock_irqrestore(&pair->lock, fl);
+			if (sched_current()->write_nonblock)
+				return -EAGAIN;
+			int rc;
+			wait_event_interruptible(&pair->master_waiters,
+			    !ringbuf_full(pair->input_head, pair->input_tail, PTY_BUF_SIZE)
+			    || !pair->slave_open, rc);
+			if (rc == BLOCK_EINTR)
+				return -EINTR;
+			fl = spin_lock_irqsave(&pair->lock);
+			continue;
+		}
+		ringbuf_push(pair->input_buf, &pair->input_head, (uint8_t)bytes[done], PTY_BUF_SIZE);
+		done++;
 	}
-	return (int)i;
+	spin_unlock_irqrestore(&pair->lock, fl);
+	if (!done)
+		return -EIO;
+	waitq_wake_all(&pair->slave_waiters);
+	return (int)done;
 }
 
 static void
@@ -503,31 +514,21 @@ slave_read_fn(void *priv, void *buf, uint64_t off, uint64_t len)
 	return r;
 }
 
-/*
- * slave_write_fn -- copies from user buffer, then delegates to tty_write
- * which handles OPOST/ONLCR output processing and calls pty_slave_write_out.
- * buf is a USER pointer.
- */
+/* The syscall has staged at most one page and pinned this endpoint. */
 static int
 slave_write_fn(void *priv, const void *buf, uint64_t len)
 {
 	pty_pair_t *pair = (pty_pair_t *)priv;
-	char kbuf[256];
-	uint64_t n;
-
-	if (!pair->master_open)
-		return -5; /* EIO */
-
-	n = (len > 256) ? 256 : len;
-	/* Page-boundary clamp */
-	{
-		uint64_t page_off = (uint64_t)(uintptr_t)buf & 0xFFFULL;
-		uint64_t to_end   = 0x1000ULL - page_off;
-		if (n > to_end)
-			n = to_end;
-	}
-	copy_from_user(kbuf, buf, n);
-	return tty_write(&pair->tty, kbuf, (uint32_t)n);
+	if (!len)
+		return 0;
+	/* Check hangup before tty_write can send SIGTTOU. The output
+	 * callback rechecks under this lock before pushing any bytes. */
+	irqflags_t fl = spin_lock_irqsave(&pair->lock);
+	int open = pair->master_open;
+	spin_unlock_irqrestore(&pair->lock, fl);
+	if (!open)
+		return -EIO;
+	return tty_write(&pair->tty, buf, (uint32_t)len);
 }
 
 static void
@@ -616,6 +617,8 @@ ptmx_open(int flags, vfs_file_t *out)
 	tty_init_defaults(&pair->tty);
 	pair->tty.write_out = pty_slave_write_out;
 	pair->tty.read_raw  = pty_slave_read_raw;
+	pair->tty.flush_input = pty_slave_flush_input;
+	pair->tty.input_space = pty_slave_input_space;
 	pair->tty.ctx       = pair;
 
 	/* POSIX: opening the PTY *master* never acquires a controlling

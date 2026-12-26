@@ -1,16 +1,17 @@
 /* ps2_mouse.c — PS/2 auxiliary port mouse driver
  *
  * Initializes the i8042 auxiliary (mouse) port and handles IRQ12.
- * Parses standard 3-byte PS/2 mouse packets and injects events
- * into the shared mouse ring buffer via mouse_inject().
+ * Parses standard 3-byte and IntelliMouse 4-byte PS/2 packets and
+ * injects events into the shared mouse ring via mouse_inject_scroll().
  *
- * PS/2 mouse packet format (3 bytes):
+ * PS/2 mouse packet format:
  *   Byte 0: [YO XO YS XS 1 MB RB LB]
  *     bits 0-2: left/right/middle buttons
  *     bits 4-5: X/Y sign bits
  *     bits 6-7: X/Y overflow (discard packet if set)
  *   Byte 1: X movement (unsigned, sign in byte 0 bit 4)
  *   Byte 2: Y movement (unsigned, sign in byte 0 bit 5)
+ *   Byte 3 (IntelliMouse only): signed wheel movement, positive down
  *
  * Y axis: PS/2 convention is positive = up, but Aegis (and USB HID)
  * uses positive = down. We negate Y before injecting.
@@ -201,15 +202,9 @@ ps2_mouse_handler(void)
         dy = dy - 256;
     dy = -dy;  /* invert for screen coordinates */
 
-    /* Z (wheel) delta: byte 3 low nibble, 4-bit two's complement
-     * (IntelliMouse). PS/2 reports +1 per notch scrolled DOWN, so negate
-     * to match "positive = up". Only present in 4-byte mode. */
-    int16_t scroll = 0;
-    if (s_packet_len == 4) {
-        int8_t z = (int8_t)(s_packet[3] & 0x0F);
-        if (z & 0x08) z |= (int8_t)0xF0;  /* sign-extend 4-bit */
-        scroll = (int16_t)(-z);
-    }
+    /* ID 3 uses the full signed byte. Only Explorer (ID 4) packs the
+     * wheel into a nibble. Negate after promotion for positive = up. */
+    int16_t scroll = s_packet_len == 4 ? -(int8_t)s_packet[3] : 0;
 
     mouse_inject_scroll(buttons, dx, dy, scroll);
 }

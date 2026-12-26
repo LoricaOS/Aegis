@@ -10,6 +10,60 @@
 #include "kva.h"
 #include "arch.h"   /* arch_get_cycles()/arch_tsc_hz() — perfbench timing */
 
+/* On journal abort even clean entries may have come from the overlay. */
+void ext2_cache_reset(ext2_volume_t *v)
+{
+    __builtin_memset(v->cache, 0, sizeof(v->cache));
+    if (v->clean) __builtin_memset(v->clean->tags, 0, sizeof(v->clean->tags));
+}
+
+/* On a miss, return the oldest slot in this set. Block zero is never a
+ * valid file or metadata block. The caller holds the volume lock. */
+static unsigned clean_slot(ext2_clean_cache_t *c, uint32_t blk)
+{
+    unsigned first = (blk % EXT2_CLEAN_SETS) * EXT2_CLEAN_WAYS;
+    unsigned oldest = first;
+    for (unsigned i = first; i < first + EXT2_CLEAN_WAYS; i++) {
+        if (c->tags[i].block == blk) return i;
+        if (c->tags[i].age < c->tags[oldest].age) oldest = i;
+    }
+    return oldest;
+}
+
+static void clean_save(ext2_volume_t *v, uint32_t blk, const uint8_t *data)
+{
+    ext2_clean_cache_t *c = v->clean;
+    unsigned i = clean_slot(c, blk);
+    __builtin_memcpy(c->data[i], data, v->block_size);
+    c->tags[i].block = blk;
+    c->tags[i].age = ++v->age;
+}
+
+/* ext2_volume_read has already excluded every resident write-back block.
+ * Preserve the single batched device command on a cold or mixed run. */
+int ext2_read_run(ext2_volume_t *v, uint32_t first, uint32_t count, uint8_t *out)
+{
+    ext2_clean_cache_t *c = v->clean;
+    uint32_t bs = v->block_size, spb = bs / 512;
+    if (c) {
+        uint32_t k;
+        for (k = 0; k < count; k++) {
+            unsigned i = clean_slot(c, first + k);
+            if (c->tags[i].block != first + k) break;
+            c->tags[i].age = ++v->age;
+            __builtin_memcpy(out + k * bs, c->data[i], bs);
+        }
+        if (k == count) return 0;
+    }
+    v->reads++;
+    if (v->dev->read(v->dev, (uint64_t)first * spb, count * spb, out))
+        return -EIO;
+    if (c)
+        for (uint32_t k = 0; k < count; k++)
+            clean_save(v, first + k, out + k * bs);
+    return 0;
+}
+
 /* cache_find — return slot index of block_num, or -1 if not cached */
 static int volume_find(const ext2_volume_t *v, uint32_t block_num)
 {
@@ -99,8 +153,24 @@ static uint8_t *cache_slot(ext2_volume_t *v, uint32_t block_num, int fresh)
     if (idx < 0) {
         idx = volume_evict(v);
         if (idx < 0) return (uint8_t *)0;
+        /* A block belongs to at most one cache. Move the clean victim out
+         * only after successful writeback. Remove the incoming block from
+         * the clean cache before exposing a writable pointer, including
+         * fresh allocations that reuse a previous owner's disk block. */
+        int hit = 0;
+        if (v->clean) {
+            cache_slot_t *slot = &v->cache[idx];
+            if (slot->age) clean_save(v, slot->block_num, slot->data);
+            unsigned i = clean_slot(v->clean, block_num);
+            if (v->clean->tags[i].block == block_num) {
+                if (!fresh) __builtin_memcpy(slot->data, v->clean->data[i], v->block_size);
+                v->clean->tags[i].block = 0;
+                v->clean->tags[i].age = 0;
+                hit = 1;
+            }
+        }
         v->cache[idx].block_num = block_num;
-        if (!fresh) {
+        if (!fresh && !hit) {
             uint64_t lba = (uint64_t)block_num * (v->block_size / 512);
             v->reads++;
             if (v->dev->read(v->dev, lba, v->block_size / 512, v->cache[idx].data) != 0) {

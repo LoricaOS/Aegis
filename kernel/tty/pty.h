@@ -31,17 +31,9 @@ typedef struct {
     uint8_t  in_use;
     uint8_t  index;                       /* 0-15 */
     spinlock_t lock;                      /* per-pair lock for SMP safety */
-    /* Wake queues for ALL waiters on each end — blocking reads (via
-     * wait_event) AND sys_poll / sys_epoll_wait.  One mechanism, not two
-     * (the old single-slot master_waiting/slave_waiting task pointers were
-     * removed: each could remember only ONE blocked task, so two readers on
-     * the same end lost a wakeup; waitq_wake_all wakes them all).
-     * master_waiters: wake when slave→master direction has bytes or the
-     *   slave closes (the shell wrote to its stdout/stderr / exited — a
-     *   blocked master reader or Lumen's terminal window can now read / EOF).
-     * slave_waiters:  wake when master→slave direction has bytes or the
-     *   master closes (Lumen forwarded a keystroke / hung up — the shell can
-     *   now read it / sees EIO). */
+    /* Each endpoint shares one queue for blocking reads, writes and poll.
+     * Wake the peer when depositing data or freeing space, and both queues
+     * on hangup. Writers waiting to expand a newline need two free bytes. */
     waitq_t  master_waiters;
     waitq_t  slave_waiters;
 } pty_pair_t;

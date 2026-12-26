@@ -75,40 +75,41 @@ static uint8_t *s_filebuf[AEGIS_MAX_CPUS];
  * On OOM, returns the current break unchanged (Linux-compatible).
  * No capability gate — process expands its own address space only.
  *
- * arg1 is page-aligned upward before processing. proc->brk is always
- * page-aligned. musl's malloc passes exact byte offsets and expects the
- * kernel to return the actual (rounded-up) new break — this is correct.
+ * The break is rounded up to a page boundary before processing.
  */
 static uint64_t
 sys_brk_impl(uint64_t arg1)
 {
     aegis_process_t *proc = current_proc();
+    /* op_lock serializes this shared break with other CLONE_VM callers.
+     * A private copy can turn a sibling's next grow into a heap shrink. */
+    const uint64_t old_brk = vma_brk(proc);
 
     if (arg1 == 0)
-        return proc->brk;  /* query */
+        return old_brk;  /* query */
 
     /* Clamp to user address space */
     if (arg1 >= 0x800000000000ULL)        /* match sys_mmap — audit L5 */
-        return proc->brk;
+        return old_brk;
 
     /* M2: reject shrink below the initial ELF brk — prevents freeing
      * ELF segment pages via brk manipulation. */
     if (arg1 < proc->brk_base)
-        return proc->brk;
+        return old_brk;
 
-    /* Page-align upward so proc->brk is always page-aligned */
+    /* Page-align upward so the break is always page-aligned */
     arg1 = (arg1 + 4095UL) & ~4095UL;
 
     /* Same unpreemptible-walk ceiling as munmap/mprotect (see
      * MM_MAX_RANGE_PAGES): brk's grow path loops [brk, arg1) twice, once to
      * pre-scan for collisions and once to map. brk reports failure by returning
      * the UNCHANGED break rather than an errno. */
-    if (arg1 > proc->brk &&
-        (arg1 - proc->brk) / 4096UL > MM_MAX_RANGE_PAGES)
-        return proc->brk;
+    if (arg1 > old_brk &&
+        (arg1 - old_brk) / 4096UL > MM_MAX_RANGE_PAGES)
+        return old_brk;
 
-    if (arg1 > proc->brk) {
-        /* Grow: map pages [proc->brk, arg1) into this process's PML4.
+    if (arg1 > old_brk) {
+        /* Grow: map pages [old_brk, arg1) into this process's PML4.
          * Zero each page before mapping — Linux brk/sbrk guarantee that
          * new heap pages are zeroed.  musl's malloc reads free-list headers
          * from fresh pages without initialising them first; stale PMM data
@@ -131,10 +132,10 @@ sys_brk_impl(uint64_t arg1)
          * Mirror sys_mmap's allocator pre-scan, which checks both. The scan range
          * [brk, arg1) is disjoint from the heap's own VMA [base, brk), so this
          * never false-positives on the heap itself. */
-        for (va = proc->brk; va < arg1; va += 4096UL) {
+        for (va = old_brk; va < arg1; va += 4096UL) {
             if (vmm_phys_of_user_raw(proc->pml4_phys, va) != 0 ||
                 vma_find(proc, va) != (vma_entry_t *)0)
-                return proc->brk;  /* range collides — leave brk unchanged */
+                return old_brk;  /* range collides — leave brk unchanged */
         }
 
         /* ...and then RESERVE the range atomically before mapping it. The
@@ -148,18 +149,18 @@ sys_brk_impl(uint64_t arg1)
          * into the existing heap VMA (which ends exactly at brk), so this also
          * IS the heap-VMA bookkeeping the grow path used to redo by hand
          * afterwards. */
-        if (vma_insert(proc, proc->brk, arg1 - proc->brk,
+        if (vma_insert(proc, old_brk, arg1 - old_brk,
                        0x01 | 0x02, VMA_HEAP) != 0)
-            return proc->brk;  /* raced, or table full — grow refused */
+            return old_brk;  /* raced, or table full — grow refused */
 
-        for (va = proc->brk; va < arg1; va += 4096UL) {
+        for (va = old_brk; va < arg1; va += 4096UL) {
             uint64_t phys = pmm_alloc_page();
             if (!phys) {
                 /* OOM: unwind every page mapped THIS call so we neither leak
                  * frames nor leave half-mapped pages that would panic the
-                 * next grow. proc->brk stays at the old value. */
+                 * next grow. The shared break stays unchanged. */
                 uint64_t v2;
-                for (v2 = proc->brk; v2 < va; v2 += 4096UL) {
+                for (v2 = old_brk; v2 < va; v2 += 4096UL) {
                     uint64_t p = vmm_phys_of_user_raw(proc->pml4_phys, v2);
                     if (p) {
                         vmm_unmap_user_page(proc->pml4_phys, v2);
@@ -168,15 +169,15 @@ sys_brk_impl(uint64_t arg1)
                 }
                 /* Give back the reservation taken above, or the heap VMA would
                  * keep claiming a range brk no longer covers. */
-                (void)vma_remove(proc, proc->brk, arg1 - proc->brk);
-                return proc->brk;  /* OOM — return current brk unchanged */
+                (void)vma_remove(proc, old_brk, arg1 - old_brk);
+                return old_brk;  /* OOM — return current brk unchanged */
             }
             vmm_zero_page(phys);
             vmm_map_user_page(proc->pml4_phys, va, phys,
                               VMM_FLAG_PRESENT | VMM_FLAG_USER |
                               VMM_FLAG_WRITABLE);
         }
-        proc->brk = arg1;
+        vma_set_brk(proc, arg1);
 
         /* No heap-VMA fixup here any more: the vma_insert reservation above
          * already extended (or created) the heap VMA to cover exactly
@@ -186,12 +187,12 @@ sys_brk_impl(uint64_t arg1)
          * overlapping entries are precisely what breaks vma_find's binary
          * search and the teardown path. VMA_HEAP is only ever created here,
          * always with prot 0x03, so the reservation always merges. */
-    } else if (arg1 < proc->brk) {
+    } else if (arg1 < old_brk) {
         /* Update the VMA under its leaf lock before releasing any frames. */
-        if (vma_remove(proc, arg1, proc->brk - arg1) != 0)
-            return proc->brk;
+        if (vma_remove(proc, arg1, old_brk - arg1) != 0)
+            return old_brk;
         uint64_t va;
-        for (va = arg1; va < proc->brk; va += 4096UL) {
+        for (va = arg1; va < old_brk; va += 4096UL) {
             uint64_t phys = vmm_phys_of_user_raw(proc->pml4_phys, va);
             if (phys) {
                 uint64_t pte = vmm_pte_of_user_raw(proc->pml4_phys, va);
@@ -199,12 +200,9 @@ sys_brk_impl(uint64_t arg1)
                 if (!(pte & VMM_FLAG_SHARED)) pmm_free_page(phys);
             }
         }
-        proc->brk = arg1;
-
-
+        vma_set_brk(proc, arg1);
     }
-
-    return proc->brk;
+    return arg1;
 }
 
 uint64_t
@@ -380,7 +378,7 @@ sys_mmap_impl(uint64_t arg1, uint64_t arg2, uint64_t arg3,
                      : (is_shared && file_backed)
                        ? ((backing->flags & VFS_O_ACCMODE) == VFS_O_RDWR
                           ? VMA_SHARED : VMA_SHARED_RO)
-                       : VMA_MMAP;
+                       : file_backed ? VMA_FILE_COPY : VMA_MMAP;
 
     int is_fixed = (flags & MAP_FIXED) && addr != 0;
     uint64_t base;
@@ -903,6 +901,61 @@ mm_populate_fault(aegis_process_t *proc, uint64_t va)
     return r;
 }
 
+/* No memory can be locked yet. Unlocking an existing range is idempotent,
+ * including unaligned byte ranges used by libc during process startup. */
+uint64_t
+sys_munlock(uint64_t addr, uint64_t len)
+{
+    if (addr > USER_ADDR_MAX || len > USER_ADDR_MAX + 1ULL - addr)
+        return SYS_ERR(EINVAL);
+    return vma_range_covered(current_proc(), addr, len) ? 0 : SYS_ERR(ENOMEM);
+}
+
+/* The access-pattern hints need no policy change on Aegis. DONTNEED and
+ * FREE have observable effects. Drop private anonymous pages, keeping the
+ * VMA and its protections so the next fault supplies a fresh zero page.
+ * FREE allows immediate reclamation. */
+uint64_t
+sys_madvise(uint64_t addr, uint64_t len, uint64_t advice)
+{
+    enum { MADV_WILLNEED = 3, MADV_DONTNEED = 4, MADV_FREE = 8 };
+    if ((addr & 4095) || addr > USER_ADDR_MAX || len > USER_ADDR_MAX + 1ULL - addr)
+        return SYS_ERR(EINVAL);
+    aegis_process_t *proc = current_proc();
+    if (advice <= MADV_WILLNEED)
+        return vma_range_covered(proc, addr, len) ? 0 : SYS_ERR(ENOMEM);
+    if (advice != MADV_DONTNEED && advice != MADV_FREE)
+        return SYS_ERR(EINVAL);
+    if (len > MM_MAX_RANGE_PAGES * 4096UL)
+        return SYS_ERR(EINVAL);
+
+    irqflags_t fl = vma_op_lock(proc);
+    uint64_t end = addr + len, rc = 0;
+    /* Preflight every VMA before discarding anything. Eager file copies
+     * cannot be reloaded, and shared pages must retain their backing. */
+    for (uint64_t va = addr; va < end; ) {
+        vma_entry_t v;
+        if (!vma_find_copy(proc, va, &v)) {
+            rc = SYS_ERR(ENOMEM);
+            goto out;
+        }
+        if (v.type != VMA_MMAP) {
+            rc = SYS_ERR(EOPNOTSUPP);
+            goto out;
+        }
+        va = v.base + v.len;
+    }
+    for (uint64_t va = addr; va < end; va += 4096UL) {
+        uint64_t phys = vmm_phys_of_user_raw(proc->pml4_phys, va);
+        if (!phys) continue;
+        vmm_unmap_user_page(proc->pml4_phys, va);
+        pmm_free_page(phys);  /* Drop only our reference, including after fork. */
+    }
+out:
+    vma_op_unlock(proc, fl);
+    return rc;
+}
+
 /*
  * sys_munmap — syscall 11
  *
@@ -1246,35 +1299,25 @@ sys_mprotect(uint64_t addr, uint64_t len, uint64_t prot)
 
 uint64_t sys_memfd_create(uint64_t name_ptr, uint64_t flags)
 {
-    (void)flags;
     aegis_process_t *proc = current_proc();
     if (cap_check(proc->caps, CAP_TABLE_SIZE, CAP_KIND_IPC, CAP_RIGHTS_READ) != 0)
         return SYS_ERR(ENOCAP);
 
-    char name[32] = {0};
-    if (name_ptr) {
-        for (int i = 0; i < 31; i++) {
-            /* Validate EACH byte before reading it: the name may straddle a
-             * page boundary and walk into an unmapped/non-canonical page.
-             * There is no fault fixup table, so an unchecked copy_from_user
-             * would fault the kernel. Mirror the per-byte pattern used in
-             * sys_open's path copy. Stop at NUL; leave name[] zero-filled. */
-            if (!user_ptr_valid(name_ptr + (uint64_t)i, 1))
-                break;
-            uint8_t c;
-            copy_from_user(&c, (const void *)(uintptr_t)(name_ptr + (uint64_t)i), 1);
-            if (!c) break;
-            name[i] = (char)c;
-        }
+    enum { MFD_CLOEXEC = 1 };
+    if (flags & ~(uint64_t)MFD_CLOEXEC) return SYS_ERR(EINVAL);
+    char name[sizeof(((memfd_t *)0)->name)];
+    for (unsigned i = 0; ; i++) {
+        if (i == sizeof(name)) return SYS_ERR(ENAMETOOLONG);
+        COPY_FROM_USER(&name[i], name_ptr + i);
+        if (!name[i]) break;
     }
 
     int mid = memfd_alloc(name);
     if (mid < 0) return SYS_ERR(EMFILE);
 
-    int fd = memfd_open_fd((uint32_t)mid, proc);
+    int fd = memfd_open_fd((uint32_t)mid, proc, flags & MFD_CLOEXEC);
     if (fd < 0) {
-        memfd_t *mf = memfd_get((uint32_t)mid);
-        if (mf) { refcount_init(&mf->refcount, 0); mf->in_use = 0; }
+        g_memfd_ops.close((void *)(uintptr_t)mid);
         return SYS_ERR(EMFILE);
     }
     return (uint64_t)fd;

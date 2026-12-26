@@ -491,6 +491,9 @@ static int ext2_load_groups(ext2_volume_t *v, uint32_t reserved)
 
 void ext2_volume_drop(ext2_volume_t *v)
 {
+    if (v->clean) kva_free_pages(v->clean, EXT2_CLEAN_PAGES);
+    v->clean = 0;
+    if (v->workspace) ext4_workspace_drop(v);
     if (v->pages) kva_free_pages(v->descs, v->pages);
     v->pages = 0;
     v->descs = &v->first;
@@ -581,6 +584,7 @@ int ext_load_data(ext2_volume_t *v, blkdev_t *dev, unsigned version, int writabl
     __builtin_memset(v->block_hint, 0, 2 * sizeof(uint16_t) * v->groups);
     v->reserved_gdt = ext_u16(sb_buf+206);
     int rc = ext2_load_groups(v, v->reserved_gdt);
+    if (!rc && v->extents && writable) rc = ext4_workspace_init(v);
     if (rc) ext2_volume_drop(v);
     return rc;
 }
@@ -596,7 +600,7 @@ int ext_reload(ext2_volume_t *v)
     v->sb.s_free_inodes_count=ext_u32(b+16);
     v->sb.s_feature_incompat=ext_u32(b+96);
     v->orphan=ext_u32(b+232);
-    __builtin_memset(v->cache,0,sizeof(v->cache));
+    ext2_cache_reset(v);
     __builtin_memset(v->gdt_dirty,0,sizeof(v->gdt_dirty));
     v->write_error=0;
     return ext2_load_groups(v,v->reserved_gdt);
@@ -657,6 +661,14 @@ int ext2_mount(const char *devname)
     if (rc) {
         blkdev_release(dev);
         return -1;
+    }
+    /* Installed roots run many dynamically linked programs from the same
+     * disk. Allocate once before publication, outside the IRQ-off lock.
+     * Allocation failure leaves the ordinary direct-read path intact. */
+    if (dev->system && s_block_size == 4096) {
+        ext2_root.clean = kva_alloc_pages(EXT2_CLEAN_PAGES);
+        if (ext2_root.clean)
+            __builtin_memset(ext2_root.clean->tags, 0, sizeof(ext2_root.clean->tags));
     }
     irqflags_t fl = ext2_lock_acquire();
     int ret = -1;
@@ -1039,10 +1051,7 @@ int ext2_volume_read(ext2_volume_t *v, uint32_t ino, const ext2_inode_t *inode, 
                     break;
                 run++;
             }
-            uint32_t spb = bs / 512;
-            v->reads++;
-            if (v->dev->read(v->dev, (uint64_t)blk * spb, run * spb,
-                             out + bytes_read) != 0) {
+            if (ext2_read_run(v, blk, run, out + bytes_read) != 0) {
                 return bytes_read ? (int)bytes_read : -EIO;
             }
             bytes_read += run * bs;

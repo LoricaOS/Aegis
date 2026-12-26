@@ -7,68 +7,9 @@
 #include "stackshot.h" /* print_backtrace_from — double-free sentinel */
 #include <stdint.h>
 #include <stddef.h>
-/* Note: -nostdinc blocks string.h even from GCC freestanding headers.
- * Use a simple loop instead of memset for bitmap initialization.
- * printk has no format support; use local helpers to build strings. */
 
-/* --------------------------------------------------------------------------
- * String formatting helpers (no libc available)
- * -------------------------------------------------------------------------- */
-
-/* Write decimal representation of v into buf (must be at least 21 bytes).
- * Returns pointer past the last character written (not NUL-terminated). */
-static char *u64_to_dec(char *buf, uint64_t v)
-{
-    char tmp[20];
-    int  n = 0;
-    if (v == 0) {
-        *buf++ = '0';
-        return buf;
-    }
-    while (v > 0) {
-        tmp[n++] = (char)('0' + (int)(v % 10));
-        v /= 10;
-    }
-    /* tmp holds digits in reverse order */
-    for (int i = n - 1; i >= 0; i--)
-        *buf++ = tmp[i];
-    return buf;
-}
-
-/* Append a NUL-terminated literal string src into dst; return ptr past end. */
-static char *append_str(char *dst, const char *src)
-{
-    while (*src)
-        *dst++ = *src++;
-    return dst;
-}
-
-/* --------------------------------------------------------------------------
- * Allocation bitmap — dynamically sized, NO fixed RAM cap
- *
- * 1 bit per 4 KB page, 0 = free / 1 = allocated. The bitmap is sized to the
- * machine's actual RAM, so there is no hard ceiling (it scales like Linux's:
- * a 32 MB bitmap covers 1 TB, 64 MB covers 2 TB, etc.).
- *
- * Bootstrap problem: the PMM needs memory to hold the bitmap, but the bitmap
- * is how the PMM tracks free memory. We solve it in two phases:
- *
- *   1. pmm_init() uses a small STATIC bootstrap bitmap covering the first 4 GB
- *      (PMM_BOOT_PAGES → 128 KB of BSS). That is enough to bring up the VMM and
- *      KVA allocator, whose early allocations all live in low RAM. On a machine
- *      with <= 4 GB this is the whole story.
- *
- *   2. pmm_init_late() — called after kva_init() — allocates the FULL,
- *      RAM-sized bitmap from KVA (higher-half, not the 8 MB kernel-image
- *      window, so it has no size limit), copies the bootstrap state into its
- *      low portion (preserving every allocation made so far, including the
- *      bitmap's own backing pages), frees the high RAM, and switches over.
- *
- * The active bitmap is reached through s_bitmap (a pointer), so all the code
- * below is oblivious to which phase is current. The dense per-frame refcount
- * array (below) mirrors this: absent during early boot, allocated full-size
- * from KVA in pmm_init_late.
- * -------------------------------------------------------------------------- */
+/* One bit per page, 0 = free. The static bitmap covers early allocations
+ * until KVA can supply a bitmap for the entire physical address range. */
 #ifdef CONFIG_PMM_BOOT_GB
 #define PMM_BOOT_GB     ((uint64_t)CONFIG_PMM_BOOT_GB)
 #else
@@ -81,8 +22,6 @@ static char *append_str(char *dst, const char *src)
  * to trust (see pmm_alloc_page_low / kva_alloc_pages_low). */
 #define PMM_LOW_PAGES   (4ULL * 1024 * 1024 * 1024 / PAGE_SIZE)
 
-/* Static bootstrap bitmap: covers the first 4 GB (128 KB). Used until
- * pmm_init_late() swaps in the full RAM-sized bitmap. */
 static uint8_t pmm_boot_bitmap[PMM_BOOT_PAGES / 8];
 
 /* The active bitmap and its page capacity. Start on the bootstrap bitmap. */
@@ -127,11 +66,13 @@ static uint64_t s_bitmap_pages = PMM_BOOT_PAGES;
 static uint16_t *s_refcount;         /* dense per-frame count; 0 = implicit 1  */
 static uint64_t  s_refcount_pages;   /* number of slots (= full RAM extent)    */
 
-static uint64_t s_total_usable_bytes;   /* raw usable RAM from the memory map */
 /* Pages the PMM actually manages: usable RAM within the bitmap's coverage.
  * MemTotal reports this (not raw physical), so RAM beyond the bitmap isn't
  * counted as bogus "used" in /proc/meminfo. */
 static uint64_t s_managed_pages;
+/* Count clear bits as the bitmap changes under pmm_lock. sysinfo and
+ * /proc/meminfo must not scan all of RAM with interrupts disabled. */
+static uint64_t s_free_pages;
 /* Highest page index in usable RAM (+1) from the memory map — the FULL extent,
  * independent of the current bitmap. pmm_init_late() sizes the full bitmap to
  * this. */
@@ -190,6 +131,16 @@ static uint64_t sat_add(uint64_t a, uint64_t b)
     return (a > UINT64_MAX - b) ? UINT64_MAX : a + b;
 }
 
+/* Both boot passes start their range fully reserved. Count a page only
+ * on its first transition to usable, even if memory-map entries overlap. */
+static unsigned pmm_mark_usable(uint8_t *bitmap, uint64_t page)
+{
+    uint8_t mask = (uint8_t)(1U << (page % 8));
+    unsigned added = (bitmap[page / 8] & mask) != 0;
+    bitmap[page / 8] &= (uint8_t)~mask;
+    return added;
+}
+
 static void pmm_free_region(uint64_t base, uint64_t len)
 {
     if (len == 0)
@@ -211,7 +162,7 @@ static void pmm_free_region(uint64_t base, uint64_t len)
          * 4 KiB of it. */
         if (idx >= s_bitmap_pages)
             break;
-        s_bitmap[idx / 8] &= (uint8_t)~(1U << (idx % 8));
+        s_managed_pages += pmm_mark_usable(s_bitmap, idx);
     }
 }
 
@@ -245,12 +196,15 @@ void pmm_reserve_region(uint64_t base, uint64_t len)
     uint64_t start = base & ~(PAGE_SIZE - 1);
     uint64_t end   = sat_add(sat_add(base, len), PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
 
-    for (uint64_t addr = start; addr < end; addr += PAGE_SIZE) {
-        uint64_t idx = addr / PAGE_SIZE;
-        if (idx >= s_bitmap_pages)
-            break;                      /* ascending; nothing above is tracked */
-        s_bitmap[idx / 8] |= (uint8_t)(1U << (idx % 8));
+    irqflags_t fl = spin_lock_irqsave(&pmm_lock);
+    for (uint64_t idx = start / PAGE_SIZE; idx < end / PAGE_SIZE && idx < s_bitmap_pages; idx++) {
+        uint8_t bit = (uint8_t)(1U << (idx % 8));
+        if (!(s_bitmap[idx / 8] & bit)) {
+            s_bitmap[idx / 8] |= bit;
+            s_free_pages--;
+        }
     }
+    spin_unlock_irqrestore(&pmm_lock, fl);
 }
 
 /* --------------------------------------------------------------------------
@@ -277,10 +231,10 @@ void pmm_init(void)
      * sharing occurs before init. */
 
     /* Step 1: start with everything reserved (safe default) */
-    for (uint64_t i = 0; i < s_bitmap_pages / 8; i++)
-        s_bitmap[i] = 0xFF;
+    __builtin_memset(s_bitmap, 0xff, s_bitmap_pages / 8);
 
     /* Step 2: mark usable RAM as free */
+    s_managed_pages = 0;
     uint32_t                  nregions = arch_mm_region_count();
     const aegis_mem_region_t *regions  = arch_mm_get_regions();
 
@@ -307,16 +261,14 @@ void pmm_init(void)
         if (end_pg > ram_max_page) ram_max_page = end_pg;
     }
 
-    s_total_usable_bytes = total_bytes;
     s_ram_max_pages      = ram_max_page;
-    /* Bootstrap phase: only the first PMM_BOOT_PAGES are bitmap-tracked.
-     * pmm_init_late() raises this to the full extent. */
+    /* This scan bound includes physical address holes. Only pages marked
+     * usable above contribute to MemTotal and sysinfo. */
     s_scan_max_pages     = (ram_max_page < s_bitmap_pages)
                            ? ram_max_page : s_bitmap_pages;
-    /* MemTotal during bootstrap reflects what's tracked so far; recomputed
-     * to the full usable total in pmm_init_late(). */
-    s_managed_pages      = s_scan_max_pages;
     s_alloc_hint_byte    = 0;
+
+    s_free_pages = s_managed_pages;
 
     /* Step 3: re-reserve arch platform ranges (first 1MB on x86) */
     uint32_t                  nreserved = arch_mm_reserved_region_count();
@@ -361,43 +313,15 @@ void pmm_init(void)
 
     /* Step 5: report. Bootstrap phase — the full bitmap (and final managed
      * total) is reported by pmm_init_late(). */
-    uint64_t mb = s_total_usable_bytes / (1024 * 1024);
-    {
-        char    buf[160];
-        char   *p = buf;
-        p = append_str(p, "[PMM] OK: ");
-        p = u64_to_dec(p, mb);
-        p = append_str(p, "MB usable across ");
-        p = u64_to_dec(p, (uint64_t)nregions);
-        p = append_str(p, " regions\n");
-        *p = '\0';
-        printk("%s", buf);
-    }
+    printk("[PMM] OK: %luMB usable across %u regions\n",
+           (unsigned long)(total_bytes / (1024 * 1024)), nregions);
 }
 
-/* --------------------------------------------------------------------------
- * pmm_init_late — replace the 4 GB bootstrap bitmap with a full RAM-sized one.
- *
- * Called once, after kva_init(), before pmm_set_alloc_high_pref(1) and before
- * any allocation needs high RAM. On a machine with <= 4 GB this is a no-op.
- * Otherwise it allocates the full bitmap from KVA (higher-half — not the 8 MB
- * kernel-image window, so there is NO size cap), migrates the bootstrap state
- * into its low portion (preserving every allocation made so far, including the
- * new bitmap's own backing pages, which were just allocated from low RAM and
- * are marked used in the bootstrap bitmap), frees the high RAM, and switches.
- * -------------------------------------------------------------------------- */
+/* Run once after kva_init(), before enabling high-memory allocations. */
 void pmm_init_late(void)
 {
-    /* Allocate the dense per-frame refcount array first — it is needed on EVERY
-     * machine (the bitmap swap below only runs on >4 GB boxes), sized to the
-     * full usable-RAM extent so every frame the allocator can hand out has a
-     * slot. 2 bytes/page from KVA (higher-half, no image-window cap); the
-     * backing frames are marked used in the currently-active bitmap, so on a
-     * >4 GB box the copy below carries that "used" state into the full bitmap.
-     * Must run before userland: COW/fork/memfd sharing has no other refcount
-     * store, so a NULL array at that point would be a use-after-free waiting to
-     * happen. This is a one-time, boot-only allocation that cannot be triggered
-     * by userspace, so failing closed with a panic here is not a DoS surface. */
+    /* Every machine needs refcounts before fork or shared mappings. KVA
+     * uses boot pages here. If the bitmap grows, it inherits those allocations. */
     if (!s_refcount && s_ram_max_pages > 0) {
         uint64_t slots    = s_ram_max_pages;
         uint64_t rc_bytes = slots * sizeof(uint16_t);
@@ -405,12 +329,7 @@ void pmm_init_late(void)
         uint16_t *rc = (uint16_t *)kva_alloc_pages(rc_need);
         if (!rc)
             panic_halt("[PMM] FAIL: per-frame refcount array alloc failed");
-        /* Zero the whole allocation: every frame starts at implicit refcount 1
-         * (0 == single owner). Word-wise; the tail beyond rc_bytes is padding. */
-        uint64_t *z      = (uint64_t *)rc;
-        uint64_t  zwords = (rc_need * PAGE_SIZE) / 8;
-        for (uint64_t i = 0; i < zwords; i++)
-            z[i] = 0;
+        __builtin_memset(rc, 0, rc_need * PAGE_SIZE);
 
         irqflags_t fl = spin_lock_irqsave(&pmm_lock);
         s_refcount       = rc;
@@ -419,7 +338,7 @@ void pmm_init_late(void)
     }
 
     if (s_ram_max_pages <= s_bitmap_pages)
-        return;   /* <= 4 GB: bootstrap bitmap already covers all RAM */
+        return;   /* bootstrap bitmap already covers all RAM */
 
     uint64_t full_pages = s_ram_max_pages;
     uint64_t full_bytes = (full_pages + 7) / 8;
@@ -431,7 +350,8 @@ void pmm_init_late(void)
      * bitmap. No 8 MB-image limit applies here. */
     uint8_t *big = (uint8_t *)kva_alloc_pages(need_pages);
     if (!big) {
-        printk("[PMM] WARN: late bitmap alloc failed; staying at 4GB\n");
+        printk("[PMM] WARN: late bitmap alloc failed; staying at %luGB\n",
+               (unsigned long)PMM_BOOT_GB);
         return;
     }
 
@@ -439,14 +359,11 @@ void pmm_init_late(void)
 
     irqflags_t fl = spin_lock_irqsave(&pmm_lock);
 
-    /* Low 4 GB: exact copy of the bootstrap state (all current allocations). */
-    for (uint64_t i = 0; i < boot_bytes; i++)
-        big[i] = s_bitmap[i];
-    /* High range: start fully reserved... */
-    for (uint64_t i = boot_bytes; i < full_bytes; i++)
-        big[i] = 0xFF;
+    /* Preserve existing allocations. Start the new range reserved. */
+    __builtin_memcpy(big, s_bitmap, boot_bytes);
+    __builtin_memset(big + boot_bytes, 0xff, full_bytes - boot_bytes);
 
-    /* ...then free usable RAM in the high range only (never re-touch the low
+    /* Free usable RAM in the high range only (never re-touch the low
      * range — it already reflects live allocations). */
     uint32_t                  nregions = arch_mm_region_count();
     const aegis_mem_region_t *regions  = arch_mm_get_regions();
@@ -458,32 +375,24 @@ void pmm_init_late(void)
         uint64_t epg   = end   / PAGE_SIZE;
         if (spg < s_bitmap_pages) spg = s_bitmap_pages;   /* high range only */
         if (epg > full_pages)     epg = full_pages;
-        for (uint64_t pg = spg; pg < epg; pg++) {
-            big[pg / 8] &= (uint8_t)~(1U << (pg % 8));
-            high_free++;
-        }
+        for (uint64_t pg = spg; pg < epg; pg++)
+            high_free += pmm_mark_usable(big, pg);
     }
 
     /* Switch over. From here the allocator sees all of RAM. */
     s_bitmap         = big;
     s_bitmap_pages   = full_pages;
     s_scan_max_pages = full_pages;
-    s_managed_pages  = s_total_usable_bytes / PAGE_SIZE;
+    s_managed_pages += high_free;
+    s_free_pages    += high_free;
     s_alloc_hint_byte = 0;
 
     spin_unlock_irqrestore(&pmm_lock, fl);
 
-    {
-        char    buf[160];
-        char   *p = buf;
-        p = append_str(p, "[PMM] OK: full bitmap live, ");
-        p = u64_to_dec(p, (s_managed_pages * PAGE_SIZE) / (1024 * 1024));
-        p = append_str(p, "MB managed (");
-        p = u64_to_dec(p, (high_free * PAGE_SIZE) / (1024 * 1024));
-        p = append_str(p, "MB above 4GB)\n");
-        *p = '\0';
-        printk("%s", buf);
-    }
+    printk("[PMM] OK: full bitmap live, %luMB managed (%luMB above %luGB)\n",
+           (unsigned long)(s_managed_pages / (1024 * 1024 / PAGE_SIZE)),
+           (unsigned long)(high_free / (1024 * 1024 / PAGE_SIZE)),
+           (unsigned long)PMM_BOOT_GB);
 }
 
 /* Prefer high (>=4GB) RAM for general allocations once set — keeps the low
@@ -617,6 +526,7 @@ static uint64_t pmm_alloc_scan(uint64_t start_pg, uint64_t end_pg,
             if (pg < start_pg || pg >= end_pg)
                 continue;                      /* outside the requested range */
             s_bitmap[i] |= (uint8_t)(1U << bit);
+            s_free_pages--;
             /* Fresh allocation: implicit refcount 1 (not stored). */
             if (s_pmm_acct) s_acct_allocs++;   /* T1 accounting (pmm_lock held) */
             if (hint_byte)
@@ -691,6 +601,7 @@ uint64_t pmm_alloc_contig_low(uint64_t n)
         if (++run == n) {
             for (uint64_t p = run_start; p < run_start + n; p++)
                 s_bitmap[p / 8] |= (uint8_t)(1U << (p % 8));
+            s_free_pages -= n;
             result = run_start * PAGE_SIZE;
             break;
         }
@@ -771,13 +682,8 @@ uint16_t pmm_page_refcount(uint64_t addr)
 void pmm_free_page(uint64_t addr)
 {
     if (addr & (PAGE_SIZE - 1)) {
-        char  buf[80];
-        char *p = buf;
-        p = append_str(p, "[PMM] FAIL: pmm_free_page called with unaligned addr ");
-        p = u64_to_dec(p, addr);
-        p = append_str(p, "\n");
-        *p = '\0';
-        printk("%s", buf);
+        printk("[PMM] FAIL: pmm_free_page called with unaligned addr %lu\n",
+               (unsigned long)addr);
         panic_halt("[PMM] FAIL: pmm_free_page called with unaligned addr");
     }
     uint64_t idx = addr / PAGE_SIZE;
@@ -818,6 +724,7 @@ void pmm_free_page(uint64_t addr)
         if (cur == 1)
             refcount_set(idx, 0);              /* shouldn't be stored, defensive */
         s_bitmap[idx / 8] &= (uint8_t)~bit;
+        s_free_pages++;
         if (s_pmm_acct) s_acct_frees++;        /* T1 accounting (pmm_lock held) */
     } else {
         uint16_t nv = (uint16_t)(cur - 1);
@@ -878,6 +785,7 @@ uint64_t pmm_unreserve_region(uint64_t base, uint64_t len)
             s_alloc_hint_byte = idx / 8;
         freed++;
     }
+    s_free_pages += freed;
     spin_unlock_irqrestore(&pmm_lock, fl);
     return freed;
 }
@@ -901,15 +809,7 @@ uint64_t
 pmm_free_pages(void)
 {
     irqflags_t fl = spin_lock_irqsave(&pmm_lock);
-    uint64_t free_count = 0;
-    uint64_t nbytes = (s_scan_max_pages + 7) / 8;
-    for (uint64_t i = 0; i < nbytes; i++) {
-        uint8_t inv = (uint8_t)~s_bitmap[i];
-        while (inv) {
-            free_count++;
-            inv &= (inv - 1);  /* clear lowest set bit */
-        }
-    }
+    uint64_t free_count = s_free_pages;
     spin_unlock_irqrestore(&pmm_lock, fl);
     return free_count;
 }

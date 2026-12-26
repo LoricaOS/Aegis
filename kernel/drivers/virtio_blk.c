@@ -67,15 +67,6 @@ static uint64_t  s_hdr_pa;
 static uintptr_t s_data_va[VBLK_BOUNCE_PAGES];
 static uint64_t  s_data_pa[VBLK_BOUNCE_PAGES];
 
-static void
-_memcpy(void *dst, const void *src, uint32_t n)
-{
-    uint8_t *d = dst;
-    const uint8_t *s = src;
-    while (n--)
-        *d++ = *s++;
-}
-
 /* Submit one ≤VBLK_MAX_SECTORS request and wait for completion.
  * Reads and writes use the bounce pages; FLUSH has no data descriptor.
  * Returns 0 on success, -1 on error. Caller holds s_blk_vq.lock. */
@@ -164,7 +155,7 @@ virtio_blk_read(blkdev_t *dev, uint64_t lba, uint32_t count, void *buf)
             uint32_t off = 0, pg = 0;
             while (off < nbytes) {
                 uint32_t seg = (nbytes - off) < 4096u ? (nbytes - off) : 4096u;
-                _memcpy(out + off, (void *)s_data_va[pg], seg);
+                __builtin_memcpy(out + off, (void *)s_data_va[pg], seg);
                 off += seg;
                 pg++;
             }
@@ -203,7 +194,7 @@ virtio_blk_write(blkdev_t *dev, uint64_t lba, uint32_t count, const void *buf)
         uint32_t off = 0, pg = 0;
         while (off < nbytes) {
             uint32_t seg = (nbytes - off) < 4096u ? (nbytes - off) : 4096u;
-            _memcpy((void *)s_data_va[pg], in + off, seg);
+            __builtin_memcpy((void *)s_data_va[pg], in + off, seg);
             off += seg;
             pg++;
         }

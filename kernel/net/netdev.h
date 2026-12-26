@@ -61,6 +61,9 @@ static inline int netdev_down(const netdev_t *dev)
 /* Generation changes on every observed transition, including down/up
  * between two userland snapshots. It wraps; compare for inequality only. */
 void netdev_link_snapshot(netdev_t *dev, uint8_t *link, uint8_t *generation);
+/* Refresh all carriers and report one adapter (zero selects the preferred). */
+netdev_t *netdev_status(unsigned index, uint8_t *link, uint8_t *generation,
+                        uint8_t *preferred);
 
 /* Poll all registered network devices. Called from pit_handler() at 100 Hz.
  * Calls dev->poll(dev) for each registered device. ISR-safe. */

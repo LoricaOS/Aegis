@@ -41,6 +41,17 @@ void       ext2_lock_release(irqflags_t fl);
  * ceiling, big enough to amortize the per-command submit+poll cost. */
 #define EXT2_READ_RUN_BYTES 65536u
 
+/* A second level for repeated reads from installed roots. Only the small
+ * write-back cache can own mutable blocks. Keep its scan cost independent
+ * of this optional 4 MiB cache of clean, 4 KiB blocks. */
+#define EXT2_CLEAN_SETS 128u
+#define EXT2_CLEAN_WAYS 8u
+typedef struct {
+    struct { uint64_t age; uint32_t block; } tags[EXT2_CLEAN_SETS * EXT2_CLEAN_WAYS];
+    uint8_t data[EXT2_CLEAN_SETS * EXT2_CLEAN_WAYS][4096];
+} ext2_clean_cache_t;
+#define EXT2_CLEAN_PAGES ((sizeof(ext2_clean_cache_t) + 4095) / 4096)
+
 typedef struct {
     uint32_t block_num;
     uint8_t  dirty;
@@ -62,6 +73,7 @@ typedef struct {
     ext2_bgd_t *descs;
     ext2_bgd_t first;
     cache_slot_t cache[CACHE_SLOTS];
+    ext2_clean_cache_t *clean;
     uint64_t age, reads, writes;
     int write_error;
     uint32_t alloc_group;
@@ -73,6 +85,7 @@ typedef struct {
     uint32_t hash_seed[4];
     uint32_t orphan;
     struct ext_journal *journal;
+    struct ext4_workspace *workspace;
     uint16_t desc_size, reserved_gdt;
     uint8_t extents, checksummed, extra_isize, flex_shift, hash_unsigned;
 } ext2_volume_t;
@@ -96,6 +109,8 @@ static inline void ext2_group_changed(ext2_volume_t *v, uint32_t group)
 }
 
 /* Volume calls require the caller's instance lock. */
+void ext2_cache_reset(ext2_volume_t *v);
+int ext2_read_run(ext2_volume_t *v, uint32_t first, uint32_t count, uint8_t *out);
 int ext2_volume_state(ext2_volume_t *v, uint16_t state);
 int ext2_volume_sync(ext2_volume_t *v);
 void ext2_volume_dirty(ext2_volume_t *v, uint32_t block);
@@ -183,6 +198,8 @@ static inline void ext_put32(uint8_t *p, uint32_t n)
 
 uint32_t ext_crc32c(uint32_t seed, const void *buf, uint32_t len);
 int ext4_geometry(ext2_volume_t *v, const uint8_t *sb);
+int ext4_workspace_init(ext2_volume_t *v);
+void ext4_workspace_drop(ext2_volume_t *v);
 int ext4_descriptor(ext2_volume_t *v, uint32_t group, uint8_t *raw, int update);
 int ext4_summaries(ext2_volume_t *v);
 int ext4_bitmaps(ext2_volume_t *v);
