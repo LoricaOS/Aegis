@@ -1,4 +1,4 @@
-/* Syscall validation regressions. Each check runs in an isolated child. */
+/* Syscall validation regressions. */
 static int validation_mprotect(void)
 {
     long p = sys6(SYS_mmap, 0, 4096, PROT_RW, MAP_ANON_PRIV, -1, 0);
@@ -54,13 +54,20 @@ static int validation_copies(void)
 
 static int validation_mremap(void)
 {
-    long p = sys6(SYS_mmap, 0, 12288, PROT_RW, MAP_ANON_PRIV, -1, 0);
-    if (p <= 0) return 1;
-    *(volatile unsigned *)p = 77;
-    if (sys6(SYS_mremap, p, 12288, 4096, 0, 0, 0) != p) return 2;
-    if (*(volatile unsigned *)p != 77) return 3;
-    if (sys3(SYS_getrandom, p + 4096, 8, 0) != -14) return 4;
-    return sys3(SYS_munmap, p, 4096, 0) ? 5 : 0;
+    /* Guard pages keep this mapping from merging with its neighbours. */
+    long r = sys6(SYS_mmap, 0, 20480, 0, MAP_ANON_PRIV, -1, 0);
+    if (r <= 0) return 1;
+    long p = r + 4096;
+    int result = 0;
+    if (sys3(SYS_mprotect, p, 12288, PROT_RW) != 0) result = 6;
+    else {
+        *(volatile unsigned *)p = 77;
+        if (sys6(SYS_mremap, p, 12288, 4096, 0, 0, 0) != p) result = 2;
+        else if (*(volatile unsigned *)p != 77) result = 3;
+        else if (sys3(SYS_getrandom, p + 4096, 8, 0) != -14) result = 4;
+    }
+    if (sys3(SYS_munmap, r, 20480, 0) && !result) result = 5;
+    return result;
 }
 
 static int validation_sigaltstack(void)
