@@ -350,8 +350,12 @@ vfs_open_ex(const char *path, int flags, uint16_t create_mode, vfs_file_t *out,
         path[5]=='p' && path[6]=='t' && path[7]=='s' && path[8]=='/') {
         uint32_t idx = 0;
         const char *s = path + 9;
-        while (*s >= '0' && *s <= '9')
-            idx = idx * 10 + (uint32_t)(*s++ - '0');
+        if (*s == '\0') return -ENOENT;
+        while (*s >= '0' && *s <= '9') {
+            uint32_t digit = (uint32_t)(*s++ - '0');
+            if (idx > (UINT32_MAX - digit) / 10u) return -ENOENT;
+            idx = idx * 10 + digit;
+        }
         if (*s != '\0') return -ENOENT;
         return pts_open(idx, flags, out);
     }
