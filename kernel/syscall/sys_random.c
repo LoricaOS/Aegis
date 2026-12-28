@@ -36,14 +36,21 @@ sys_getrandom(uint64_t arg1, uint64_t arg2, uint64_t arg3)
     if (len > 256)
         len = 256;
 
-    if (!user_ptr_valid(arg1, len))
+    if (!user_ptr_writable(arg1, len))
         return SYS_ERR(EFAULT);
 
     /* Generate into a kernel buffer, then copy to userspace. */
     uint8_t kbuf[256];
-    if (random_get_bytes(kbuf, (size_t)len) != 0)
+    int generated = random_get_bytes(kbuf, (size_t)len);
+    uint64_t remaining = 0;
+    if (generated == 0)
+        remaining = copy_to_user((void *)(uintptr_t)arg1, kbuf, (uint32_t)len);
+    for (unsigned i = 0; i < sizeof(kbuf); i++)
+        ((volatile uint8_t *)kbuf)[i] = 0;
+    if (generated != 0)
         return SYS_ERR(EAGAIN);
-    copy_to_user((void *)(uintptr_t)arg1, kbuf, (uint32_t)len);
+    if (remaining != 0)
+        return SYS_ERR(EFAULT);
 
     return len;
 }
