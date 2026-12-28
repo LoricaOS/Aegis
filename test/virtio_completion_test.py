@@ -33,10 +33,23 @@ static aegis_process_t proc;
 static aegis_process_t *current_proc(void) { return &proc; }
 int fb_available;
 static int copy_ok;
+static spinlock_t display_lock = SPINLOCK_INIT;
+static struct fb_stats display_totals;
+int fb_get_phys_info(uint64_t *phys, uint32_t *w, uint32_t *h, uint32_t *pitch)
+{
+    *phys = 0;
+    *w = *h = 16;
+    *pitch = 64;
+    return fb_available;
+}
+#define user_ptr_readable(p,n) ((p) && (n))
+#define copy_from_user(dst,src,n) (memcpy((dst),(src),(n)), 0)
 #define copy_to_user_checked(dst, src) \
     (copy_ok && memcpy((void *)(uintptr_t)(dst), (src), sizeof(*(src))) != NULL)
 """ + kernel_function("kernel/cap/cap.c", "cap_check") + \
     kernel_function("kernel/syscall/sys_disk.c", "fb_copy_info") + \
+    kernel_function("kernel/syscall/sys_disk.c", "display_present") + \
+    kernel_function("kernel/syscall/sys_disk.c", "sys_fb_present") + \
     kernel_function("kernel/syscall/sys_disk.c", "sys_fb_flush") + r"""
 
 /* Observe notifications while retaining the production rings and locks. */
@@ -54,6 +67,9 @@ static _Thread_local int presenter, in_command;
 static int boot, stall, frozen, frames, transferring;
 static unsigned transfers, binds;
 static uint32_t reject_command;
+static uint32_t bound;
+static virtio_gpu_transfer_to_host_2d_t transfer;
+static int partial;
 static unsigned pauses;
 static uint64_t now;
 static atomic_int start_second, contended;
@@ -137,12 +153,18 @@ void arch_pause(void)
         resp->pmodes[0].r.width = resp->pmodes[0].r.height = 16;
     } else if (type == VIRTIO_GPU_CMD_SET_SCANOUT) {
         const virtio_gpu_set_scanout_t *ss = (void *)s_cmd_va;
-        assert(ss->scanout_id == 0 && ss->resource_id == GPU_RESOURCE_ID);
+        assert(ss->scanout_id == 0);
+        assert(ss->resource_id == GPU_RESOURCE_ID || (partial && ss->resource_id == GPU_BACK_ID));
+        if (type != reject_command) bound = ss->resource_id;
         assert(ss->r.width == 16 && ss->r.height == 16);
         if (boot) assert(!transfers);
         else assert(presenter && transferring == presenter);
         binds++;
     } else if (type == VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D) {
+        transfer = *(virtio_gpu_transfer_to_host_2d_t *)s_cmd_va;
+        assert(transfer.r.width && transfer.r.height);
+        assert(transfer.r.x + transfer.r.width <= 16 && transfer.r.y + transfer.r.height <= 16);
+        assert(transfer.offset == transfer.r.y * 64 + transfer.r.x * 4);
         assert(!transferring);
         transfers++;
         transferring = presenter;
@@ -151,6 +173,9 @@ void arch_pause(void)
             while (!contended) {}
         }
     } else if (type == VIRTIO_GPU_CMD_RESOURCE_FLUSH) {
+        virtio_gpu_resource_flush_t *f = (void *)s_cmd_va;
+        assert(bound == f->resource_id && bound == transfer.resource_id);
+        assert(!memcmp(&f->r, &transfer.r, sizeof(f->r)));
         assert(binds && transferring == presenter);
         transferring = 0;
         frames++;
@@ -276,6 +301,48 @@ int main(int argc, char **argv)
     assert(sys_fb_flush() == 0);
     assert(!irqs && frames == 4 - deferred && s_ctrlq.nfree == 16);
     assert(binds == (deferred ? 2u : 1u));
+
+    /* One update may batch distant regions. The right and bottom edges
+     * are inclusive in pixels, the source offset uses the whole pitch. */
+    partial = 1;
+    struct fb_rect r[2] = {{3,2,8,9}, {14,15,2,1}};
+    uint64_t old_bytes = display_totals.bytes, old_frames = display_totals.frames;
+    unsigned sent = transfers;
+    assert(sys_fb_present((uintptr_t)r,2) == 0);
+    assert(transfer.r.x == 14 && transfer.r.y == 15 && transfer.offset == 1016);
+    assert(transfers == sent+2 && display_totals.bytes == old_bytes+4*(8*9+2));
+    assert(display_totals.frames == old_frames+1);
+    r[1].w = 3;
+    assert(sys_fb_present((uintptr_t)r,2) == SYS_ERR(EINVAL));
+    assert(sys_fb_present((uintptr_t)r,0) == SYS_ERR(EINVAL));
+    assert(sys_fb_present((uintptr_t)r,17) == SYS_ERR(EINVAL));
+    assert(transfers == sent+2); /* reject the whole batch before transfer */
+
+    /* Flip only once the complete new resource has pixels. Preserve the
+     * selected resource through partial and legacy full-frame updates. */
+    struct fb_rect all = {0,0,16,16};
+    int single = argc > 1 && !strcmp(argv[1], "single");
+    if (single) reject_command = VIRTIO_GPU_CMD_RESOURCE_CREATE_2D;
+    assert(sys_fb_present((uintptr_t)&all,1) == 0);
+    assert(bound == (single ? GPU_RESOURCE_ID : GPU_BACK_ID));
+    assert(sys_fb_present((uintptr_t)r,1) == 0);
+    assert(transfer.resource_id == bound && transfer.r.x == 3 && transfer.r.y == 2);
+    assert(sys_fb_flush() == 0 && transfer.resource_id == bound);
+    assert(sys_fb_present((uintptr_t)&all,1) == 0 && bound == GPU_RESOURCE_ID);
+    if (!single) {
+        reject_command = VIRTIO_GPU_CMD_SET_SCANOUT;
+        assert(sys_fb_present((uintptr_t)&all,1) == SYS_ERR(EIO));
+        assert(bound == GPU_RESOURCE_ID);
+        reject_command = 0;
+        r[1].w = 2;
+        uint64_t full_before = display_totals.full_frames;
+        assert(sys_fb_present((uintptr_t)r,2) == 0 && bound == GPU_RESOURCE_ID);
+        assert(transfer.r.width == 16 && transfer.r.height == 16);
+        assert(display_totals.full_frames == full_before+1);
+        assert(sys_fb_present((uintptr_t)r,1) == 0 && transfer.r.width == 8);
+        assert(display_totals.full_frames == full_before+1);
+    }
+
 }
 """
 
@@ -292,7 +359,7 @@ with tempfile.TemporaryDirectory(prefix="aegis-virtio-completion-") as tmp:
         str(tmp / "test.c"), "-o", str(tmp / "test"),
     ]
     subprocess.run(command, cwd=ROOT, check=True)
-    for args in ([], ["frozen"], ["deferred"]):
+    for args in ([], ["frozen"], ["deferred"], ["single"]):
         subprocess.run([str(tmp / "test"), *args], check=True, timeout=10)
 
-print("VirtIO balloon ticks, deferred scanout, IRQ-safe GPU waits, concurrent flushes and late completions: PASS")
+print("VirtIO balloon ticks, deferred scanout, IRQ-safe GPU waits, concurrent flushes, late completions, partial transfers and scanout fallback: PASS")

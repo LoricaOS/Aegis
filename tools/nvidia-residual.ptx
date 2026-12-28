@@ -1,0 +1,40 @@
+// GB205 FP32 residual addition, output[i] = input[i] + delta[i].
+// Use the tensor launch layout with M=K=1 and N elements per vector.
+.version 8.7
+.target sm_120
+.address_size 64
+
+.visible .entry aegis_residual(
+    .param .u64 lhs,
+    .param .u64 rhs,
+    .param .u64 dst,
+    .param .u32 m,
+    .param .u32 n,
+    .param .u32 k
+)
+.reqntid 128, 1, 1
+{
+    .reg .pred %outside;
+    .reg .u32 %thread, %cta, %index, %size;
+    .reg .u64 %a, %b, %out;
+    .reg .f32 %x, %y, %result;
+
+    mov.u32 %thread, %tid.x;
+    mov.u32 %cta, %ctaid.x;
+    mad.lo.u32 %index, %cta, 128, %thread;
+    ld.param.u32 %size, [n];
+    setp.ge.u32 %outside, %index, %size;
+    @%outside ret;
+
+    ld.param.u64 %a, [lhs];
+    ld.param.u64 %b, [rhs];
+    ld.param.u64 %out, [dst];
+    mad.wide.u32 %a, %index, 4, %a;
+    mad.wide.u32 %b, %index, 4, %b;
+    mad.wide.u32 %out, %index, 4, %out;
+    ld.global.f32 %x, [%a];
+    ld.global.f32 %y, [%b];
+    add.rn.f32 %result, %x, %y;
+    st.global.f32 [%out], %result;
+    ret;
+}

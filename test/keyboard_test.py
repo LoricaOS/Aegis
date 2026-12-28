@@ -16,6 +16,10 @@ program = r"""
 static uint8_t output[64];
 static unsigned count;
 static int failed;
+static int desktop;
+int tty_console_alttab(void) { return desktop; }
+static unsigned pointer;
+void tty_pointer_keys(unsigned old, unsigned now) { (void)old; pointer=now; }
 
 static void buf_push(uint8_t c)
 {
@@ -157,6 +161,77 @@ int main(void)
     event(0, 23, 1); event(0, 23, 0); event(0, 100, 0);
     event(0, 23, 1); event(0, 23, 0);
     expect("VirtIO shortcuts", shortcuts);
+
+    /* Traditional raw input has no release marker. With desktop input,
+     * holding both Alts produces one end marker on the last release. */
+    report(HID_MOD_LALT, 0x2b); report(0, 0);
+    expect("legacy Alt+Tab", "\033\t");
+    desktop = 1;
+    const char cycle[] = "\033[>1t\033[>2t\033[>0t";
+    const uint8_t hold[] = {
+        0x38, 15, 0x8f, 0xe0, 0x38, 0xb8, 42, 15, 0x8f, 0xaa, 0xe0, 0xb8
+    };
+    for (unsigned i = 0; i < sizeof hold; ++i) kbd_feed_scancode(hold[i]);
+    expect("PS/2 Alt+Tab", cycle);
+    report(HID_MOD_RALT, 0x2b);
+    report(HID_MOD_RALT, 0x2b);
+    report(HID_MOD_RALT | HID_MOD_LALT, 0);
+    report(HID_MOD_LALT | HID_MOD_RSHIFT, 0x2b);
+    report(0, 0);
+    expect("USB Alt+Tab", cycle);
+    event(0, 56, 1); event(0, 15, 1); event(0, 15, 0);
+    event(1, 56, 1); event(1, 56, 0);
+    event(0, 42, 1); event(0, 15, 1); event(0, 15, 0);
+    event(0, 42, 0); event(0, 56, 0);
+    expect("VirtIO Alt+Tab", cycle);
+    report(HID_MOD_LCTRL | HID_MOD_RALT, 12); report(0, 0);
+    report(HID_MOD_LCTRL | HID_MOD_LSHIFT, 9); report(0, 0);
+    report(HID_MOD_LCTRL, 9); report(0, 0); report(0, 0x2b); report(0, 0);
+    expect("installer, menu, control and tab", "\033\t\033\006\006\t");
+    report(HID_MOD_LALT, 0x2b);
+    desktop = 0; report(0,0);
+    desktop = 1; report(HID_MOD_LALT,0); report(0,0);
+    expect("mode changed before release", "\033[>1t");
+
+    /* Consumer controls are opt-in. Repeats change levels while toggles
+     * need an actual release before another press, including across Alt. */
+    kbd_feed_scancode(29);
+    assert(pointer==1);
+    kbd_feed_scancode(42);
+    assert(pointer==3);
+    kbd_feed_scancode(29|0x80);
+    assert(pointer==2);
+    kbd_feed_scancode(42|0x80);
+    assert(!pointer);
+    const char all_media[] = "\033[>0m\033[>1m\033[>2m\033[>3m\033[>4m\033[>5m";
+    const uint8_t media[] = {
+        0xe0,0x20, 0xe0,0x20, 0xe0,0xa0,   /* mute, typematic, release */
+        0xe0,0x2e, 0xe0,0xae, 0xe0,0x30, 0xe0,0xb0,
+        0x38,0x3f,0xbf,0x40,0xc0,0xb8,    /* Alt F5 F6 */
+        0xe0,0x22, 0xe0,0xa2,
+    };
+    const uint8_t vkeys[] = {113, 114, 115, 224, 225, 164};
+    const uint8_t frow[] = {0x3a, 0x3b, 0x3c, 0x3e, 0x3f, 0x41};
+    for (desktop = 0; desktop <= 1; desktop++) {
+        for (unsigned i = 0; i < sizeof media; i++) kbd_feed_scancode(media[i]);
+        expect("PS/2 media", desktop ? all_media : "");
+        for (unsigned i = 0; i < sizeof vkeys; i++) {
+            event(0, vkeys[i], 1);
+            if (i == 0 || i == 5) event(0, vkeys[i], 2);
+            event(0, vkeys[i], 0);
+        }
+        expect("VirtIO media", desktop ? all_media : "");
+        for (unsigned i = 0; i < sizeof frow; i++) report(HID_MOD_LALT, frow[i]);
+        report(0, 0);
+        expect("USB Alt function row", desktop ? all_media : "");
+        report(0, 0x7f); report(0, 0x7f); report(0, 0x81); report(0, 0x80); report(0, 0);
+        expect("USB mute and volume", desktop ? "\033[>0m\033[>1m\033[>2m" : "");
+    }
+    desktop = 1;
+    event(0, 114, 1); event(0, 114, 2); event(0, 114, 0);
+    event(0, 56, 1); event(0, 59, 1); event(0, 56, 0); event(0, 59, 0);
+    event(0, 56, 1); event(0, 59, 1); event(0, 59, 0); event(0, 56, 0);
+    expect("VirtIO volume repeat and mute release", "\033[>1m\033[>1m\033[>0m\033[>0m");
 
     /* PrintScreen's fake Shift must not consume a real Shift. Keypad
      * operators and Enter keep their meanings with Shift pressed. */

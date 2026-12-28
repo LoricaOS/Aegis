@@ -49,6 +49,8 @@ HARNESS = HEADER + r"""
 #define AEGIS_SMP_H
 static inline unsigned long arch_irq_save(void) { return 0; }
 static inline void arch_irq_restore(unsigned long flags) { (void)flags; }
+static inline void arch_enable_irq(void) {}
+static inline void arch_disable_irq(void) {}
 static inline void arch_pause(void);
 static inline uint64_t arch_tsc_hz(void) { return 1000000; }
 static inline uint64_t arch_get_cycles(void) { static uint64_t cycle; return ++cycle; }
@@ -265,11 +267,11 @@ int main(void)
     assert(hda_audio_write(cue, 131072) == 131072 && s_streaming && !s_dead);
     assert(sys_audio_stop() == 0);
 
-    s_dac = 2;
-    s_pin = 3;
-    s_volume_node = s_dac;
-    s_can_mute = 1;
-    s_unity = 40;
+    s_route.dac = 2;
+    s_route.pin = 3;
+    s_route.volume_node = s_route.dac;
+    s_route.can_mute = 1;
+    s_route.unity = 40;
     replies = 1;
     assert(sys_audio_volume(25) == 0 && !replies);
     assert(command == (2u << 20 | VERB_SET_AMP | 0xB00Au));

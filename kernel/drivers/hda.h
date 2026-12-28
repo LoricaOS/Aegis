@@ -19,6 +19,9 @@
  * close, hda_poll stops playback when the buffered tail has drained. */
 void hda_init(void);
 
+/* Called once after scheduler setup. Only wired analog pairs need a task. */
+void hda_start_jack_monitor(void);
+
 /* 1 if an HDA codec output path is configured and /dev/audio can play. */
 int  hda_present(void);
 

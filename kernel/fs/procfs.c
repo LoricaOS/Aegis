@@ -23,6 +23,11 @@
 #include "trace.h"      /* trace_dump — /proc/trace */
 #include "fd_table.h"
 #include "arch.h"
+#include "fb.h"
+#include "virtio_gpu.h"
+#ifdef CONFIG_NVIDIA
+#include "nvidia/nvidia.h"
+#endif
 #include "../include/aegis_errno.h"
 #include "kbd.h"   /* kbd_stats_get — /proc/kbdstat input diagnostics */
 #ifdef __x86_64__
@@ -298,6 +303,132 @@ gen_cmdline(char *buf, uint32_t bufsz, aegis_process_t *proc)
     /* The terminating NUL belongs to argv[0] and counts towards file size. */
     char *p = pfs_bstr(buf, pfs_end(buf, bufsz), proc->exe_path);
     return pfs_finish(buf, bufsz, p) + (bufsz != 0);
+}
+
+#ifdef CONFIG_NVIDIA
+static char *
+display_timing(char *p, char *end, const struct nvidia_info *s)
+{
+    p = pfs_bstr(p, end, "refresh_millihz ");
+    p = pfs_bdec(p, end, s->refresh_millihz);
+    p = pfs_bstr(p, end, "\nvblank_ns ");
+    p = pfs_bdec(p, end, s->vblank_ns);
+    return pfs_bput(p, end, '\n');
+}
+
+static uint32_t
+gen_nvidia(char *buf, uint32_t bufsz)
+{
+    struct nvidia_info s;
+    if (!nvidia_read(&s))
+        return pfs_line(buf, bufsz, "device none");
+    char *end = pfs_end(buf, bufsz);
+    char *p = pfs_bstr(buf, end, "device GeForce RTX 5070 GB205\npci 10de:2f04 ");
+    p = pfs_bhex(p, end, s.bus, 2);
+    p = pfs_bput(p, end, ':');
+    p = pfs_bhex(p, end, s.dev, 2);
+    p = pfs_bput(p, end, '.');
+    p = pfs_bhex(p, end, s.fn, 1);
+    p = pfs_bstr(p, end, "\nsubsystem ");
+    p = pfs_bhex(p, end, s.subsystem & 0xffffu, 4);
+    p = pfs_bput(p, end, ':');
+    p = pfs_bhex(p, end, s.subsystem >> 16, 4);
+    p = pfs_bstr(p, end, "\nboot0 ");
+    p = pfs_bhex(p, end, s.boot0, 8);
+    if (s.timer_running) {
+        p = pfs_bstr(p, end, "\nptimer ");
+        p = pfs_bdec(p, end, s.timer);
+    } else {
+        p = pfs_bstr(p, end, "\nptimer unavailable");
+    }
+    p = pfs_bstr(p, end, s.framebuffer ? "\nfirmware_fb yes\n" : "\nfirmware_fb no\n");
+    if (s.timing) {
+        p = pfs_bstr(p, end, "head ");
+        p = pfs_bdec(p, end, s.head);
+        p = pfs_bstr(p, end, "\nmode ");
+        p = pfs_bdec(p, end, s.width);
+        p = pfs_bput(p, end, 'x');
+        p = pfs_bdec(p, end, s.height);
+        p = pfs_bstr(p, end, "\nscanline ");
+        p = pfs_bdec(p, end, s.scanline);
+        p = display_timing(pfs_bput(p, end, '\n'), end, &s);
+    } else {
+        p = pfs_bstr(p, end, "timing unavailable\n");
+    }
+#ifdef CONFIG_NVIDIA_PERSISTENT
+    struct nvidia_progress ce;
+    nvidia_progress_read(&ce);
+    p = pfs_bstr(p, end, "copy_engine ");
+    p = pfs_bstr(p, end, ce.failed ? "failed" : ce.running ? "active" : "offline");
+    p = pfs_bstr(p, end, "\ncopy_issued ");
+    p = pfs_bdec(p, end, ce.issued);
+    p = pfs_bstr(p, end, "\ncopy_retired ");
+    p = pfs_bdec(p, end, ce.retired);
+    p = pfs_bstr(p, end, "\ncopy_fences ");
+    p = pfs_bdec(p, end, ce.fences);
+    p = pfs_bstr(p, end, "\ncopy_verified_bursts ");
+    p = pfs_bdec(p, end, ce.bursts);
+#ifdef CONFIG_NVIDIA_COMPUTE_LIVE
+    p = pfs_bstr(p, end, "\ncompute_issued ");
+    p = pfs_bdec(p, end, ce.compute_issued);
+    p = pfs_bstr(p, end, "\ncompute_retired ");
+    p = pfs_bdec(p, end, ce.compute_retired);
+    /* A verified batch always retires four grids of each program. */
+    p = pfs_bstr(p, end, "\nfp32_add_grids ");
+    p = pfs_bdec(p, end, ce.compute_retired / 2);
+    p = pfs_bstr(p, end, "\nmatmul_grids ");
+    p = pfs_bdec(p, end, ce.compute_retired / 2);
+#endif
+#ifdef CONFIG_NVIDIA_TENSOR_TEST
+    /* Count all five grids only after their complete round passes. */
+    p = pfs_bstr(p, end, "\ntensor_rounds ");
+    p = pfs_bdec(p, end, ce.tensor_rounds);
+    p = pfs_bstr(p, end, "\ntiled_grids ");
+    p = pfs_bdec(p, end, ce.tensor_rounds * 2);
+    p = pfs_bstr(p, end, "\nhmma_grids ");
+    p = pfs_bdec(p, end, ce.tensor_rounds);
+    p = pfs_bstr(p, end, "\nq4_grids ");
+    p = pfs_bdec(p, end, ce.tensor_rounds * 2);
+#endif
+    p = pfs_bput(p, end, '\n');
+#endif
+    return pfs_finish(buf, bufsz, p);
+}
+#endif
+
+static uint32_t
+gen_display(char *buf, uint32_t bufsz)
+{
+    uint32_t w, h, pitch;
+    uint64_t phys;
+    int gpu = virtio_gpu_framebuffer(&w, &h, &pitch) != NULL;
+    if (!gpu && !fb_get_phys_info(&phys, &w, &h, &pitch))
+        return 0;
+    struct fb_stats stats;
+    fb_stats_read(&stats);
+    char *end = pfs_end(buf, bufsz);
+    char *p = pfs_bstr(buf, end, gpu ? "backend virtio-gpu\nwidth " :
+                                        "backend framebuffer\nwidth ");
+    p = pfs_bdec(p, end, w);
+    p = pfs_bstr(p, end, "\nheight ");
+    p = pfs_bdec(p, end, h);
+    p = pfs_bstr(p, end, stats.device_cursor ? "\ncursor device\n" : "\ncursor software\n");
+    const struct { const char *key; uint64_t value; } fields[] = {
+        {"frames ", stats.frames}, {"full_frames ", stats.full_frames},
+        {"bytes ", stats.bytes}, {"present_ns ", stats.present_ns},
+        {"cursor_moves ", stats.cursor_moves}, {"errors ", stats.errors}
+    };
+    for (unsigned i = 0; i < sizeof(fields)/sizeof(*fields); ++i) {
+        p = pfs_bstr(p, end, fields[i].key);
+        p = pfs_bdec(p, end, fields[i].value);
+        p = pfs_bstr(p, end, "\n");
+    }
+#ifdef CONFIG_NVIDIA
+    struct nvidia_info s;
+    if (!gpu && nvidia_read(&s) && s.timing)
+        p = display_timing(p, end, &s);
+#endif
+    return pfs_finish(buf, bufsz, p);
 }
 
 static uint32_t
@@ -676,6 +807,24 @@ gen_mounts(char *buf, uint32_t bufsz)
     return pfs_finish(buf, bufsz, p);
 }
 
+/* A UI hint for hotplug, independent of the privileged disk inventory.
+ * Fixed rows of slot number and opaque connection event. No hardware I/O. */
+#ifdef __x86_64__
+static uint32_t
+gen_usb_events(char *buf, uint32_t bufsz)
+{
+    char *p=buf, *end=pfs_end(buf,bufsz);
+    for (unsigned i=0; i<XHCI_MSC_MAX; ++i) {
+        char *q=pfs_bdec(p,end,i);
+        q=pfs_bput(q,end,' ');
+        q=pfs_bdec(q,end,xhci_storage_event(i));
+        if (q==end) break;
+        p=pfs_bput(q,end,'\n');
+    }
+    return pfs_finish(buf,bufsz,p);
+}
+#endif
+
 /* /proc/usbnet — live USB-ethernet (AX88179) bring-up diagnostics. The driver
  * detects the adapter and arms bulk RX but does not yet register a netdev, so
  * this is the only window into "was it found, is the link up, are frames
@@ -1042,6 +1191,7 @@ gen_trace(char *buf, uint32_t bufsz)
 
 static const procfs_root_node_t s_proc_root[] = {
     { "self",    4, S_IFDIR | 0555, (void *)0,     CAP_KIND_NULL },
+    { "display", 8, S_IFREG | 0444, gen_display,   CAP_KIND_NULL },
     { "meminfo", 8, S_IFREG | 0444, gen_meminfo,   CAP_KIND_NULL },
     { "version", 8, S_IFREG | 0444, gen_version,   CAP_KIND_NULL },
     { "cmdline", 8, S_IFREG | 0444, gen_kcmdline,  CAP_KIND_NULL },
@@ -1051,6 +1201,9 @@ static const procfs_root_node_t s_proc_root[] = {
     { "mounts",  8, S_IFREG | 0444, gen_mounts,    CAP_KIND_NULL },
     { "volumes",  8, S_IFREG | 0444, gen_volumes,   CAP_KIND_NULL },
     { "usbnet",  8, S_IFREG | 0444, gen_usbnet,    CAP_KIND_NULL },
+#ifdef __x86_64__
+    { "usb-events", 8, S_IFREG | 0444, gen_usb_events, CAP_KIND_NULL },
+#endif
     { "uptime",  8, S_IFREG | 0444, gen_uptime,    CAP_KIND_NULL },
     { "cpuinfo", 8, S_IFREG | 0444, gen_cpuinfo,   CAP_KIND_NULL },
     { "smart",   8, S_IFREG | 0444, gen_smart,     CAP_KIND_NULL },
@@ -1062,6 +1215,9 @@ static const procfs_root_node_t s_proc_root[] = {
      * address leak — PROC_READ, same authority as reading another task. */
     { "stackshot", 8, S_IFREG | 0440, gen_stackshot, CAP_KIND_PROC_READ },
     { "trace",   8, S_IFREG | 0440, gen_trace,     CAP_KIND_PROC_READ },
+#ifdef CONFIG_NVIDIA
+    { "nvidia",  8, S_IFREG | 0444, gen_nvidia,    CAP_KIND_NULL },
+#endif
 };
 #define PROCFS_NROOT (sizeof(s_proc_root) / sizeof(s_proc_root[0]))
 

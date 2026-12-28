@@ -365,7 +365,7 @@ reload_binary:
     /* 5. Reset heap/mmap/TLS state */
     vma_set_brk(proc, 0);
     proc->brk_base  = 0;
-    proc->mmap_base = 0x0000700000000000ULL;
+    proc->mmap_base = AEGIS_MMAP_BASE;
     proc->mmap_free_count = 0;
     /* execve must drop any inherited clear_child_tid (Linux flush_old_exec):
      * a stale VA would make the kernel write 0 (+futex_wake) into the NEW
@@ -734,7 +734,7 @@ sys_spawn(uint64_t path_uptr, uint64_t argv_uptr,
 
     vma_set_brk(child, er.brk);
     child->brk_base        = er.brk;
-    child->mmap_base       = 0x0000700000000000ULL;
+    child->mmap_base       = AEGIS_MMAP_BASE;
     child->mmap_free_count = 0;
 
     /* exe_path */

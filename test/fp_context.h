@@ -1,5 +1,34 @@
 #ifdef __x86_64__
-static int fp_avx;
+static int fp_avx, fp_avx512;
+
+/* Exercise all three extra XSAVE components. ZMM13's high 256 bits,
+ * all of ZMM31 and K7 each occupy a different component. */
+static unsigned long fp_pattern(int child, int lane)
+{
+    return (child ? 0x6162636465666768UL : 0x1020304050607080UL) + lane;
+}
+
+static void fp_load_zmm(int child)
+{
+    unsigned long lanes[2][8];
+    unsigned short mask = child ? 0x5aa5 : 0xa55a;
+    for (int i = 0; i < 16; i++) lanes[i/8][i%8] = fp_pattern(child, i);
+    __asm__ volatile("vmovdqu64 %0, %%zmm13\n\tvmovdqu64 %1, %%zmm31\n\t"
+                     "kmovw %2, %%k7"
+                     : : "m"(lanes[0]), "m"(lanes[1]), "m"(mask) : "memory");
+}
+
+static int fp_matches_zmm(int child)
+{
+    unsigned long lanes[2][8];
+    unsigned short mask;
+    __asm__ volatile("vmovdqu64 %%zmm13, %0\n\tvmovdqu64 %%zmm31, %1\n\t"
+                     "kmovw %%k7, %2"
+                     : "=m"(lanes[0]), "=m"(lanes[1]), "=m"(mask) : : "memory");
+    for (int i = 0; i < 16; i++)
+        if (lanes[i/8][i%8] != fp_pattern(child, i)) return 0;
+    return mask == (child ? 0x5aa5 : 0xa55a);
+}
 #endif
 
 /* Keep both lanes live in a high vector register. Round +/-1.5 upward in
@@ -23,6 +52,8 @@ static void fp_load(int child)
                          "m"(inputs[child][0]) : "memory");
     if (fp_avx)
         __asm__ volatile("vinsertf128 $1, %%xmm15, %%ymm15, %%ymm15" ::: "memory");
+    if (fp_avx512)
+        fp_load_zmm(child);
 #endif
 }
 
@@ -46,9 +77,10 @@ static int fp_matches(int child)
         __asm__ volatile("vextractf128 $1, %%ymm15, %%xmm14\n\t"
                          "cvtpd2dq %%xmm14, %%xmm14\n\tmovq %%xmm14, %0"
                          : "=m"(lanes));
-        return lanes[0] == expected && lanes[1] == (child ? -4 : -1);
+        if (lanes[0] != expected || lanes[1] != (child ? -4 : -1))
+            return 0;
     }
-    return 1;
+    return !fp_avx512 || fp_matches_zmm(child);
 #endif
 }
 
@@ -69,6 +101,9 @@ static __attribute__((noinline)) int check_fp_context(void)
     if ((features & (3u << 27)) == (3u << 27)) {
         __asm__ volatile("xgetbv" : "=a"(xcr0) : "c"(0) : "edx");
         fp_avx = (xcr0 & 6) == 6;
+        fp_avx512 = (xcr0 & 0xe7) == 0xe7;
+        if (fp_avx512)
+            out("[KTEST] checking AVX-512 state\n");
     }
 #endif
     /* Only init holds the signal grant. Install before loading the test

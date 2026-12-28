@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#define AEGIS_MMAP_BASE 0x0000700000000000ULL
 #define MMAP_FREE_MAX 64
 
 /* Sentinel for an unbound authenticated identity (proc->auth_uid/auth_gid).
@@ -73,7 +74,7 @@ typedef struct aegis_process {
     uint64_t      brk_base;               /* initial brk (ELF end); shrink floor */
     uint64_t      mmap_base;              /* next anonymous mmap VA; bump allocator */
     mmap_free_t   mmap_free[MMAP_FREE_MAX]; /* VA freelist for munmap→mmap reuse */
-    uint32_t      mmap_free_count;          /* number of entries in mmap_free[]  */
+    uint32_t      mmap_free_count;          /* MMAP_FREE_MAX selects VMA gap lookup */
     spinlock_t    mmap_free_lock;           /* M2: guards mmap_free[] for CLONE_VM threads on SMP */
     vma_entry_t  *vma_table;              /* kva-allocated VMA table; NULL until vma_init */
     uint32_t      vma_capacity;           /* max entries (constant; count lives in the shared table header) */

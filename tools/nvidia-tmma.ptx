@@ -1,0 +1,307 @@
+// Q4_0 projection, one CTA per 16 prompt rows by 16 output columns.
+// Four warps split K into interleaved 32-element blocks. Each warp
+// decodes a block once for two groups of eight prompt rows. The input
+// has K divisible by 128 and the output has N divisible by 16.
+.version 8.7
+.target sm_120
+.address_size 64
+
+.visible .entry aegis_tmma(
+    .param .u64 lhs,
+    .param .u64 rhs,
+    .param .u64 dst,
+    .param .u32 m,
+    .param .u32 n,
+    .param .u32 k,
+    .param .u32 pitch
+)
+.reqntid 128, 1, 1
+.maxnreg 48
+{
+    .shared .align 16 .b8 sums[4096];
+    .reg .pred %more, %inactive;
+    .reg .u32 %plane, %odd;
+    .reg .u32 %row, %row8, %last, %rows, %start, %index8;
+    .reg .u32 %id, %thread, %warp, %group, %pair, %col, %width, %stride;
+    .reg .u32 %index, %count, %pitch, %addr, %base;
+    .reg .u64 %a, %a8, %w, %p, %c, %step;
+    .reg .b16 %s<2>;
+    .reg .u32 %lane;
+    .reg .b32 %weights<2>, %scales;
+    .reg .u64 %srcw;
+    .reg .b32 %bias, %offset, %scale16, %correction;
+    .reg .b32 %raw<4>, %lo<4>, %hi<4>, %b<4>, %r<4>;
+    .reg .f32 %scale<2>, %z, %d<16>, %acc<8>;
+
+    ld.param.u64 %a, [lhs];
+    ld.param.u64 %srcw, [rhs];
+    ld.param.u32 %width, [k];
+    mov.u32 %thread, %tid.x;
+    mov.u32 %id, %ctaid.x;
+    shr.u32 %warp, %thread, 5;
+    shr.u32 %group, %thread, 2;
+    and.b32 %group, %group, 7;
+    and.b32 %pair, %thread, 3;
+    shl.b32 %pair, %pair, 1;
+    mad.lo.u32 %col, %id, 16, %group;
+
+    // MMA evaluates W[16,K] * X^T[K,8]. A group of four lanes shares
+    // two weight rows and reads one prompt row. Each lane loads pairs
+    // at offsets 2*i and 2*i+8 from each 16-wide reduction fragment.
+    // Each aligned 16-byte load yields two rounded pairs followed by
+    // the same two pairs of residuals scaled by 2048.
+    shl.b32 %index, %pair, 1;
+    mad.lo.u32 %index, %warp, 32, %index;
+    // Redirect missing MMA inputs to the final valid row. All warps still
+    // reach the barrier. The reduction warps mask stores to missing rows.
+    mov.u32 %start, %ctaid.y;
+    shl.b32 %start, %start, 4;
+    ld.param.u32 %rows, [m];
+    add.u32 %row, %start, %group;
+    sub.u32 %last, %rows, 1;
+    add.u32 %row8, %row, 8;
+    min.u32 %row, %row, %last;
+    min.u32 %row8, %row8, %last;
+    mad.lo.u32 %index8, %row8, %width, %index;
+    shl.b32 %index8, %index8, 2;
+    cvt.u64.u32 %step, %index8;
+    add.u64 %a8, %a, %step;
+    mad.lo.u32 %index, %row, %width, %index;
+    shl.b32 %index, %index, 2;
+    cvt.u64.u32 %step, %index;
+    add.u64 %a, %a, %step;
+    // One 288-byte tile holds the 16 rows for one Q4_0 block.
+    // Each lane has four packed byte pairs in MMA register order.
+    // The eight scale pairs occupy one separate 32-byte sector.
+    shr.u32 %stride, %width, 5;
+    mad.lo.u32 %index, %id, %stride, %warp;
+    mul.lo.u32 %index, %index, 288;
+    and.b32 %lane, %thread, 31;
+    mad.lo.u32 %addr, %lane, 8, %index;
+    mad.lo.u32 %base, %group, 4, %index;
+    shr.u32 %count, %width, 7;
+    mov.b32 %bias, 0x64006400;
+    mov.b32 %offset, 0x64086408;
+    mov.b32 %scale16, 0x2c002c00;
+    mov.b32 %correction, 0xd480d480;
+    mov.f32 %z, 0f00000000;
+    mov.f32 %acc0, %z;
+    mov.f32 %acc1, %z;
+    mov.f32 %acc2, %z;
+    mov.f32 %acc3, %z;
+    mov.f32 %acc4, %z;
+    mov.f32 %acc5, %z;
+    mov.f32 %acc6, %z;
+    mov.f32 %acc7, %z;
+
+    // When the last tile has eight or fewer valid prompt rows, a whole
+    // CTA can skip the second set of activation loads and matrix products.
+    add.u32 %row, %start, 8;
+    setp.ge.u32 %inactive, %row, %rows;
+    @%inactive bra.uni clipped;
+
+block:
+    .pragma "nounroll";
+    mad.wide.u32 %p, %base, 1, %srcw;
+    mad.wide.u32 %w, %addr, 1, %srcw;
+    ld.global.v2.b32 {%weights0,%weights1}, [%w];
+    ld.global.b32 %scales, [%p+256];
+    mov.b32 {%s0,%s1}, %scales;
+    ld.global.v4.b32 {%b0,%b1,%r0,%r1}, [%a];
+    ld.global.v4.b32 {%b2,%b3,%r2,%r3}, [%a+64];
+
+    // Expand two packed bytes to two halfwords. A half starting at
+    // 0x6400 represents 1024 + its mantissa. Subtract 1032 for the
+    // low nibble, or multiply by 1/16 and subtract 72 for the high
+    // nibble. Both results are exact FP16 integers in [-8,7].
+    prmt.b32 %raw0, %weights0, 0, 0x4140;
+    lop3.b32 %lo0, %raw0, 0x000f000f, %bias, 0xea;
+    lop3.b32 %hi0, %raw0, 0x00f000f0, %bias, 0xea;
+    sub.rn.f16x2 %lo0, %lo0, %offset;
+    fma.rn.f16x2 %hi0, %hi0, %scale16, %correction;
+    prmt.b32 %raw1, %weights0, 0, 0x4342;
+    lop3.b32 %lo1, %raw1, 0x000f000f, %bias, 0xea;
+    lop3.b32 %hi1, %raw1, 0x00f000f0, %bias, 0xea;
+    sub.rn.f16x2 %lo1, %lo1, %offset;
+    fma.rn.f16x2 %hi1, %hi1, %scale16, %correction;
+    prmt.b32 %raw2, %weights1, 0, 0x4140;
+    lop3.b32 %lo2, %raw2, 0x000f000f, %bias, 0xea;
+    lop3.b32 %hi2, %raw2, 0x00f000f0, %bias, 0xea;
+    sub.rn.f16x2 %lo2, %lo2, %offset;
+    fma.rn.f16x2 %hi2, %hi2, %scale16, %correction;
+    prmt.b32 %raw3, %weights1, 0, 0x4342;
+    lop3.b32 %lo3, %raw3, 0x000f000f, %bias, 0xea;
+    lop3.b32 %hi3, %raw3, 0x00f000f0, %bias, 0xea;
+    sub.rn.f16x2 %lo3, %lo3, %offset;
+    fma.rn.f16x2 %hi3, %hi3, %scale16, %correction;
+
+    // Chain two 16-element MMAs per activation component. Apply the
+    // unrounded Q4_0 scale once after the FP32 residual correction.
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%d0, %d1, %d2, %d3}, {%lo0, %lo1, %lo2, %lo3},
+        {%b0, %b1}, {%z, %z, %z, %z};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%d0, %d1, %d2, %d3}, {%hi0, %hi1, %hi2, %hi3},
+        {%b2, %b3}, {%d0, %d1, %d2, %d3};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%d8, %d9, %d10, %d11}, {%lo0, %lo1, %lo2, %lo3},
+        {%r0, %r1}, {%z, %z, %z, %z};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%d8, %d9, %d10, %d11}, {%hi0, %hi1, %hi2, %hi3},
+        {%r2, %r3}, {%d8, %d9, %d10, %d11};
+    cvt.f32.f16 %scale0, %s0;
+    cvt.f32.f16 %scale1, %s1;
+    fma.rn.f32 %d0, %d8, 0f3a000000, %d0;
+    fma.rn.f32 %acc0, %d0, %scale0, %acc0;
+    fma.rn.f32 %d1, %d9, 0f3a000000, %d1;
+    fma.rn.f32 %acc1, %d1, %scale0, %acc1;
+    fma.rn.f32 %d2, %d10, 0f3a000000, %d2;
+    fma.rn.f32 %acc2, %d2, %scale1, %acc2;
+    fma.rn.f32 %d3, %d11, 0f3a000000, %d3;
+    fma.rn.f32 %acc3, %d3, %scale1, %acc3;
+
+    // Rows 8..15 use the same decoded weight fragments and scales.
+    ld.global.v4.b32 {%b0,%b1,%r0,%r1}, [%a8];
+    ld.global.v4.b32 {%b2,%b3,%r2,%r3}, [%a8+64];
+
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%d0, %d1, %d2, %d3}, {%lo0, %lo1, %lo2, %lo3},
+        {%b0, %b1}, {%z, %z, %z, %z};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%d0, %d1, %d2, %d3}, {%hi0, %hi1, %hi2, %hi3},
+        {%b2, %b3}, {%d0, %d1, %d2, %d3};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%d8, %d9, %d10, %d11}, {%lo0, %lo1, %lo2, %lo3},
+        {%r0, %r1}, {%z, %z, %z, %z};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%d8, %d9, %d10, %d11}, {%hi0, %hi1, %hi2, %hi3},
+        {%r2, %r3}, {%d8, %d9, %d10, %d11};
+    fma.rn.f32 %d0, %d8, 0f3a000000, %d0;
+    fma.rn.f32 %acc4, %d0, %scale0, %acc4;
+    fma.rn.f32 %d1, %d9, 0f3a000000, %d1;
+    fma.rn.f32 %acc5, %d1, %scale0, %acc5;
+    fma.rn.f32 %d2, %d10, 0f3a000000, %d2;
+    fma.rn.f32 %acc6, %d2, %scale1, %acc6;
+    fma.rn.f32 %d3, %d11, 0f3a000000, %d3;
+    fma.rn.f32 %acc7, %d3, %scale1, %acc7;
+
+    add.u64 %a8, %a8, 512;
+    add.u64 %a, %a, 512;
+    // Four warps walk alternating blocks of the output group.
+    add.u32 %addr, %addr, 1152;
+    add.u32 %base, %base, 1152;
+    sub.u32 %count, %count, 1;
+    setp.ne.u32 %more, %count, 0;
+    @%more bra block;
+
+    bra.uni publish;
+
+clipped:
+    .pragma "nounroll";
+    mad.wide.u32 %p, %base, 1, %srcw;
+    mad.wide.u32 %w, %addr, 1, %srcw;
+    ld.global.v2.b32 {%weights0,%weights1}, [%w];
+    ld.global.b32 %scales, [%p+256];
+    mov.b32 {%s0,%s1}, %scales;
+    ld.global.v4.b32 {%b0,%b1,%r0,%r1}, [%a];
+    ld.global.v4.b32 {%b2,%b3,%r2,%r3}, [%a+64];
+
+    // Expand two packed bytes to two halfwords. A half starting at
+    // 0x6400 represents 1024 + its mantissa. Subtract 1032 for the
+    // low nibble, or multiply by 1/16 and subtract 72 for the high
+    // nibble. Both results are exact FP16 integers in [-8,7].
+    prmt.b32 %raw0, %weights0, 0, 0x4140;
+    lop3.b32 %lo0, %raw0, 0x000f000f, %bias, 0xea;
+    lop3.b32 %hi0, %raw0, 0x00f000f0, %bias, 0xea;
+    sub.rn.f16x2 %lo0, %lo0, %offset;
+    fma.rn.f16x2 %hi0, %hi0, %scale16, %correction;
+    prmt.b32 %raw1, %weights0, 0, 0x4342;
+    lop3.b32 %lo1, %raw1, 0x000f000f, %bias, 0xea;
+    lop3.b32 %hi1, %raw1, 0x00f000f0, %bias, 0xea;
+    sub.rn.f16x2 %lo1, %lo1, %offset;
+    fma.rn.f16x2 %hi1, %hi1, %scale16, %correction;
+    prmt.b32 %raw2, %weights1, 0, 0x4140;
+    lop3.b32 %lo2, %raw2, 0x000f000f, %bias, 0xea;
+    lop3.b32 %hi2, %raw2, 0x00f000f0, %bias, 0xea;
+    sub.rn.f16x2 %lo2, %lo2, %offset;
+    fma.rn.f16x2 %hi2, %hi2, %scale16, %correction;
+    prmt.b32 %raw3, %weights1, 0, 0x4342;
+    lop3.b32 %lo3, %raw3, 0x000f000f, %bias, 0xea;
+    lop3.b32 %hi3, %raw3, 0x00f000f0, %bias, 0xea;
+    sub.rn.f16x2 %lo3, %lo3, %offset;
+    fma.rn.f16x2 %hi3, %hi3, %scale16, %correction;
+
+    // Chain two 16-element MMAs per activation component. Apply the
+    // unrounded Q4_0 scale once after the FP32 residual correction.
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%d0, %d1, %d2, %d3}, {%lo0, %lo1, %lo2, %lo3},
+        {%b0, %b1}, {%z, %z, %z, %z};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%d0, %d1, %d2, %d3}, {%hi0, %hi1, %hi2, %hi3},
+        {%b2, %b3}, {%d0, %d1, %d2, %d3};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%d8, %d9, %d10, %d11}, {%lo0, %lo1, %lo2, %lo3},
+        {%r0, %r1}, {%z, %z, %z, %z};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%d8, %d9, %d10, %d11}, {%hi0, %hi1, %hi2, %hi3},
+        {%r2, %r3}, {%d8, %d9, %d10, %d11};
+    cvt.f32.f16 %scale0, %s0;
+    cvt.f32.f16 %scale1, %s1;
+    fma.rn.f32 %d0, %d8, 0f3a000000, %d0;
+    fma.rn.f32 %acc0, %d0, %scale0, %acc0;
+    fma.rn.f32 %d1, %d9, 0f3a000000, %d1;
+    fma.rn.f32 %acc1, %d1, %scale0, %acc1;
+    fma.rn.f32 %d2, %d10, 0f3a000000, %d2;
+    fma.rn.f32 %acc2, %d2, %scale1, %acc2;
+    fma.rn.f32 %d3, %d11, 0f3a000000, %d3;
+    fma.rn.f32 %acc3, %d3, %scale1, %acc3;
+
+    add.u64 %a, %a, 512;
+    // Four warps walk alternating blocks of the output group.
+    add.u32 %addr, %addr, 1152;
+    add.u32 %base, %base, 1152;
+    sub.u32 %count, %count, 1;
+    setp.ne.u32 %more, %count, 0;
+    @%more bra clipped;
+
+publish:
+    // Publish two planes of 4 warp sums. Reorder the registers
+    // into pairs of output columns belonging to the same row.
+    mov.u32 %base, sums;
+    mad.lo.u32 %addr, %thread, 8, %base;
+    st.shared.v2.f32 [%addr], {%acc0, %acc2};
+    st.shared.v2.f32 [%addr+1024], {%acc1, %acc3};
+    st.shared.v2.f32 [%addr+2048], {%acc4, %acc6};
+    st.shared.v2.f32 [%addr+3072], {%acc5, %acc7};
+    bar.sync 0;
+
+    // Two warps reduce each plane, one each for even and odd rows.
+    // Read the same two columns from each warp and add in pair order.
+    shr.u32 %plane, %thread, 6;
+    and.b32 %odd, %warp, 1;
+    mad.lo.u32 %row, %plane, 8, %start;
+    add.u32 %row, %row, %odd;
+    add.u32 %row, %row, %pair;
+    setp.ge.u32 %inactive, %row, %rows;
+    @%inactive ret;
+    // Change the warp stride from the 256-byte writer slice to the
+    // 1024-byte reader slice for this row group and parity.
+    mad.lo.u32 %addr, %warp, 768, %addr;
+    ld.shared.v2.f32 {%d0, %d1}, [%addr];
+    ld.shared.v2.f32 {%d2, %d3}, [%addr+256];
+    ld.shared.v2.f32 {%d4, %d5}, [%addr+512];
+    ld.shared.v2.f32 {%d6, %d7}, [%addr+768];
+    add.rn.f32 %d0, %d0, %d2;
+    add.rn.f32 %d1, %d1, %d3;
+    add.rn.f32 %d4, %d4, %d6;
+    add.rn.f32 %d5, %d5, %d7;
+    add.rn.f32 %d0, %d0, %d4;
+    add.rn.f32 %d1, %d1, %d5;
+    ld.param.u64 %c, [dst];
+    ld.param.u32 %pitch, [pitch];
+    mad.lo.u32 %index, %row, %pitch, %col;
+    mad.wide.u32 %c, %index, 4, %c;
+    st.global.f32 [%c], %d0;
+    st.global.f32 [%c+32], %d1;
+    ret;
+}

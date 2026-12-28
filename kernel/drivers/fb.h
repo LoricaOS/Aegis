@@ -55,6 +55,14 @@ void fb_check_amd(void);
  * Checked by printk() before calling fb_write_string(). */
 extern int fb_available;
 
+/* Counters since boot. A present is one completed submission, regardless
+ * of how many rectangles it contains. Direct scanout performs no upload. */
+struct fb_stats {
+    uint64_t frames, full_frames, bytes, present_ns, cursor_moves, errors;
+    int device_cursor;
+};
+void fb_stats_read(struct fb_stats *out);
+
 /* fb_get_phys_info — return framebuffer physical address, width, height, pitch.
  * Returns 1 on success, 0 if no framebuffer available.
  * Used by sys_fb_map to map FB into userspace. */

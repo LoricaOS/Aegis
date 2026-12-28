@@ -11,6 +11,9 @@
 #include "logo_panic.h"
 #include "logo_boot.h"
 #include "pvpanic.h"
+#if defined(CONFIG_USB_DEBUG) && !defined(CONFIG_USB_DEBUG_FTDI)
+#include "usb_debug.h"
+#endif
 
 /* ── Panic Bluescreen ──────────────────────────────────────────────────── */
 
@@ -242,6 +245,9 @@ panic_bluescreen(uint64_t vector, uint64_t rip, uint64_t error_code,
     _panic_draw_string(&x, y, "This information is also on the serial console.", PANIC_DIM);
 
 halt:
+#if defined(CONFIG_USB_DEBUG) && !defined(CONFIG_USB_DEBUG_FTDI)
+    usb_debug_drain(100);
+#endif
     arch_disable_irq();
     for (;;)
         arch_halt();
@@ -303,6 +309,9 @@ panic_halt(const char *msg)
     _panic_draw_string(&x, y, "This information is also on the serial console.", PANIC_DIM);
 
 phalt:
+#if defined(CONFIG_USB_DEBUG) && !defined(CONFIG_USB_DEBUG_FTDI)
+    usb_debug_drain(100);
+#endif
     arch_disable_irq();
     for (;;)
         arch_halt();

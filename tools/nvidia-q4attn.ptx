@@ -1,0 +1,212 @@
+// Qwen4 decode. Each query retains 1..512 FP16 rows [K512 | V512].
+// Each block owns one of 16 FP32 query
+// heads per token, every group of eight shares a KV head. Width = 256.
+.version 8.7
+.target sm_120
+.address_size 64
+
+.visible .entry aegis_q4attn(
+    .param .u64 lhs,
+    .param .u64 rhs,
+    .param .u64 dst,
+    .param .u32 m,
+    .param .u32 n,
+    .param .u32 k
+)
+.reqntid 128, 1, 1
+{
+    .shared .align 4 .b8 scores[2048];
+    .reg .pred %leader, %done, %larger;
+    .reg .u32 %thread, %lane, %head, %kv, %count, %row, %addr, %off, %shared;
+    .reg .u64 %query, %cache, %key, %value, %out;
+    .reg .f32 %q<8>, %s, %other, %x, %y, %sum, %max, %ratio, %a, %b, %old, %cur;
+    .reg .b16 %h<8>;
+    .reg .s32 %step;
+    .reg .b32 %hi, %lo, %bit;
+    .reg .pred %set;
+    .reg .f64 %fraction, %scale, %p, %z;
+
+    mov.u32 %thread, %tid.x;
+    mov.u32 %head, %ctaid.x;
+    mov.u32 %shared, scores;
+    // The blocks are token-major. Each earlier query sees one fewer
+    // row of the compacted causal prefix. m = 16 * query count.
+    and.b32 %kv, %head, 15;
+    shr.u32 %kv, %kv, 3;
+    shr.u32 %row, %thread, 5;
+    and.b32 %lane, %thread, 31;
+    setp.eq.u32 %leader, %lane, 0;
+    ld.param.u64 %query, [lhs];
+    ld.param.u64 %cache, [rhs];
+    ld.param.u64 %out, [dst];
+    ld.param.u32 %count, [k];
+    ld.param.u32 %off, [m];
+    sub.u32 %off, %off, 1;
+    sub.u32 %off, %off, %head;
+    shr.u32 %off, %off, 4;
+    sub.u32 %count, %count, %off;
+    // n=2 shares one prefix. n=3 preserves QSA's per-query ordering.
+    // Before query i there are i*(2*count-i-1)/2 rows of 2048 bytes.
+    ld.param.u32 %off, [n];
+    setp.eq.u32 %done, %off, 3;
+    shr.u32 %off, %head, 4;
+    add.u32 %addr, %count, %count;
+    sub.u32 %addr, %addr, %off;
+    sub.u32 %addr, %addr, 1;
+    mul.lo.u32 %addr, %addr, %off;
+    selp.u32 %addr, %addr, 0, %done;
+    mad.wide.u32 %cache, %addr, 1024, %cache;
+    mad.wide.u32 %cache, %kv, 512, %cache;
+    mad.wide.u32 %key, %row, 2048, %cache;
+    mad.wide.u32 %key, %lane, 2, %key;
+    // GGML's AVX2 F16 x F32 dot accumulates 32 independent streams.
+    // It combines adjacent YMM vectors, then halves each remaining
+    // vector with extractf128, movhlps, and movshdup, in that order.
+    mad.lo.u32 %off, %head, 256, %lane;
+    mad.wide.u32 %query, %off, 4, %query;
+    ld.global.f32 %q0, [%query+0];
+    ld.global.f32 %q1, [%query+128];
+    ld.global.f32 %q2, [%query+256];
+    ld.global.f32 %q3, [%query+384];
+    ld.global.f32 %q4, [%query+512];
+    ld.global.f32 %q5, [%query+640];
+    ld.global.f32 %q6, [%query+768];
+    ld.global.f32 %q7, [%query+896];
+
+    // Four independent warps produce the retained scores in token order.
+    setp.ge.u32 %done, %row, %count;
+    @%done bra JOIN;
+SCORE:
+    .pragma "nounroll";
+    ld.global.b16 %h0, [%key+0];
+    ld.global.b16 %h1, [%key+64];
+    ld.global.b16 %h2, [%key+128];
+    ld.global.b16 %h3, [%key+192];
+    ld.global.b16 %h4, [%key+256];
+    ld.global.b16 %h5, [%key+320];
+    ld.global.b16 %h6, [%key+384];
+    ld.global.b16 %h7, [%key+448];
+    cvt.f32.f16 %x, %h0;
+    mul.f32 %s, %q0, %x;
+    cvt.f32.f16 %x, %h1;
+    fma.rn.f32 %s, %q1, %x, %s;
+    cvt.f32.f16 %x, %h2;
+    fma.rn.f32 %s, %q2, %x, %s;
+    cvt.f32.f16 %x, %h3;
+    fma.rn.f32 %s, %q3, %x, %s;
+    cvt.f32.f16 %x, %h4;
+    fma.rn.f32 %s, %q4, %x, %s;
+    cvt.f32.f16 %x, %h5;
+    fma.rn.f32 %s, %q5, %x, %s;
+    cvt.f32.f16 %x, %h6;
+    fma.rn.f32 %s, %q6, %x, %s;
+    cvt.f32.f16 %x, %h7;
+    fma.rn.f32 %s, %q7, %x, %s;
+    shfl.sync.bfly.b32 %other, %s, 8, 31, 0xffffffff;
+    add.f32 %s, %s, %other;
+    shfl.sync.bfly.b32 %other, %s, 16, 31, 0xffffffff;
+    add.f32 %s, %s, %other;
+    shfl.sync.bfly.b32 %other, %s, 4, 31, 0xffffffff;
+    add.f32 %s, %s, %other;
+    shfl.sync.bfly.b32 %other, %s, 2, 31, 0xffffffff;
+    add.f32 %s, %s, %other;
+    shfl.sync.bfly.b32 %other, %s, 1, 31, 0xffffffff;
+    add.f32 %s, %s, %other;
+    mul.f32 %s, %s, 0f3d800000; // 1/sqrt(256)
+    mad.lo.u32 %addr, %row, 4, %shared;
+    @%leader st.shared.f32 [%addr], %s;
+    add.u64 %key, %key, 8192;
+    add.u32 %row, %row, 4;
+    setp.lt.u32 %done, %row, %count;
+    @%done bra SCORE;
+
+JOIN:
+    bar.sync 0;
+    // Each thread owns an adjacent pair of output components. A common
+    // running maximum keeps both the sum and the numerators in range.
+    mad.wide.u32 %value, %thread, 4, %cache;
+    mad.lo.u32 %off, %head, 128, %thread;
+    mad.wide.u32 %out, %off, 8, %out;
+    mov.f32 %a, 0f00000000;
+    mov.f32 %b, 0f00000000;
+    mov.f32 %sum, 0f00000000;
+    mov.f32 %max, 0fff800000;
+VALUE:
+    .pragma "nounroll";
+    ld.global.v2.b16 {%h0,%h1}, [%value+1024];
+    ld.shared.f32 %s, [%shared];
+    sub.f32 %ratio, %s, %max;
+    abs.f32 %ratio, %ratio;
+    // Match the scalar expf range reduction used by GGML on musl.
+    // x = -abs(s - max), so a difference over 104 underflows to zero,
+    // including the very first comparison against negative infinity.
+    // Write x * 32/log(2) = step + fraction with |fraction| <= 0.5.
+    min.f32 %ratio, %ratio, 0f42d00000;
+    cvt.f64.f32 %z, %ratio;
+    mul.rn.f64 %z, %z, 0dc0471547652b82fe;
+    cvt.rni.s32.f64 %step, %z;
+    cvt.rn.f64.s32 %p, %step;
+    sub.rn.f64 %fraction, %z, %p;
+
+    // Build 2^(step/32) from exponent bits and the five binary roots.
+    // This keeps the shader self-contained, with no constant table.
+    shr.s32 %hi, %step, 5;
+    add.s32 %hi, %hi, 1023;
+    shl.b32 %hi, %hi, 20;
+    mov.b32 %lo, 0;
+    mov.b64 %scale, {%lo, %hi};
+    and.b32 %bit, %step, 1;
+    setp.ne.u32 %set, %bit, 0;
+    @%set mul.rn.f64 %scale, %scale, 0d3ff059b0d3158574;
+    and.b32 %bit, %step, 2;
+    setp.ne.u32 %set, %bit, 0;
+    @%set mul.rn.f64 %scale, %scale, 0d3ff0b5586cf9890f;
+    and.b32 %bit, %step, 4;
+    setp.ne.u32 %set, %bit, 0;
+    @%set mul.rn.f64 %scale, %scale, 0d3ff172b83c7d517b;
+    and.b32 %bit, %step, 8;
+    setp.ne.u32 %set, %bit, 0;
+    @%set mul.rn.f64 %scale, %scale, 0d3ff306fe0a31b715;
+    and.b32 %bit, %step, 16;
+    setp.ne.u32 %set, %bit, 0;
+    @%set mul.rn.f64 %scale, %scale, 0d3ff6a09e667f3bcd;
+
+    // Approximate 2^(fraction/32) in binary64, rounding only the final
+    // weight to FP32. Coefficients from musl exp2f_data.c, poly_scaled
+    // (Arm Limited, 2017-2018, MIT).
+    mul.rn.f64 %p, %fraction, 0d3ebc6af84b912394;
+    add.rn.f64 %p, %p, 0d3f2ebfce50fac4f3;
+    mul.rn.f64 %z, %fraction, 0d3f962e42ff0c52d6;
+    add.rn.f64 %z, %z, 0d3ff0000000000000;
+    mul.rn.f64 %fraction, %fraction, %fraction;
+    mul.rn.f64 %p, %p, %fraction;
+    add.rn.f64 %p, %p, %z;
+    mul.rn.f64 %p, %p, %scale;
+    cvt.rn.f32.f64 %ratio, %p;
+    setp.gt.f32 %larger, %s, %max;
+    selp.f32 %old, %ratio, 0f3f800000, %larger;
+    selp.f32 %cur, 0f3f800000, %ratio, %larger;
+    max.f32 %max, %s, %max;
+    cvt.f32.f16 %x, %h0;
+    cvt.f32.f16 %y, %h1;
+    fma.rn.f32 %sum, %old, %sum, %cur;
+    mul.f32 %a, %a, %old;
+    mul.f32 %b, %b, %old;
+    fma.rn.f32 %a, %x, %cur, %a;
+    fma.rn.f32 %b, %y, %cur, %b;
+    add.u32 %shared, %shared, 4;
+    add.u64 %value, %value, 2048;
+    sub.u32 %count, %count, 1;
+    setp.ne.u32 %done, %count, 0;
+    @%done bra VALUE;
+    // The partition function lies in [1, 512]. Refine the hardware
+    // reciprocal with the normal-range correction used by rcp.rn.
+    rcp.approx.ftz.f32 %x, %sum;
+    neg.f32 %y, %sum;
+    fma.rn.f32 %y, %x, %y, 0f3f800000;
+    fma.rn.f32 %sum, %x, %y, %x;
+    mul.f32 %a, %a, %sum;
+    mul.f32 %b, %b, %sum;
+    st.global.v2.f32 [%out], {%a,%b};
+    ret;
+}

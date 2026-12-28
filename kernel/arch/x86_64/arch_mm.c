@@ -45,6 +45,8 @@ typedef struct {
 #define MB2_TAG_ACPI_NEW 15   /* ACPI 2.0+ RSDP (64-bit, XSDT) */
 #define MB2_MEM_AVAIL    1
 #define MAX_REGIONS      32
+/* Keep space to reclaim every module even with a full firmware RAM map. */
+#define REGION_CAPACITY  (MAX_REGIONS + BOOTINFO_MAX_MODULES)
 
 /* Multiboot2 framebuffer info tag (type 8) */
 typedef struct {
@@ -63,7 +65,7 @@ typedef struct {
  * Usable RAM regions (type=1 from multiboot2)
  * -------------------------------------------------------------------------- */
 
-static aegis_mem_region_t regions[MAX_REGIONS];
+static aegis_mem_region_t regions[REGION_CAPACITY];
 static uint32_t           region_count = 0;
 
 /* Physical slide of the kernel image: PA(sym) = sym - KERN_VMA + slide.
@@ -93,7 +95,7 @@ static char s_cmdline[256];          /* kernel command line from GRUB */
  * GRUB may place the multiboot2 info above 1MB (in allocatable RAM), so
  * we must reserve those pages before the PMM marks them free.
  * If mb_info is already below 1MB the slot [1] has len=0 and is a no-op. */
-static aegis_mem_region_t x86_reserved[5] = {
+static aegis_mem_region_t x86_reserved[2 + BOOTINFO_MAX_MODULES] = {
     { 0x0UL, 0x100000UL },  /* first 1MB: BIOS data, VGA hole, ISA ROMs */
     { 0x0UL, 0x0UL },       /* multiboot2 info — filled by arch_mm_init */
     { 0x0UL, 0x0UL },       /* module 0 (rootfs) — filled by arch_mm_init */
@@ -177,7 +179,7 @@ void arch_mm_ingest(const aegis_bootinfo_t *bi)
         x86_reserved[2].base = s_module_phys & ~0xFFFUL;
         x86_reserved[2].len  = ((s_module_phys + s_module_size + 0xFFF) & ~0xFFFUL)
                                - x86_reserved[2].base;
-        if (region_count < MAX_REGIONS) {
+        if (region_count < REGION_CAPACITY) {
             regions[region_count].base = x86_reserved[2].base;
             regions[region_count].len  = x86_reserved[2].len;
             region_count++;
@@ -189,7 +191,7 @@ void arch_mm_ingest(const aegis_bootinfo_t *bi)
         x86_reserved[3].base = s_module2_phys & ~0xFFFUL;
         x86_reserved[3].len  = ((s_module2_phys + s_module2_size + 0xFFF) & ~0xFFFUL)
                                - x86_reserved[3].base;
-        if (region_count < MAX_REGIONS) {
+        if (region_count < REGION_CAPACITY) {
             regions[region_count].base = x86_reserved[3].base;
             regions[region_count].len  = x86_reserved[3].len;
             region_count++;
@@ -201,12 +203,24 @@ void arch_mm_ingest(const aegis_bootinfo_t *bi)
         x86_reserved[4].base = s_module3_phys & ~0xFFFUL;
         x86_reserved[4].len  = ((s_module3_phys + s_module3_size + 0xFFF) & ~0xFFFUL)
                                - x86_reserved[4].base;
-        if (region_count < MAX_REGIONS) {
+        if (region_count < REGION_CAPACITY) {
             regions[region_count].base = x86_reserved[4].base;
             regions[region_count].len  = x86_reserved[4].len;
             region_count++;
         }
     }
+
+#ifdef CONFIG_NVIDIA_FIRMWARE
+    /* This Limine payload is packed in whole pages. Reserve the exact range
+     * until the NVIDIA probe has finished. PVH uses this intake too, but its
+     * extra modules have no such convention. */
+    uint64_t phys = bi->module[3].phys, bytes = bi->module[3].size;
+    if (g_boot_limine && phys && bytes && !((phys | bytes) & 4095u) &&
+        bytes <= UINT64_MAX - phys && region_count < REGION_CAPACITY) {
+        x86_reserved[5] = (aegis_mem_region_t){ .base = phys, .len = bytes };
+        regions[region_count++] = x86_reserved[5];
+    }
+#endif
 
     fb_ingest(bi->fb.addr_phys, bi->fb.pitch, bi->fb.width, bi->fb.height,
               bi->fb.bpp, 1 /* Limine ingest is RGB-only already */);
@@ -397,6 +411,15 @@ arch_get_module3(uint64_t *phys_out, uint64_t *size_out)
     *size_out = s_module3_size;
     return 1;
 }
+
+#ifdef CONFIG_NVIDIA_FIRMWARE
+void
+arch_get_module4(uint64_t *phys_out, uint64_t *size_out)
+{
+    *phys_out = x86_reserved[5].base;
+    *size_out = x86_reserved[5].len;
+}
+#endif
 
 const char *
 arch_get_cmdline(void)

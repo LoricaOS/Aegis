@@ -185,7 +185,8 @@ static int pmm_page_in_usable_ram(uint64_t addr)
     return 0;
 }
 
-void pmm_reserve_region(uint64_t base, uint64_t len)
+/* Caller holds pmm_lock. Bitmap growth only reserves newly tracked pages. */
+static void pmm_reserve_locked(uint64_t base, uint64_t len, uint64_t first_page)
 {
     if (len == 0)
         return;
@@ -193,17 +194,23 @@ void pmm_reserve_region(uint64_t base, uint64_t len)
     /* Align base down, end up — reserve conservatively. Saturated, so the
      * rounding-up cannot wrap to a small end and leave the region unreserved
      * (which would hand firmware-owned pages out as free). */
-    uint64_t start = base & ~(PAGE_SIZE - 1);
-    uint64_t end   = sat_add(sat_add(base, len), PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
-
-    irqflags_t fl = spin_lock_irqsave(&pmm_lock);
-    for (uint64_t idx = start / PAGE_SIZE; idx < end / PAGE_SIZE && idx < s_bitmap_pages; idx++) {
+    uint64_t start = base / PAGE_SIZE;
+    uint64_t end = sat_add(sat_add(base, len), PAGE_SIZE - 1) / PAGE_SIZE;
+    if (start < first_page)
+        start = first_page;
+    for (uint64_t idx = start; idx < end && idx < s_bitmap_pages; idx++) {
         uint8_t bit = (uint8_t)(1U << (idx % 8));
         if (!(s_bitmap[idx / 8] & bit)) {
             s_bitmap[idx / 8] |= bit;
             s_free_pages--;
         }
     }
+}
+
+void pmm_reserve_region(uint64_t base, uint64_t len)
+{
+    irqflags_t fl = spin_lock_irqsave(&pmm_lock);
+    pmm_reserve_locked(base, len, 0);
     spin_unlock_irqrestore(&pmm_lock, fl);
 }
 
@@ -355,7 +362,8 @@ void pmm_init_late(void)
         return;
     }
 
-    uint64_t boot_bytes = s_bitmap_pages / 8;
+    uint64_t boot_pages = s_bitmap_pages;
+    uint64_t boot_bytes = boot_pages / 8;
 
     irqflags_t fl = spin_lock_irqsave(&pmm_lock);
 
@@ -386,6 +394,15 @@ void pmm_init_late(void)
     s_managed_pages += high_free;
     s_free_pages    += high_free;
     s_alloc_hint_byte = 0;
+
+    /* Boot modules are listed as usable so their pages can be reclaimed
+     * after consumption. The bootstrap bitmap never saw their high pages.
+     * Apply the corresponding reservations before publishing the new map. */
+    uint32_t nreserved = arch_mm_reserved_region_count();
+    const aegis_mem_region_t *reserved = arch_mm_get_reserved_regions();
+    for (uint32_t i = 0; i < nreserved; ++i)
+        if (pmm_region_ok(reserved[i].base, reserved[i].len))
+            pmm_reserve_locked(reserved[i].base, reserved[i].len, boot_pages);
 
     spin_unlock_irqrestore(&pmm_lock, fl);
 

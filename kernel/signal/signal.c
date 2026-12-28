@@ -179,15 +179,31 @@ signal_deliver(cpu_state_t *s)
  * SysV red zone below RSP. Keep the entire frame below it, including the
  * FP snapshot at the top. A fresh alternate stack has no live red zone. */
 static uint64_t
-signal_frame_rsp(const aegis_process_t *proc, const k_sigaction_t *sa, uint64_t rsp)
+signal_frame_rsp(const aegis_process_t *proc, const k_sigaction_t *sa, uint64_t rsp,
+                 uint64_t bytes)
 {
-    uint64_t top = rsp - 128;
-    if ((sa->sa_flags & SA_ONSTACK) && proc->altstack_size != 0) {
+    uint64_t top = rsp - 128, floor = 0;
+    if (proc->altstack_size) {
         uint64_t lo = proc->altstack_sp, hi = lo + proc->altstack_size;
-        if (!(rsp > lo && rsp <= hi))
+        if (rsp > lo && rsp <= hi) {
+            floor = lo;
+        } else if (sa->sa_flags & SA_ONSTACK) {
+            floor = lo;
             top = hi;
+        }
     }
-    return ((top - sizeof(rt_sigframe_t)) & ~15ULL) - 8;
+    uint64_t addr = ((top - bytes) & ~15ULL) - 8;
+    return addr < floor ? 0 : addr;
+}
+
+static int
+signal_write_frame(uint64_t rsp, const rt_sigframe_t *sf, const aegis_task_t *task)
+{
+    if (copy_to_user((void *)rsp, sf, sizeof(*sf)))
+        return -1;
+    uint64_t tail = x86_signal_tail(sf);
+    return tail && copy_to_user((void *)(rsp + sizeof(*sf)),
+                                task->fpu_state + XSTATE_AVX_BYTES, tail);
 }
 
 /*
@@ -233,8 +249,6 @@ signal_deliver(cpu_state_t *s)
         signal_terminate(proc, signum);  /* bad restorer address */
     }
 
-    uint64_t new_rsp = signal_frame_rsp(proc, sa, s->rsp);
-
     rt_sigframe_t sf;
     __builtin_memset(&sf, 0, sizeof(sf));
     sf.pretcode            = (uint64_t)sa->sa_restorer;
@@ -262,7 +276,10 @@ signal_deliver(cpu_state_t *s)
 
     /* Validate the destination before writing — terminate if the frame
      * address is not in user space (signal stack overflow or bad RSP). */
-    if (!user_ptr_writable(new_rsp, sizeof(sf))) {
+    signal_save_fp(&sf, task);
+    uint64_t bytes = sizeof(sf) + x86_signal_tail(&sf);
+    uint64_t new_rsp = signal_frame_rsp(proc, sa, s->rsp, bytes);
+    if (!new_rsp || !user_ptr_writable(new_rsp, bytes)) {
         signal_terminate(proc, signum);  /* bad sigframe address */
     }
 
@@ -273,9 +290,8 @@ signal_deliver(cpu_state_t *s)
      * the rest of the kernel (isr_post_dispatch, printk, etc.) can access
      * kva-mapped objects.  isr_post_dispatch will restore the saved CR3
      * from the stack slot after this function returns. */
-    signal_save_fp(&sf, task);
     vmm_switch_to(proc->pml4_phys);
-    uint64_t uncopied = copy_to_user((void *)new_rsp, &sf, sizeof(sf));
+    int uncopied = signal_write_frame(new_rsp, &sf, task);
     vmm_switch_to(vmm_get_master_pml4());
     if (uncopied)
         signal_terminate(proc, signum);
@@ -342,8 +358,6 @@ signal_deliver_sysret(syscall_frame_t *frame, uint64_t *saved_rdi_ptr)
         signal_terminate(proc, signum);  /* bad restorer address */
     }
 
-    uint64_t new_rsp = signal_frame_rsp(proc, sa, frame->user_rsp);
-
     rt_sigframe_t sf;
     __builtin_memset(&sf, 0, sizeof(sf));
     sf.pretcode          = (uint64_t)sa->sa_restorer;
@@ -374,12 +388,14 @@ signal_deliver_sysret(syscall_frame_t *frame, uint64_t *saved_rdi_ptr)
     sf.gregs[REG_RSP]    = (int64_t)frame->user_rsp;
     sf.uc_sigmask        = proc->signal_mask;
 
-    if (!user_ptr_writable(new_rsp, sizeof(sf))) {
+    signal_save_fp(&sf, task);
+    uint64_t bytes = sizeof(sf) + x86_signal_tail(&sf);
+    uint64_t new_rsp = signal_frame_rsp(proc, sa, frame->user_rsp, bytes);
+    if (!new_rsp || !user_ptr_writable(new_rsp, bytes)) {
         signal_terminate(proc, signum);  /* bad sigframe address */
     }
 
-    signal_save_fp(&sf, task);
-    if (copy_to_user((void *)new_rsp, &sf, sizeof(sf)))
+    if (signal_write_frame(new_rsp, &sf, task))
         signal_terminate(proc, signum);
 
     /* Patch sysret frame: return to handler instead of original RIP */

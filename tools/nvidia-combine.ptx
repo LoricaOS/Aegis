@@ -1,0 +1,186 @@
+// Combine [local max, local weight sum, unnormalized values] from
+// each visible 512-token range of a prompt row. One warp per query head. A lane
+// owns two components for 0.5B or four components for 1.5B.
+// Packing modes: 0 plain FP32, 1 compact high halves, 2 high + residual.
+.version 8.7
+.target sm_120
+.address_size 64
+
+.visible .entry aegis_combine(
+    .param .u64 lhs,
+    .param .u64 rhs,
+    .param .u64 dst,
+    .param .u32 m,
+    .param .u32 n,
+    .param .u32 k,
+    .param .u32 rows,
+    .param .u32 pack
+)
+.reqntid 128, 1, 1
+{
+    .reg .pred %outside, %wide, %larger, %more;
+    .reg .u32 %thread, %cta, %heads, %head, %lane, %width, %count, %offset;
+    .reg .u32 %row, %pitch;
+    .reg .u64 %input, %out, %partial, %values, %stride;
+    .reg .f32 %v<4>, %acc<4>, %part, %peak, %z, %maxval;
+    .reg .f32 %diff, %ratio, %old, %cur, %x, %y;
+    .reg .pred %packed, %compact;
+    .reg .u32 %slot, %partIndex;
+    .reg .u64 %packedOut;
+    .reg .u32 %mode, %component;
+    .reg .b32 %pair;
+    .reg .b16 %lo, %hi, %rlo, %rhi;
+    .reg .f32 %rounded<2>, %error<2>;
+
+    ld.param.u32 %mode, [pack];
+    setp.eq.u32 %compact, %mode, 1;
+    setp.eq.or.u32 %packed, %mode, 2, %compact;
+
+    mov.u32 %thread, %tid.x;
+    mov.u32 %cta, %ctaid.x;
+    shr.u32 %head, %thread, 5;
+    mad.lo.u32 %head, %cta, 4, %head;
+    ld.param.u32 %heads, [m];
+    setp.ge.u32 %outside, %head, %heads;
+    @%outside ret;
+
+    ld.param.u64 %input, [lhs];
+    ld.param.u64 %out, [dst];
+    ld.param.u32 %width, [n];
+    ld.param.u32 %count, [k];
+    mov.u32 %row, %ctaid.z;
+    // Records are pitched for the longest row. Skip untouched tails
+    // when a batch crosses a range boundary.
+    ld.param.u32 %pitch, [rows];
+    add.u32 %pitch, %pitch, %count;
+    add.u32 %pitch, %pitch, 510;
+    shr.u32 %pitch, %pitch, 9;
+    add.u32 %count, %count, %row;
+    add.u32 %count, %count, 511;
+    shr.u32 %count, %count, 9;
+    mad.lo.u32 %head, %row, %heads, %head;
+    setp.eq.u32 %wide, %width, 128;
+    and.b32 %lane, %thread, 31;
+    mad.lo.u32 %offset, %head, %width, %lane;
+    mov.u32 %component, %offset;
+    add.u32 %width, %width, 2;
+    mul.wide.u32 %stride, %width, 4;
+    mul.lo.u32 %offset, %head, %pitch;
+    mul.lo.u32 %offset, %offset, %width;
+    mad.wide.u32 %partial, %offset, 4, %input;
+    mad.wide.u32 %values, %lane, 4, %partial;
+
+    mov.f32 %maxval, 0fff800000;
+    mov.f32 %z, 0f00000000;
+    mov.f32 %acc0, 0f00000000;
+    mov.f32 %acc1, 0f00000000;
+    mov.f32 %acc2, 0f00000000;
+    mov.f32 %acc3, 0f00000000;
+merge:
+    .pragma "nounroll";
+    ld.global.f32 %peak, [%partial];
+    ld.global.f32 %part, [%partial+4];
+    ld.global.f32 %v0, [%values+8];
+    ld.global.f32 %v1, [%values+136];
+    @%wide ld.global.f32 %v2, [%values+264];
+    @%wide ld.global.f32 %v3, [%values+392];
+
+    // Rescale both the numerator and the denominator into the larger
+    // peak's frame. At least one factor is one, the other is in [0,1].
+    setp.gt.f32 %larger, %peak, %maxval;
+    sub.rn.f32 %diff, %peak, %maxval;
+    max.f32 %maxval, %peak, %maxval;
+    abs.f32 %diff, %diff;
+    mul.rn.f32 %diff, %diff, 0fbfb8aa3b;
+    ex2.approx.f32 %ratio, %diff;
+    selp.f32 %old, %ratio, 0f3f800000, %larger;
+    selp.f32 %cur, 0f3f800000, %ratio, %larger;
+    mul.rn.f32 %z, %z, %old;
+    fma.rn.f32 %z, %part, %cur, %z;
+    mul.rn.f32 %acc0, %acc0, %old;
+    fma.rn.f32 %acc0, %v0, %cur, %acc0;
+    mul.rn.f32 %acc1, %acc1, %old;
+    fma.rn.f32 %acc1, %v1, %cur, %acc1;
+    @%wide mul.rn.f32 %acc2, %acc2, %old;
+    @%wide fma.rn.f32 %acc2, %v2, %cur, %acc2;
+    @%wide mul.rn.f32 %acc3, %acc3, %old;
+    @%wide fma.rn.f32 %acc3, %v3, %cur, %acc3;
+
+    add.u64 %partial, %partial, %stride;
+    add.u64 %values, %values, %stride;
+    sub.u32 %count, %count, 1;
+    setp.ne.u32 %more, %count, 0;
+    @%more bra merge;
+
+    rcp.approx.f32 %x, %z;
+    neg.f32 %y, %z;
+    fma.rn.f32 %y, %x, %y, 0f3f800000;
+    fma.rn.f32 %z, %x, %y, %x;
+    mul.rn.f32 %acc0, %acc0, %z;
+    mul.rn.f32 %acc1, %acc1, %z;
+    @%wide mul.rn.f32 %acc2, %acc2, %z;
+    @%wide mul.rn.f32 %acc3, %acc3, %z;
+
+    @!%packed bra store;
+    // Within 16 elements, pairs i and i+8 share one MMA fragment.
+    // Bits 2:1 select a record. Bit 3 chooses the pair within it,
+    // bit 0 the half. Only the 16-byte record carries residuals.
+    and.b32 %slot, %component, 0xfffffff0;
+    and.b32 %partIndex, %component, 6;
+    mad.lo.u32 %slot, %partIndex, 2, %slot;
+    and.b32 %partIndex, %component, 1;
+    @!%compact add.u32 %slot, %slot, %slot;
+    or.b32 %slot, %slot, %partIndex;
+    and.b32 %partIndex, %component, 8;
+    shr.u32 %partIndex, %partIndex, 2;
+    or.b32 %slot, %slot, %partIndex;
+    mad.wide.u32 %packedOut, %slot, 2, %out;
+
+    cvt.rn.f16x2.f32 %pair, %acc1, %acc0;
+    mov.b32 {%lo, %hi}, %pair;
+    @%compact bra compact;
+    cvt.f32.f16 %rounded0, %lo;
+    cvt.f32.f16 %rounded1, %hi;
+    sub.rn.f32 %error0, %acc0, %rounded0;
+    sub.rn.f32 %error1, %acc1, %rounded1;
+    mul.rn.f32 %error0, %error0, 0f45000000;
+    mul.rn.f32 %error1, %error1, 0f45000000;
+    cvt.rn.f16x2.f32 %pair, %error1, %error0;
+    mov.b32 {%rlo, %rhi}, %pair;
+    st.global.b16 [%packedOut], %lo;
+    st.global.b16 [%packedOut+8], %rlo;
+    st.global.b16 [%packedOut+128], %hi;
+    st.global.b16 [%packedOut+136], %rhi;
+    @!%wide ret;
+    cvt.rn.f16x2.f32 %pair, %acc3, %acc2;
+    mov.b32 {%lo, %hi}, %pair;
+    cvt.f32.f16 %rounded0, %lo;
+    cvt.f32.f16 %rounded1, %hi;
+    sub.rn.f32 %error0, %acc2, %rounded0;
+    sub.rn.f32 %error1, %acc3, %rounded1;
+    mul.rn.f32 %error0, %error0, 0f45000000;
+    mul.rn.f32 %error1, %error1, 0f45000000;
+    cvt.rn.f16x2.f32 %pair, %error1, %error0;
+    mov.b32 {%rlo, %rhi}, %pair;
+    st.global.b16 [%packedOut+256], %lo;
+    st.global.b16 [%packedOut+264], %rlo;
+    st.global.b16 [%packedOut+384], %hi;
+    st.global.b16 [%packedOut+392], %rhi;
+    ret;
+compact:
+    st.global.b16 [%packedOut], %lo;
+    st.global.b16 [%packedOut+64], %hi;
+    @!%wide ret;
+    cvt.rn.f16x2.f32 %pair, %acc3, %acc2;
+    mov.b32 {%lo, %hi}, %pair;
+    st.global.b16 [%packedOut+128], %lo;
+    st.global.b16 [%packedOut+192], %hi;
+    ret;
+store:
+    mad.wide.u32 %out, %component, 4, %out;
+    st.global.f32 [%out], %acc0;
+    st.global.f32 [%out+128], %acc1;
+    @%wide st.global.f32 [%out+256], %acc2;
+    @%wide st.global.f32 [%out+384], %acc3;
+    ret;
+}

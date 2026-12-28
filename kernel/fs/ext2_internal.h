@@ -36,10 +36,9 @@ void       ext2_lock_release(irqflags_t fl);
 #define CACHE_SLOTS 16
 #endif
 
-/* Cap for ext2_read's multi-block direct-read run (bytes).  64 KiB = 16
- * 4 KiB blocks: well under the NVMe driver's 128 KiB per-command bounce
- * ceiling, big enough to amortize the per-command submit+poll cost. */
-#define EXT2_READ_RUN_BYTES 65536u
+/* Match the 128 KiB NVMe bounce limit for sequential faults. Drivers
+ * with smaller command limits split the request at the device layer. */
+#define EXT2_READ_RUN_BYTES 131072u
 
 /* A second level for repeated reads from installed roots. Only the small
  * write-back cache can own mutable blocks. Keep its scan cost independent

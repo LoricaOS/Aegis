@@ -1,0 +1,104 @@
+// Combine [local max, local weight sum, unnormalized values] from
+// ceil(K / 64) disjoint key ranges. One warp per query head. A lane
+// owns two components for 0.5B or four components for 1.5B.
+.version 8.7
+.target sm_120
+.address_size 64
+
+.visible .entry aegis_merge(
+    .param .u64 lhs,
+    .param .u64 rhs,
+    .param .u64 dst,
+    .param .u32 m,
+    .param .u32 n,
+    .param .u32 k
+)
+.reqntid 128, 1, 1
+{
+    .reg .pred %outside, %wide, %larger, %more;
+    .reg .u32 %thread, %cta, %heads, %head, %lane, %width, %count, %offset;
+    .reg .u64 %input, %out, %partial, %values, %stride;
+    .reg .f32 %v<4>, %acc<4>, %part, %peak, %z, %maxval;
+    .reg .f32 %diff, %ratio, %old, %cur, %x, %y;
+
+    mov.u32 %thread, %tid.x;
+    mov.u32 %cta, %ctaid.x;
+    shr.u32 %head, %thread, 5;
+    mad.lo.u32 %head, %cta, 4, %head;
+    ld.param.u32 %heads, [m];
+    setp.ge.u32 %outside, %head, %heads;
+    @%outside ret;
+
+    ld.param.u64 %input, [lhs];
+    ld.param.u64 %out, [dst];
+    ld.param.u32 %width, [n];
+    ld.param.u32 %count, [k];
+    add.u32 %count, %count, 63;
+    shr.u32 %count, %count, 6;
+    setp.eq.u32 %wide, %width, 128;
+    and.b32 %lane, %thread, 31;
+    mad.lo.u32 %offset, %head, %width, %lane;
+    mad.wide.u32 %out, %offset, 4, %out;
+    add.u32 %width, %width, 2;
+    mul.wide.u32 %stride, %width, 4;
+    mul.lo.u32 %offset, %head, %count;
+    mul.lo.u32 %offset, %offset, %width;
+    mad.wide.u32 %partial, %offset, 4, %input;
+    mad.wide.u32 %values, %lane, 4, %partial;
+
+    mov.f32 %maxval, 0fff800000;
+    mov.f32 %z, 0f00000000;
+    mov.f32 %acc0, 0f00000000;
+    mov.f32 %acc1, 0f00000000;
+    mov.f32 %acc2, 0f00000000;
+    mov.f32 %acc3, 0f00000000;
+merge:
+    .pragma "nounroll";
+    ld.global.f32 %peak, [%partial];
+    ld.global.f32 %part, [%partial+4];
+    ld.global.f32 %v0, [%values+8];
+    ld.global.f32 %v1, [%values+136];
+    @%wide ld.global.f32 %v2, [%values+264];
+    @%wide ld.global.f32 %v3, [%values+392];
+
+    // Rescale both the numerator and the denominator into the larger
+    // peak's frame. At least one factor is one, the other is in [0,1].
+    setp.gt.f32 %larger, %peak, %maxval;
+    sub.rn.f32 %diff, %peak, %maxval;
+    max.f32 %maxval, %peak, %maxval;
+    abs.f32 %diff, %diff;
+    mul.rn.f32 %diff, %diff, 0fbfb8aa3b;
+    ex2.approx.f32 %ratio, %diff;
+    selp.f32 %old, %ratio, 0f3f800000, %larger;
+    selp.f32 %cur, 0f3f800000, %ratio, %larger;
+    mul.rn.f32 %z, %z, %old;
+    fma.rn.f32 %z, %part, %cur, %z;
+    mul.rn.f32 %acc0, %acc0, %old;
+    fma.rn.f32 %acc0, %v0, %cur, %acc0;
+    mul.rn.f32 %acc1, %acc1, %old;
+    fma.rn.f32 %acc1, %v1, %cur, %acc1;
+    @%wide mul.rn.f32 %acc2, %acc2, %old;
+    @%wide fma.rn.f32 %acc2, %v2, %cur, %acc2;
+    @%wide mul.rn.f32 %acc3, %acc3, %old;
+    @%wide fma.rn.f32 %acc3, %v3, %cur, %acc3;
+
+    add.u64 %partial, %partial, %stride;
+    add.u64 %values, %values, %stride;
+    sub.u32 %count, %count, 1;
+    setp.ne.u32 %more, %count, 0;
+    @%more bra merge;
+
+    rcp.approx.f32 %x, %z;
+    neg.f32 %y, %z;
+    fma.rn.f32 %y, %x, %y, 0f3f800000;
+    fma.rn.f32 %z, %x, %y, %x;
+    mul.rn.f32 %acc0, %acc0, %z;
+    mul.rn.f32 %acc1, %acc1, %z;
+    @%wide mul.rn.f32 %acc2, %acc2, %z;
+    @%wide mul.rn.f32 %acc3, %acc3, %z;
+    st.global.f32 [%out], %acc0;
+    st.global.f32 [%out+128], %acc1;
+    @%wide st.global.f32 [%out+256], %acc2;
+    @%wide st.global.f32 [%out+384], %acc3;
+    ret;
+}

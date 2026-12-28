@@ -208,6 +208,7 @@ smp_start_aps(void)
         }
     }
 
+    arch_xstate_activate();
     printk("[SMP] OK: %u CPUs online\n", g_cpu_count);
 
     /* Now that more than one CPU may run concurrently, tag every kernel printk
@@ -308,6 +309,8 @@ ap_entry(void)
         tlb_poll_incoming();
         __asm__ volatile("pause" ::: "memory");
     }
+
+    arch_xstate_activate();
 
     /* Adopt this CPU's pre-spawned idle task as our current task and switch
      * into it, mirroring sched_start on the BSP.  The idle task's body is the

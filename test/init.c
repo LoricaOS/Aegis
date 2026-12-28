@@ -532,6 +532,35 @@ static __attribute__((noinline)) int check_shared_brk(void)
     return sys3(SYS_brk, 0, 0, 0) == base + 12288 && heap[12287] == 0x93 ? 0 : 8;
 }
 
+/* Make more disjoint holes than the small mmap cache can hold. Every
+ * replacement must reuse a hole, leave its neighbour alone and return
+ * zeroed pages. Then release the whole span and reuse it in one piece. */
+static int fragmented_mmap(void)
+{
+    enum { pairs = 512, block = 65536, span = 2 * block * pairs };
+    long base = sys6(SYS_mmap, 0, span, PROT_RW, MAP_ANON_PRIV, -1, 0);
+    if (base <= 0) return 1;
+    for (unsigned i = 0; i < pairs; i++) {
+        long slot = base + i * 2 * block;
+        *(volatile unsigned *)(slot + block) = i + 1;
+        if (sys3(SYS_munmap, slot, block, 0)) return 2;
+    }
+    for (unsigned i = 0; i < pairs; i++) {
+        long slot = sys6(SYS_mmap, 0, block, PROT_RW, MAP_ANON_PRIV, -1, 0);
+        if (slot < base || slot >= base + span || (slot - base) % (2 * block))
+            return 3;
+        if (*(volatile unsigned *)slot) return 4;
+        *(volatile unsigned *)slot = 99;
+    }
+    for (unsigned i = 0; i < pairs; i++) {
+        long slot = base + i * 2 * block;
+        if (*(volatile unsigned *)slot != 99 || *(volatile unsigned *)(slot + block) != i + 1)
+            return 5;
+    }
+    if (sys3(SYS_munmap, base, span, 0)) return 6;
+    return sys6(SYS_mmap, 0, span, PROT_RW, MAP_ANON_PRIV, -1, 0) == base ? 0 : 7;
+}
+
 __attribute__((used)) static void test_main(const unsigned long *stack)
 {
     if (stack[0] == 4) {
@@ -1095,6 +1124,16 @@ __attribute__((used)) static void test_main(const unsigned long *stack)
         if (pid > 0 && sys6(SYS_wait4, pid, (long)&st, 0, 0, 0, 0) == pid && st == 0) {
             pass++; out("[KTEST] PASS independent child empty and admin-drop cannot regrant\n");
         } else out("[KTEST] FAIL independent child authority\n");
+    }
+
+    total++;
+    {
+        long pid = k_clone(SIGCHLD, 0, 0, 0, 0);
+        if (!pid) sys3(SYS_exit, fragmented_mmap(), 0, 0);
+        int status = -1;
+        if (pid > 0 && sys6(SYS_wait4, pid, (long)&status, 0, 0, 0, 0) == pid && !status) {
+            pass++; out("[KTEST] PASS fragmented mmap reuse and coalescing\n");
+        } else out("[KTEST] FAIL fragmented mmap reuse or coalescing\n");
     }
 
     /* The second page is untouched until the child writes it. A shared

@@ -62,7 +62,8 @@ void signal_send_pgrp(uint32_t pgid, int signo) {
     if (signo == SIGTTOU) ttou++;
     else { assert(signo == SIGINT); signals++; }
 }
-int kbd_vfs_has_input_fd(void) { return 0; }
+static int has_input_fd;
+int kbd_vfs_has_input_fd(void) { return has_input_fd; }
 int cap_check(const cap_slot_t *c, uint32_t n, uint32_t k, uint32_t r) {
     (void)c; (void)n; (void)k; (void)r; return -ENOCAP;
 }
@@ -171,6 +172,24 @@ static void read_retries(void) {
 }
 
 int main(void) {
+    /* Plain raw and canonical readers must keep the original console keys. */
+    tty_t console = {0};
+    assert(!tty_console_alttab());
+    tty_set_console(&console);
+    assert(!tty_console_alttab());
+    k_termios_t mode = { .c_lflag = K_ALTTAB | K_ICANON };
+    has_input_fd = 1;
+    assert(!tty_ioctl(&console, TCSETS, (uintptr_t)&mode));
+    assert(!tty_console_alttab());
+    mode.c_lflag &= ~K_ICANON;
+    assert(!tty_ioctl(&console, TCSETS, (uintptr_t)&mode));
+    assert(tty_console_alttab());
+    mode.c_lflag = 0;
+    assert(!tty_ioctl(&console, TCSETS, (uintptr_t)&mode));
+    assert(!tty_console_alttab());
+    tty_set_console(NULL);
+    has_input_fd = 0;
+
     memset(fill, 'A', sizeof(fill));
     read_retries();
     open_pair();

@@ -1,0 +1,113 @@
+// A warp reads one 16x32 Q4_0 tile once. Write the unchanged codes
+// and FP16 scales to rhs and rounded HMMA weight panels to dst.
+.version 8.7
+.target sm_120
+.address_size 64
+
+.visible .entry aegis_pack(
+    .param .u64 lhs,
+    .param .u64 rhs,
+    .param .u64 dst,
+    .param .u32 m,
+    .param .u32 n,
+    .param .u32 k
+)
+.reqntid 128, 1, 1
+{
+    .reg .pred %leader;
+    .reg .u32 %thread, %cta, %warp, %lane, %tile, %stride, %group16, %row, %pair, %idx;
+    .reg .u64 %input, %a, %b, %q, %q8, %compact, %scales, %expanded;
+    .reg .b16 %raw<4>, %scale<2>;
+    .reg .b32 %bits<2>, %packed, %d<2>, %v, %lo<4>, %hi<4>;
+    .reg .b32 %bias, %off, %inv16, %fix;
+
+    // The launcher requires N divisible by 16 and K divisible by
+    // 128, so each of the four warps owns a full 16x32 tile.
+    mov.u32 %thread, %tid.x;
+    mov.u32 %cta, %ctaid.x;
+    shr.u32 %warp, %thread, 5;
+    mad.lo.u32 %tile, %cta, 4, %warp;
+    ld.param.u32 %stride, [k];
+    shr.u32 %stride, %stride, 5;
+    div.u32 %group16, %tile, %stride;
+    and.b32 %lane, %thread, 31;
+    shr.u32 %row, %lane, 2;
+    and.b32 %pair, %lane, 3;
+    setp.eq.u32 %leader, %pair, 0;
+    ld.param.u64 %input, [lhs];
+    // Source block = (16*(tile / stride) + row)*stride + tile % stride.
+    mad.lo.u32 %idx, %group16, 15, %row;
+    mad.lo.u32 %idx, %idx, %stride, %tile;
+    mad.wide.u32 %a, %idx, 18, %input;
+    mad.wide.u32 %b, %stride, 144, %a;
+    mad.wide.u32 %q, %pair, 2, %a;
+    mad.wide.u32 %q8, %pair, 2, %b;
+    ld.global.b16 %raw0, [%q+2];
+    ld.global.b16 %raw1, [%q8+2];
+    ld.global.b16 %raw2, [%q+10];
+    ld.global.b16 %raw3, [%q8+10];
+    @%leader ld.global.b16 %scale0, [%a];
+    @%leader ld.global.b16 %scale1, [%b];
+
+    // Each four-lane group handles the two rows g and g+8. Store
+    // 32 eight-byte records followed by eight scale pairs.
+    ld.param.u64 %compact, [rhs];
+    mad.wide.u32 %compact, %tile, 288, %compact;
+    mad.wide.u32 %scales, %row, 4, %compact;
+    mad.wide.u32 %compact, %lane, 8, %compact;
+    mov.b32 %bits0, {%raw0, %raw1};
+    mov.b32 %bits1, {%raw2, %raw3};
+    st.global.v2.b32 [%compact], {%bits0, %bits1};
+    mov.b32 %packed, 0;
+    @%leader mov.b32 %packed, {%scale0, %scale1};
+    @%leader st.global.b32 [%scales+256], %packed;
+
+    // Reuse the original code pairs and broadcast the two scales.
+    // The low nibble is 1024+q minus 1032. For the high nibble use
+    // (1024+16*q)/16 minus 72. Both recover exact integers in [-8,7].
+    and.b32 %idx, %lane, 28;
+    shfl.sync.idx.b32 %packed, %packed, %idx, 31, 0xffffffff;
+    prmt.b32 %d0, %packed, %packed, 0x1010;
+    prmt.b32 %d1, %packed, %packed, 0x3232;
+    mov.b32 %bias, 0x64006400;
+    mov.b32 %off, 0x64086408;
+    mov.b32 %inv16, 0x2c002c00;
+    mov.b32 %fix, 0xd480d480;
+    prmt.b32 %v, %bits0, 0, 0x4140;
+    lop3.b32 %lo0, %v, 0x000f000f, %bias, 0xea;
+    lop3.b32 %hi0, %v, 0x00f000f0, %bias, 0xea;
+    prmt.b32 %v, %bits0, 0, 0x4342;
+    lop3.b32 %lo1, %v, 0x000f000f, %bias, 0xea;
+    lop3.b32 %hi1, %v, 0x00f000f0, %bias, 0xea;
+    prmt.b32 %v, %bits1, 0, 0x4140;
+    lop3.b32 %lo2, %v, 0x000f000f, %bias, 0xea;
+    lop3.b32 %hi2, %v, 0x00f000f0, %bias, 0xea;
+    prmt.b32 %v, %bits1, 0, 0x4342;
+    lop3.b32 %lo3, %v, 0x000f000f, %bias, 0xea;
+    lop3.b32 %hi3, %v, 0x00f000f0, %bias, 0xea;
+    sub.rn.f16x2 %lo0, %lo0, %off;
+    sub.rn.f16x2 %lo1, %lo1, %off;
+    sub.rn.f16x2 %lo2, %lo2, %off;
+    sub.rn.f16x2 %lo3, %lo3, %off;
+    fma.rn.f16x2 %hi0, %hi0, %inv16, %fix;
+    fma.rn.f16x2 %hi1, %hi1, %inv16, %fix;
+    fma.rn.f16x2 %hi2, %hi2, %inv16, %fix;
+    fma.rn.f16x2 %hi3, %hi3, %inv16, %fix;
+
+    // The only rounding is the multiplication by an FP16 scale.
+    // Emit two 16x16 panels in HMMA A register order.
+    mul.rn.f16x2 %lo0, %lo0, %d0;
+    mul.rn.f16x2 %lo1, %lo1, %d1;
+    mul.rn.f16x2 %lo2, %lo2, %d0;
+    mul.rn.f16x2 %lo3, %lo3, %d1;
+    mul.rn.f16x2 %hi0, %hi0, %d0;
+    mul.rn.f16x2 %hi1, %hi1, %d1;
+    mul.rn.f16x2 %hi2, %hi2, %d0;
+    mul.rn.f16x2 %hi3, %hi3, %d1;
+    ld.param.u64 %expanded, [dst];
+    mad.wide.u32 %expanded, %tile, 1024, %expanded;
+    mad.wide.u32 %expanded, %lane, 16, %expanded;
+    st.global.v4.b32 [%expanded], {%lo0, %lo1, %lo2, %lo3};
+    st.global.v4.b32 [%expanded+512], {%hi0, %hi1, %hi2, %hi3};
+    ret;
+}

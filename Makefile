@@ -294,6 +294,53 @@ endif
 ifneq ($(CONFIG_USB),y)
 DRIVER_SRCS := $(filter-out kernel/drivers/xhci.c kernel/drivers/usb_hid.c kernel/drivers/usb_mouse.c, $(DRIVER_SRCS)) kernel/drivers/usb_stub.c
 endif
+ifeq ($(CONFIG_NVIDIA),y)
+DRIVER_SRCS += kernel/drivers/nvidia/device.c kernel/drivers/nvidia/display.c
+endif
+ifeq ($(CONFIG_NVIDIA_FIRMWARE),y)
+DRIVER_SRCS += kernel/drivers/nvidia/firmware.c kernel/drivers/nvidia/fsp.c \
+               kernel/drivers/nvidia/gsp.c kernel/drivers/nvidia/gsp_layout.c
+endif
+ifeq ($(CONFIG_NVIDIA_GSP_TEST),y)
+DRIVER_SRCS += kernel/drivers/nvidia/gsp_boot.c kernel/drivers/nvidia/fsp_boot.c \
+               kernel/drivers/nvidia/gsp_info.c kernel/drivers/nvidia/gsp_rm.c \
+               kernel/drivers/nvidia/gsp_fifo.c kernel/drivers/nvidia/gsp_buffer.c
+endif
+ifneq ($(filter y,$(CONFIG_NVIDIA_NATIVE_COPY_TEST) $(CONFIG_NVIDIA_COPY_TEST)),)
+DRIVER_SRCS += kernel/drivers/nvidia/memory.c kernel/drivers/nvidia/copy.c
+endif
+ifeq ($(CONFIG_NVIDIA_COPY_TEST),y)
+DRIVER_SRCS += kernel/drivers/nvidia/copy_test.c
+endif
+ifeq ($(CONFIG_NVIDIA_NATIVE_COPY_TEST),y)
+DRIVER_SRCS += kernel/drivers/nvidia/gsp_native.c kernel/drivers/nvidia/gsp_mmu.c \
+               kernel/drivers/nvidia/gsp_channel.c kernel/drivers/nvidia/gsp_submit.c
+ifeq ($(CONFIG_NVIDIA_PERSISTENT),y)
+DRIVER_SRCS += kernel/drivers/nvidia/gsp_live.c kernel/drivers/nvidia/gsp_worker.c
+ifeq ($(CONFIG_NVIDIA_COMPUTE_TEST),y)
+DRIVER_SRCS += kernel/drivers/nvidia/gsp_compute_rm.c kernel/drivers/nvidia/gsp_compute.c \
+               kernel/drivers/nvidia/gsp_launch.c
+ifeq ($(CONFIG_NVIDIA_COMPUTE_LIVE),y)
+DRIVER_SRCS += kernel/drivers/nvidia/gsp_math.c
+ifeq ($(CONFIG_NVIDIA_TENSOR_TEST),y)
+DRIVER_SRCS += kernel/drivers/nvidia/gsp_tensor.c
+ifeq ($(CONFIG_NVIDIA_INFERENCE),y)
+DRIVER_SRCS += kernel/drivers/nvidia/gsp_projection.c
+USERSPACE_SRCS += kernel/syscall/sys_projection.c
+endif
+endif
+endif
+endif
+else
+DRIVER_SRCS += kernel/drivers/nvidia/gsp_copy_test.c
+endif
+endif
+ifeq ($(CONFIG_USB_DEBUG),y)
+DRIVER_SRCS += kernel/drivers/usb_debug.c
+ifneq ($(CONFIG_USB_DEBUG_FTDI),y)
+DRIVER_SRCS += kernel/drivers/usb_dbc.c
+endif
+endif
 ifneq ($(CONFIG_VMWARE),y)
 DRIVER_SRCS := $(filter-out kernel/drivers/pvscsi.c, $(DRIVER_SRCS))
 endif

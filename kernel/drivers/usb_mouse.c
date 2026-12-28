@@ -7,6 +7,7 @@
  * Blocking read uses sti/hlt/cli pattern (same as kbd_read).
  */
 #include "usb_mouse.h"
+#include "../tty/tty.h"
 #include "sched.h"
 #include "spinlock.h"
 #include "arch.h"
@@ -85,7 +86,7 @@ void
 mouse_inject_scroll(uint8_t buttons, int16_t dx, int16_t dy, int16_t scroll)
 {
     mouse_event_t evt;
-    evt.buttons = buttons;
+    evt.buttons = buttons | tty_pointer_modifiers();
     evt.dx      = dx;
     evt.dy      = dy;
     evt.scroll  = scroll;

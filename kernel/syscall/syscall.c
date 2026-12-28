@@ -363,6 +363,18 @@ syscall_dispatch(syscall_frame_t *frame, uint64_t num,
     case 513: return sys_fb_map(arg1);
     case 514: return sys_spawn(arg1, arg2, arg3, arg4, arg5);
     case 515: return sys_fb_flush();
+    case 524: return sys_fb_cursor(arg1, arg2, arg3, arg4);
+    case 525: return sys_fb_present(arg1, arg2);
+#ifdef CONFIG_NVIDIA_INFERENCE
+    case 526: return sys_projection(arg1, arg2, arg3, arg4, arg5, arg6, 0);
+    case 527: return sys_projection(arg1, arg2, arg3, arg4, arg5, arg6, 1);
+    case 528: return sys_gpu_step(arg1, arg2, arg3, arg4, arg5, arg6);
+    case 529: return sys_gpu_prefill(arg1, arg2, arg3, arg4, arg5, arg6);
+    case 530: return sys_gpu_select(arg1, arg2, arg3, arg4, arg5, arg6);
+    case 531: return sys_gpu_attention(arg1, arg2, arg3, arg4, arg5, arg6);
+    case 532: return sys_gpu_dot_group(arg1, arg2, arg3, arg4, arg5, arg6);
+    case 533: return sys_gpu_expert_chain(arg1, arg2, arg3, arg4, arg5, arg6);
+#endif
     case 516: return sys_install_commit();
     case 517: return sys_admin_session(arg1);
     case 519: return sys_admin_session_active();  /* Aegis: query own admin session */

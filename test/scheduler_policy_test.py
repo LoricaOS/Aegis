@@ -21,6 +21,11 @@ program = r'''
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include "kernel/arch/x86_64/xstate.h"
+#undef __aarch64__
+#ifndef __x86_64__
+#define __x86_64__ 1
+#endif
 #define MAX_CPUS 2
 #define panic_halt(msg) abort()
 static uint64_t now_ns;
@@ -38,7 +43,12 @@ for source, first, last in ((header, "#define TASK_RUNNING", "} aegis_task_t;"),
 program += r'''
 static aegis_task_t s_run_sentinel;
 static struct { aegis_task_t *current_task; } g_percpu[MAX_CPUS];
-typedef struct { uint32_t tgid; } aegis_process_t;
+typedef struct { aegis_task_t task; uint32_t tgid; } aegis_process_t;
+static unsigned kicks;
+static void arch_wake_idle_cpu(unsigned cpu) {
+    assert(cpu == 1 && s_fair_rq[cpu].nr_queued == 1);
+    kicks++;
+}
 #define vfork_is_frozen(tgid) 0
 '''
 program += function(sched, "task_pickable")
@@ -48,6 +58,34 @@ program += sched[begin:end]
 program += function(sched, "sched_take_locked")
 
 program += r'''
+static void check_parallel_wake(void) {
+    s_sched_cpu_count = 2;
+    s_sched_cpu_ids[1] = 1;
+    fake_cpu.cpu_id = 0;
+    s_fair_rq[0] = s_fair_rq[1] = (fair_runq_t){0};
+    aegis_process_t owner = {.tgid = 20, .task = {.is_user = 1, .on_cpu = 0}};
+    aegis_process_t next = {.tgid = 21, .task = {.is_user = 1, .on_cpu = -1}};
+    g_percpu[0].current_task = &owner.task;
+    /* A serial fork stays local even if CPU 1 is idle. */
+    fair_enqueue_locked(&next.task);
+    assert(next.task.sched_rq_cpu == 0 && !kicks);
+    fair_remove_locked(&next.task);
+    /* An already running sibling cannot migrate on a premature wake. */
+    next.tgid = owner.tgid;
+    next.task.on_cpu = 0;
+    fair_enqueue_locked(&next.task);
+    assert(next.task.sched_rq_cpu == 0 && !kicks);
+    fair_remove_locked(&next.task);
+    next.task.on_cpu = -1;
+    fair_enqueue_locked(&next.task);
+    assert(next.task.sched_rq_cpu == 1 && kicks == 1);
+    fair_enqueue_locked(&next.task);
+    assert(kicks == 1 && s_fair_rq[1].nr_queued == 1);
+    fake_cpu.cpu_id = 1;
+    assert(fair_pick_next_locked(NULL) == &next.task);
+    g_percpu[0].current_task = NULL;
+}
+
 static void check_migration(void) {
     /* CPU 0 has run a serial job all day. CPU 1 was mostly idle. */
     const uint64_t day = 86400ULL * 1000000000;
@@ -140,10 +178,11 @@ int main(void) {
     assert(fair_pick_next_locked(&b) == &a);
     assert(rq->head == &sleeper && rq->tail == &b && rq->nr_queued == 2);
     check_migration();
+    check_parallel_wake();
     puts("scheduler complete");
 }
 '''
 
-output = run_host_c(program, "-O2")
+output = run_host_c(program, "-I", ROOT, "-O2")
 assert output == "scheduler complete\n", output
 print("scheduler accounting, task selection and policy wiring: ok")

@@ -381,7 +381,7 @@ kbd_init(void)
 void
 kbd_feed_scancode(uint8_t sc)
 {
-    static uint8_t mods;
+    static kbd_state_t keyboard;
     static int s_e0_prefix;
     if (sc == 0xE0) {
         s_e0_prefix = 1;
@@ -394,6 +394,10 @@ kbd_feed_scancode(uint8_t sc)
         switch (key) {
         case 0x1c: key = KBD_KPENTER; break;
         case 0x1d: key = KBD_RCTRL; break;
+        case 0x20: key = KBD_MUTE; break;
+        case 0x22: key = KBD_PLAYPAUSE; break;
+        case 0x2e: key = KBD_VOLDOWN; break;
+        case 0x30: key = KBD_VOLUP; break;
         case 0x35: key = KBD_KPSLASH; break;
         case 0x37: key = KBD_PRINT; break;
         case 0x38: key = KBD_RALT; break;
@@ -408,7 +412,7 @@ kbd_feed_scancode(uint8_t sc)
     } else if (key >= KBD_KPENTER) {
         return;  /* extended evdev keys require E0 on this wire */
     }
-    kbd_key_event(&mods, key, !(sc & 0x80), buf_push);
+    kbd_key_event(&keyboard, key, !(sc & 0x80), buf_push);
 }
 
 void

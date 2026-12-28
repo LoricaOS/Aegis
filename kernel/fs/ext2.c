@@ -1034,8 +1034,8 @@ int ext2_volume_read(ext2_volume_t *v, uint32_t ino, const ext2_inode_t *inode, 
              * ON DISK and not in the cache (a cached block may be dirty — its
              * cached copy is authoritative), then issue ONE device read for
              * the whole run straight into the caller's buffer.  With the
-             * NVMe multi-page bounce this turns a 64 KiB sequential read from
-             * 16 serialized device round-trips into 1.  Bypassing the cache
+             * NVMe multi-page bounce this turns a 128 KiB sequential read
+             * from 32 serialized device round-trips into 1.  Bypassing the cache
              * also stops bulk data evicting the hot indirect/bitmap blocks
              * from its 16 slots.  Runs are capped so one request can never
              * exceed the block layer's per-command ceiling. */

@@ -1,18 +1,77 @@
 #include "arch.h"
 #include "smp.h"
+#include "xstate.h"
 #include "printk.h"
 #include <stdint.h>
 
 int arch_smap_enabled = 0;
 
-/* g_use_xsave — 1 once AVX has been enabled (CR4.OSXSAVE + XCR0 bits 0-2) on
- * this boot's CPUs.  ctx_switch.asm and the fpu_state_* helpers branch on this:
- * XSAVE/XRSTOR (covers YMM) when set, FXSAVE/FXRSTOR (SSE only) when clear.
- * Clear on CPUs without XSAVE+AVX (e.g. QEMU's default `qemu64` used by the
- * boot oracle) so those still work with the legacy SSE-only context switch —
- * AVX user code simply can't run there, which is fine (qemu64 never runs it).
- * Set identically by every CPU's arch_sse_init(); read after that point. */
-uint8_t g_use_xsave = 0;
+uint8_t g_xsave_mask;
+
+struct xstate_cpuid {
+    uint32_t eax, ebx, ecx, edx;
+};
+
+static struct xstate_cpuid
+xstate_cpuid(uint32_t leaf, uint32_t subleaf)
+{
+    struct xstate_cpuid r;
+    __asm__ volatile("cpuid" : "=a"(r.eax), "=b"(r.ebx), "=c"(r.ecx), "=d"(r.edx)
+                     : "0"(leaf), "2"(subleaf));
+    return r;
+}
+
+/* A task may migrate between any two scheduling CPUs. Check the layout as
+ * well as the feature bits. In particular, standard XSAVE may have holes
+ * between YMM and the opmask depending on which other features exist. */
+static uint8_t
+xstate_probe(uint32_t features, unsigned cpu)
+{
+    static uint32_t bsp_offsets[3];
+    const uint32_t widths[] = {64, 512, 1024};
+    const uint32_t required = (1u << 26) | (1u << 28); /* XSAVE, AVX */
+    if ((features & required) != required || xstate_cpuid(0, 0).eax < 0x0d)
+        return 0;
+
+    uint32_t supported = xstate_cpuid(0x0d, 0).eax;
+    struct xstate_cpuid ymm = xstate_cpuid(0x0d, 2);
+    if ((supported & XSTATE_AVX) != XSTATE_AVX || ymm.ebx != 576 ||
+        ymm.eax != XSTATE_AVX_BYTES - 576 || (ymm.ecx & 1))
+        return 0;
+
+    if (!(xstate_cpuid(7, 0).ebx & (1u << 16)) || /* AVX512F */
+        (supported & XSTATE_ZMM) != XSTATE_ZMM)
+        return XSTATE_AVX;
+
+    uint32_t end = XSTATE_AVX_BYTES;
+    for (unsigned i = 0; i < 3; i++) {
+        struct xstate_cpuid part = xstate_cpuid(0x0d, 5 + i);
+        if ((part.ecx & 1) || part.eax != widths[i] || part.ebx < end ||
+            part.ebx > XSTATE_MAX_BYTES - widths[i])
+            return XSTATE_AVX;
+        if (!cpu)
+            bsp_offsets[i] = part.ebx;
+        else if (part.ebx != bsp_offsets[i])
+            return XSTATE_AVX;
+        end = part.ebx + widths[i];
+    }
+    return XSTATE_AVX | XSTATE_ZMM;
+}
+
+static void
+xstate_enable(uint8_t mask)
+{
+    uint64_t cr4;
+    __asm__ volatile("mov %%cr4, %0" : "=r"(cr4));
+    if (mask) {
+        cr4 |= 1u << 18; /* OSXSAVE */
+        __asm__ volatile("mov %0, %%cr4" : : "r"(cr4) : "memory");
+        __asm__ volatile("xsetbv" : : "c"(0), "a"((uint32_t)mask), "d"(0) : "memory");
+    } else {
+        cr4 &= ~(1ul << 18);
+        __asm__ volatile("mov %0, %%cr4" : : "r"(cr4) : "memory");
+    }
+}
 
 /*
  * arch_sse_init — enable SSE/SSE2 for user-mode code.
@@ -34,10 +93,10 @@ uint8_t g_use_xsave = 0;
 void
 arch_sse_init(void)
 {
-    /* Clear CR0.EM (bit 2 = 0x4), set CR0.MP (bit 1 = 0x2) */
+    /* Eager context switching needs both EM and TS clear on every CPU. */
     __asm__ volatile (
         "mov %%cr0, %%rax\n"
-        "and $0xFFFFFFFFFFFFFFFB, %%rax\n"  /* clear bit 2 (EM) */
+        "and $0xFFFFFFFFFFFFFFF3, %%rax\n"  /* clear bits 2 (EM), 3 (TS) */
         "or  $0x2, %%rax\n"                 /* set   bit 1 (MP) */
         "mov %%rax, %%cr0\n"
         : : : "rax"
@@ -50,39 +109,40 @@ arch_sse_init(void)
         : : : "rax"
     );
 
-    /* Enable AVX (YMM) for user-mode code.  Modern toolchains emit AVX
-     * unconditionally (e.g. Ladybird's libs), so without this the first VEX
-     * instruction in user space raises #UD.  Requires:
-     *   CPUID.1:ECX.XSAVE (bit 26) and CPUID.1:ECX.AVX (bit 28),
-     *   CR4.OSXSAVE (bit 18) set, then XCR0 bits 0-2 (x87|SSE|AVX) via XSETBV.
-     * Guarded on CPUID: a CPU without XSAVE+AVX (QEMU qemu64) keeps FXSAVE-only
-     * state and g_use_xsave stays 0.  XSAVE/XRSTOR (which save YMM) then become
-     * the context-switch primitive — see ctx_switch.asm / fpu_state_* . */
-    {
-        uint32_t eax, ebx, ecx, edx;
-        __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
-                         : "0"(1), "2"(0));
-        percpu_self()->has_aesni = (ecx >> 25) & 1u;  /* CPUID.01H:ECX.AES */
-        if (percpu_self()->cpu_id == 0)
-            printk("[CPU] disk AES: %s\n", percpu_self()->has_aesni ? "AES-NI" : "software");
-        if ((ecx & (1u << 26)) && (ecx & (1u << 28))) {  /* XSAVE && AVX */
-            __asm__ volatile (
-                "mov %%cr4, %%rax\n"
-                "or  $0x40000, %%rax\n"     /* CR4.OSXSAVE (bit 18) */
-                "mov %%rax, %%cr4\n"
-                : : : "rax"
-            );
-            /* XSETBV: XCR0 = 0x7 (x87 | SSE | AVX).  ECX=0 selects XCR0. */
-            __asm__ volatile (
-                "xor %%ecx, %%ecx\n"
-                "mov $0x7, %%eax\n"
-                "xor %%edx, %%edx\n"
-                "xsetbv\n"
-                : : : "rax", "rcx", "rdx"
-            );
-            g_use_xsave = 1;
-        }
+    percpu_t *cpu = percpu_self();
+    uint32_t features = xstate_cpuid(1, 0).ecx;
+    cpu->has_aesni = (features >> 25) & 1u;
+    cpu->xsave_mask = xstate_probe(features, cpu->cpu_id);
+    if (!cpu->cpu_id) {
+        printk("[CPU] disk AES: %s\n", cpu->has_aesni ? "AES-NI" : "software");
+        /* The BSP can run early diagnostics before the APs are started. */
+        g_xsave_mask = cpu->xsave_mask;
+        xstate_enable(g_xsave_mask);
     }
+}
+
+/* The BSP reduces the mask once, after AP discovery. APs wait for scheduler
+ * readiness before reading it. No CPU changes the policy during scheduling. */
+void
+arch_xstate_activate(void)
+{
+    percpu_t *cpu = percpu_self();
+    if (!cpu->cpu_id) {
+        if (g_ap_sched_enabled)
+            for (unsigned i = 1; i < MAX_CPUS; i++)
+                if (g_ap_online[i])
+                    g_xsave_mask &= g_percpu[i].xsave_mask;
+        printk("[CPU] XSTATE %s mask=0x%x\n",
+               g_xsave_mask & XSTATE_ZMM ? "AVX-512" : g_xsave_mask ? "AVX" : "SSE",
+               (unsigned)g_xsave_mask);
+    }
+    if ((cpu->xsave_mask & g_xsave_mask) != g_xsave_mask) {
+        /* A late AP missed the BSP's startup deadline and cannot restore
+         * the chosen task format. Keep it available for interrupts only. */
+        printk("[CPU] AP %u incompatible XSAVE layout, parked\n", cpu->cpu_id);
+        for (;;) __asm__ volatile("sti; hlt; cli" ::: "memory");
+    }
+    xstate_enable(g_xsave_mask);
 }
 
 static int

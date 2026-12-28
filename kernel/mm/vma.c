@@ -220,6 +220,37 @@ int vma_find_copy(struct aegis_process *proc, uint64_t va, vma_entry_t *out) {
     return found;
 }
 
+int vma_best_gap(struct aegis_process *proc, uint64_t low, uint64_t high,
+                 uint64_t len, uint64_t *base)
+{
+    if (!proc || !proc->vma_table || !base || !len || high <= low || len > high - low)
+        return 0;
+    spinlock_t *lk = vlock(proc);
+    irqflags_t fl = spin_lock_irqsave(lk);
+    const vma_entry_t *table = proc->vma_table;
+    uint32_t count = *vcnt(proc);
+    uint64_t best = 0;
+    /* Scan one interval per live mapping, including the tail up to high.
+     * Round both sides inward so even a partially occupied page is skipped. */
+    const uint64_t mask = PAGE_SIZE - 1;
+    for (uint32_t i = 0; i <= count && low < high; i++) {
+        uint64_t end = i == count || table[i].base >= high ? high : table[i].base;
+        uint64_t limit = end & ~mask;
+        uint64_t start = (low + mask) & ~mask;
+        if (start >= low && limit > start && limit - start >= len &&
+            (!best || limit - start < best)) {
+            best = limit - start;
+            *base = start;
+            if (best == len) break;
+        }
+        if (end == high) break;
+        uint64_t next = table[i].base + table[i].len;
+        if (next > low) low = next;
+    }
+    spin_unlock_irqrestore(lk, fl);
+    return best != 0;
+}
+
 /* vma_range_covered — 1 if [addr, addr+len) is fully spanned by VMAs. Walks VMA
  * to VMA (jumping to each one's end), not page to page, so it's O(VMAs spanned)
  * rather than a per-page windowed PTE walk. Matches vma_find's per-call locking

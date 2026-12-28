@@ -40,9 +40,13 @@ void virtio_input_init(void) {}
 void virtio_input_poll(void) {}
 #endif
 #ifndef CONFIG_VIRTIO_GPU
+#include "virtio_gpu.h"
 void     virtio_gpu_init(int defer_scanout) { (void)defer_scanout; }
 int      virtio_gpu_active(void) { return 0; }
 uint8_t *virtio_gpu_framebuffer(uint32_t *w, uint32_t *h, uint32_t *pitch)
              { (void)w; (void)h; (void)pitch; return 0; }
-int      virtio_gpu_flush(void) { return 0; }
+uint64_t virtio_gpu_present(const struct fb_rect *r, unsigned count, int *full)
+             { (void)r; (void)count; (void)full; return 0; }
+int virtio_gpu_cursor(uint32_t op, uint32_t x, uint32_t y, const struct fb_cursor_image *image)
+             { (void)op; (void)x; (void)y; (void)image; return 0; }
 #endif

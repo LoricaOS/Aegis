@@ -5,12 +5,20 @@
 #define AEGIS_KBD_LAYOUT_H
 
 #include "usb_hid.h"
+#include "../tty/tty.h"
+
+typedef struct {
+    uint8_t mods, switching, toggles;
+} kbd_state_t;
 
 enum {
+    KBD_F1 = 59, KBD_F2 = 60, KBD_F3 = 61, KBD_F5 = 63, KBD_F6 = 64, KBD_F8 = 66,
     KBD_KPENTER = 96, KBD_RCTRL = 97, KBD_KPSLASH = 98,
     KBD_PRINT = 99, KBD_RALT = 100,
     KBD_HOME = 102, KBD_UP = 103, KBD_LEFT = 105, KBD_RIGHT = 106,
     KBD_END = 107, KBD_DOWN = 108,
+    KBD_MUTE = 113, KBD_VOLDOWN = 114, KBD_VOLUP = 115,
+    KBD_PLAYPAUSE = 164, KBD_DIM = 224, KBD_BRIGHTEN = 225,
 };
 
 static const char kbd_us_lower[] = {
@@ -36,14 +44,68 @@ static const char kbd_us_upper[] = {
     0,   ' '
 };
 
-static inline void
-kbd_emit_key(uint16_t key, uint8_t mods, void (*emit)(uint8_t))
+/* Private CSI > n t (Alt+Tab) and CSI > n m (media keys), requested
+ * by the desktop via raw termios. Report the
+ * last Alt release only after a switch on this keyboard. Plain terminals
+ * and programs using the old input protocol keep their ESC + Tab. */
+static inline void kbd_desktop(uint8_t action, uint8_t final, void (*emit)(uint8_t))
 {
+    emit('\033'); emit('['); emit('>'); emit(action); emit(final);
+}
+
+static inline unsigned kbd_pointer_keys(uint8_t mods)
+{
+    return (!!(mods & (HID_MOD_LCTRL | HID_MOD_RCTRL))) |
+           (!!(mods & (HID_MOD_LSHIFT | HID_MOD_RSHIFT)) << 1);
+}
+
+static inline void
+kbd_set_mods(kbd_state_t *state, uint8_t mods, void (*emit)(uint8_t))
+{
+    unsigned old = kbd_pointer_keys(state->mods);
+    unsigned now = kbd_pointer_keys(mods);
+    if (old != now) tty_pointer_keys(old, now);
+    state->mods = mods;
+    if (state->switching && !(mods & (HID_MOD_LALT | HID_MOD_RALT))) {
+        state->switching = 0;
+        if (tty_console_alttab()) kbd_desktop('0', 't', emit);
+    }
+}
+
+static inline void
+kbd_emit_key(kbd_state_t *state, uint16_t key, void (*emit)(uint8_t))
+{
+    uint8_t mods = state->mods;
     int shift = mods & (HID_MOD_LSHIFT | HID_MOD_RSHIFT);
     int ctrl = mods & (HID_MOD_LCTRL | HID_MOD_RCTRL);
     int alt = mods & (HID_MOD_LALT | HID_MOD_RALT);
     uint8_t c = 0;
     uint8_t suffix = 0;
+    /* Some laptops send brightness changes only through firmware.
+     * Alt plus the keyboard's function row works on all three transports. */
+    if (alt && !ctrl && !shift) {
+        switch (key) {
+        case KBD_F1: key = KBD_MUTE; break;
+        case KBD_F2: key = KBD_VOLDOWN; break;
+        case KBD_F3: key = KBD_VOLUP; break;
+        case KBD_F5: key = KBD_DIM; break;
+        case KBD_F6: key = KBD_BRIGHTEN; break;
+        case KBD_F8: key = KBD_PLAYPAUSE; break;
+        }
+    }
+    uint8_t media = 0;
+    switch (key) {
+    case KBD_MUTE:      media = '0'; break;
+    case KBD_VOLDOWN:   media = '1'; break;
+    case KBD_VOLUP:     media = '2'; break;
+    case KBD_DIM:       media = '3'; break;
+    case KBD_BRIGHTEN:  media = '4'; break;
+    case KBD_PLAYPAUSE: media = '5'; break;
+    }
+    if (media) {
+        if (tty_console_alttab()) kbd_desktop(media, 'm', emit);
+        return;
+    }
     switch (key) {
     case KBD_UP:    suffix = 'A'; break;
     case KBD_DOWN:  suffix = 'B'; break;
@@ -69,6 +131,12 @@ kbd_emit_key(uint16_t key, uint8_t mods, void (*emit)(uint8_t))
     }
     if (!c) return;
 
+    if (c == '\t' && alt && !ctrl && tty_console_alttab()) {
+        state->switching = 1;
+        kbd_desktop(shift ? '2' : '1', 't', emit);
+        return;
+    }
+
     /* Preserve the console's Ctrl-D (EOT) and the compositor's ESC
      * prefixes for Ctrl+Shift and Alt shortcuts. */
     if (ctrl) {
@@ -82,7 +150,7 @@ kbd_emit_key(uint16_t key, uint8_t mods, void (*emit)(uint8_t))
 
 /* PS/2 and VirtIO send transitions. USB supplies a complete modifier mask. */
 static inline void
-kbd_key_event(uint8_t *mods, uint16_t key, int down, void (*emit)(uint8_t))
+kbd_key_event(kbd_state_t *state, uint16_t key, int down, void (*emit)(uint8_t))
 {
     uint8_t bit;
     switch (key) {
@@ -93,11 +161,19 @@ kbd_key_event(uint8_t *mods, uint16_t key, int down, void (*emit)(uint8_t))
     case KBD_RCTRL: bit = HID_MOD_RCTRL; break;
     case KBD_RALT:  bit = HID_MOD_RALT; break;
     default:
-        if (down) kbd_emit_key(key, *mods, emit);
+        /* Typematic repeats should adjust a level but never repeatedly
+         * toggle mute or pause. Track physical keys across Alt release. */
+        bit = key == KBD_MUTE ? 1 : key == KBD_PLAYPAUSE ? 2 :
+              key == KBD_F1 ? 4 : key == KBD_F8 ? 8 : 0;
+        if (bit) {
+            if (!down) state->toggles &= ~bit;
+            else if (state->toggles & bit) return;
+            else state->toggles |= bit;
+        }
+        if (down) kbd_emit_key(state, key, emit);
         return;
     }
-    if (down) *mods |= bit;
-    else *mods &= (uint8_t)~bit;
+    kbd_set_mods(state, down ? state->mods | bit : state->mods & ~bit, emit);
 }
 
 #endif /* AEGIS_KBD_LAYOUT_H */

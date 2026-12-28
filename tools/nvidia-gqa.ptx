@@ -1,0 +1,198 @@
+// Qwen2.5 0.5B grouped-query attention. Four warps per CTA, 14 query
+// heads, two KV heads, 64 components per head. A contains the biased
+// [Q896, K128, V128] followed by 32 interleaved (cos,sin) phase pairs.
+// B holds [rotated K128, V128] per token. All components are FP32.
+.version 8.7
+.target sm_120
+.address_size 64
+
+.visible .entry aegis_gqa(
+    .param .u64 lhs,
+    .param .u64 rhs,
+    .param .u64 dst,
+    .param .u32 m,
+    .param .u32 n,
+    .param .u32 k
+)
+.reqntid 128, 1, 1
+{
+    .reg .pred %outside, %second, %writer, %larger, %done, %solo, %pair;
+    .reg .u32 %thread, %cta, %head, %lane, %qidx, %kvidx, %group, %slots, %off;
+    .reg .u64 %input, %out, %phase, %query, %kv, %cache, %older;
+    .reg .f32 %q0, %q1, %k0, %k1, %v0, %v1, %cos, %sin, %x, %y;
+    .reg .f32 %score, %other, %maxval, %diff, %ratio, %old, %cur, %z, %acc0, %acc1;
+
+    .reg .f32 %kb<2>, %vb<2>, %scoreb, %otherb;
+    .reg .f32 %nextk<2>, %nextv<2>, %nextkb<2>, %nextvb<2>;
+
+    mov.u32 %thread, %tid.x;
+    mov.u32 %cta, %ctaid.x;
+    shr.u32 %head, %thread, 5;
+    mad.lo.u32 %head, %cta, 4, %head;
+    setp.ge.u32 %outside, %head, 14;
+    @%outside ret;
+
+    // Seven consecutive query heads share one key/value pair. The first
+    // warp of each group appends it, all warps use their own registers
+    // for the newest position and read only the immutable history prefix.
+    and.b32 %lane, %thread, 31;
+    mad.lo.u32 %qidx, %head, 64, %lane;
+    setp.ge.u32 %second, %head, 7;
+    selp.u32 %group, 7, 0, %second;
+    setp.eq.u32 %writer, %head, %group;
+    selp.u32 %group, 64, 0, %second;
+    add.u32 %kvidx, %group, %lane;
+
+    ld.param.u64 %input, [lhs];
+    ld.param.u64 %cache, [rhs];
+    ld.param.u64 %out, [dst];
+    ld.param.u32 %slots, [k];
+    mad.wide.u32 %query, %qidx, 4, %input;
+    mad.wide.u32 %kv, %kvidx, 4, %input;
+    mad.wide.u32 %phase, %lane, 8, %input;
+    mad.wide.u32 %out, %qidx, 4, %out;
+    sub.u32 %off, %slots, 1;
+    mad.lo.u32 %off, %off, 256, %kvidx;
+    mad.wide.u32 %cache, %off, 4, %cache;
+
+    // NeoX pairs components i and i+32 within each head.
+    ld.global.f32 %q0, [%query];
+    ld.global.f32 %q1, [%query+128];
+    ld.global.f32 %k0, [%kv+3584];
+    ld.global.f32 %k1, [%kv+3712];
+    ld.global.f32 %v0, [%kv+4096];
+    ld.global.f32 %v1, [%kv+4224];
+    ld.global.f32 %cos, [%phase+4608];
+    ld.global.f32 %sin, [%phase+4612];
+    mul.rn.f32 %x, %q1, %sin;
+    mul.rn.f32 %y, %q1, %cos;
+    neg.f32 %x, %x;
+    fma.rn.f32 %q1, %q0, %sin, %y;
+    fma.rn.f32 %q0, %q0, %cos, %x;
+    mul.rn.f32 %x, %k1, %sin;
+    mul.rn.f32 %y, %k1, %cos;
+    neg.f32 %x, %x;
+    fma.rn.f32 %k1, %k0, %sin, %y;
+    fma.rn.f32 %k0, %k0, %cos, %x;
+    @%writer st.global.f32 [%cache], %k0;
+    @%writer st.global.f32 [%cache+128], %k1;
+    @%writer st.global.f32 [%cache+512], %v0;
+    @%writer st.global.f32 [%cache+640], %v1;
+
+    mov.f32 %maxval, 0fff800000;
+    mov.f32 %z, 0f00000000;
+    mov.f32 %acc0, 0f00000000;
+    mov.f32 %acc1, 0f00000000;
+
+    // The first slot is already in registers. Pair it with the next
+    // older slot, if present. Never read the just-appended KV slot.
+    setp.eq.u32 %solo, %slots, 1;
+    sub.u64 %older, %cache, 1024;
+    @!%solo ld.global.f32 %kb0, [%older+0];
+    @!%solo ld.global.f32 %kb1, [%older+128];
+    @!%solo ld.global.f32 %vb0, [%older+512];
+    @!%solo ld.global.f32 %vb1, [%older+640];
+    // A singleton discards its second result, but both shuffle
+    // trees still have defined inputs on every lane.
+    @%solo mov.f32 %kb0, %k0;
+    @%solo mov.f32 %kb1, %k1;
+
+token:
+    .pragma "nounroll";
+    // Overlap both history fetches with the current pair's reductions.
+    // The last iteration may have only its first slot.
+    setp.eq.u32 %solo, %slots, 1;
+    setp.le.u32 %done, %slots, 2;
+    setp.gt.u32 %pair, %slots, 3;
+    sub.u32 %slots, %slots, 2;
+    sub.u64 %cache, %cache, 2048;
+    sub.u64 %older, %cache, 1024;
+    @!%done ld.global.f32 %nextk0, [%cache+0];
+    @!%done ld.global.f32 %nextk1, [%cache+128];
+    @!%done ld.global.f32 %nextv0, [%cache+512];
+    @!%done ld.global.f32 %nextv1, [%cache+640];
+    @%pair ld.global.f32 %nextkb0, [%older+0];
+    @%pair ld.global.f32 %nextkb1, [%older+128];
+    @%pair ld.global.f32 %nextvb0, [%older+512];
+    @%pair ld.global.f32 %nextvb1, [%older+640];
+
+    // Both reductions use the original FP32 tree. Apply the two
+    // normalization updates in descending order exactly as before.
+    mul.rn.f32 %score, %q0, %k0;
+    mul.rn.f32 %scoreb, %q0, %kb0;
+    fma.rn.f32 %score, %q1, %k1, %score;
+    fma.rn.f32 %scoreb, %q1, %kb1, %scoreb;
+    shfl.sync.bfly.b32 %other, %score, 16, 31, 0xffffffff;
+    shfl.sync.bfly.b32 %otherb, %scoreb, 16, 31, 0xffffffff;
+    add.rn.f32 %score, %score, %other;
+    add.rn.f32 %scoreb, %scoreb, %otherb;
+    shfl.sync.bfly.b32 %other, %score, 8, 31, 0xffffffff;
+    shfl.sync.bfly.b32 %otherb, %scoreb, 8, 31, 0xffffffff;
+    add.rn.f32 %score, %score, %other;
+    add.rn.f32 %scoreb, %scoreb, %otherb;
+    shfl.sync.bfly.b32 %other, %score, 4, 31, 0xffffffff;
+    shfl.sync.bfly.b32 %otherb, %scoreb, 4, 31, 0xffffffff;
+    add.rn.f32 %score, %score, %other;
+    add.rn.f32 %scoreb, %scoreb, %otherb;
+    shfl.sync.bfly.b32 %other, %score, 2, 31, 0xffffffff;
+    shfl.sync.bfly.b32 %otherb, %scoreb, 2, 31, 0xffffffff;
+    add.rn.f32 %score, %score, %other;
+    add.rn.f32 %scoreb, %scoreb, %otherb;
+    shfl.sync.bfly.b32 %other, %score, 1, 31, 0xffffffff;
+    shfl.sync.bfly.b32 %otherb, %scoreb, 1, 31, 0xffffffff;
+    add.rn.f32 %score, %score, %other;
+    add.rn.f32 %scoreb, %scoreb, %otherb;
+    mul.rn.f32 %score, %score, 0f3e000000;
+    mul.rn.f32 %scoreb, %scoreb, 0f3e000000;
+
+    setp.gt.f32 %larger, %score, %maxval;
+    sub.rn.f32 %diff, %score, %maxval;
+    max.f32 %maxval, %score, %maxval;
+    abs.f32 %diff, %diff;
+    mul.rn.f32 %diff, %diff, 0fbfb8aa3b;
+    ex2.approx.f32 %ratio, %diff;
+    selp.f32 %old, %ratio, 0f3f800000, %larger;
+    selp.f32 %cur, 0f3f800000, %ratio, %larger;
+    fma.rn.f32 %z, %z, %old, %cur;
+    mul.rn.f32 %acc0, %acc0, %old;
+    fma.rn.f32 %acc0, %v0, %cur, %acc0;
+    mul.rn.f32 %acc1, %acc1, %old;
+    fma.rn.f32 %acc1, %v1, %cur, %acc1;
+
+    @%solo bra emit;
+    setp.gt.f32 %larger, %scoreb, %maxval;
+    sub.rn.f32 %diff, %scoreb, %maxval;
+    max.f32 %maxval, %scoreb, %maxval;
+    abs.f32 %diff, %diff;
+    mul.rn.f32 %diff, %diff, 0fbfb8aa3b;
+    ex2.approx.f32 %ratio, %diff;
+    selp.f32 %old, %ratio, 0f3f800000, %larger;
+    selp.f32 %cur, 0f3f800000, %ratio, %larger;
+    fma.rn.f32 %z, %z, %old, %cur;
+    mul.rn.f32 %acc0, %acc0, %old;
+    fma.rn.f32 %acc0, %vb0, %cur, %acc0;
+    mul.rn.f32 %acc1, %acc1, %old;
+    fma.rn.f32 %acc1, %vb1, %cur, %acc1;
+
+    @%done bra emit;
+    mov.f32 %k0, %nextk0;
+    mov.f32 %k1, %nextk1;
+    mov.f32 %v0, %nextv0;
+    mov.f32 %v1, %nextv1;
+    @%pair mov.f32 %kb0, %nextkb0;
+    @%pair mov.f32 %kb1, %nextkb1;
+    @%pair mov.f32 %vb0, %nextvb0;
+    @%pair mov.f32 %vb1, %nextvb1;
+    bra token;
+
+emit:
+    rcp.approx.f32 %x, %z;
+    neg.f32 %y, %z;
+    fma.rn.f32 %y, %x, %y, 0f3f800000;
+    fma.rn.f32 %z, %x, %y, %x;
+    mul.rn.f32 %acc0, %acc0, %z;
+    mul.rn.f32 %acc1, %acc1, %z;
+    st.global.f32 [%out], %acc0;
+    st.global.f32 [%out+128], %acc1;
+    ret;
+}

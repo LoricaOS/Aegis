@@ -28,8 +28,11 @@ arch = r'''
 '''
 
 program = r'''
+#include <assert.h>
+#include <string.h>
 #include "printk.c"
 #include "vmbus.h"
+void tlb_poll_incoming(void) { assert(0); } /* no spinning in this fixture */
 int fb_available;
 void fb_write_string(const char *s) { (void)s; }
 void fb_putchar(char c) { (void)c; }
@@ -70,17 +73,45 @@ int main(void)
     pi5_fan_governor();
     char log[512];
     fwrite(log, 1, klog_read(log, sizeof(log)), stdout);
+#ifdef CONFIG_USB_DEBUG
+    uint64_t cursor = 0;
+    unsigned char copy[KLOG_SIZE], expected[KLOG_SIZE];
+    spin_lock(&printk_lock);
+    assert(klog_read_since(&cursor, copy, 23) == -1 && cursor == 0);
+    spin_unlock(&printk_lock);
+    assert(klog_read_since(&cursor, copy, 23) == 23);
+    assert(!memcmp(log, copy, 23));
+    /* The display reader can lag the writer by more than a whole ring.
+     * Resume at the oldest retained character, even across a wrap. */
+    for (unsigned i = 0; i < KLOG_SIZE; ++i)
+        klog_putc(expected[i] = (unsigned char)('a' + i % 26));
+    assert(klog_read_since(&cursor, copy, 23) == -2);
+    unsigned total = 0;
+    for (;;) {
+        int n = klog_read_since(&cursor, copy + total, 61);
+        assert(n >= 0 && n <= 61 && total + n <= KLOG_SIZE);
+        if (!n) break;
+        total += n;
+    }
+    assert(total == KLOG_SIZE && !memcmp(copy, expected, KLOG_SIZE));
+    klog_putc('!');
+    assert(klog_read_since(&cursor, copy, sizeof(copy)) == 1 && copy[0] == '!');
+#endif
 }
 '''
 
 with tempfile.TemporaryDirectory() as tmp:
     (Path(tmp) / "arch.h").write_text(arch)
     kernel = ROOT / "kernel"
-    output = run_host_c(program, "-DAEGIS_DEBUG", "-I", tmp, "-I", kernel / "core",
-                        "-I", kernel / "drivers", "-I", kernel / "arch/x86_64",
-                        "-I", kernel / "arch/arm64/native")
+    flags = ("-DAEGIS_DEBUG", "-I", tmp, "-I", kernel / "core",
+             "-I", kernel / "drivers", "-I", kernel / "arch/x86_64",
+             "-I", kernel / "arch/arm64/native")
+    output = run_host_c(program, *flags)
+    debug = run_host_c(program, *flags, "-DCONFIG_USB_DEBUG", "-DCONFIG_USB_DEBUG_FTDI")
 
 address, output = output.split("\n", 1)
+debug_address, debug_output = debug.split("\n", 1)
+assert debug_output.replace(debug_address, address) == output
 expected = (
     "[VMBUS] storvsc ba6163d9-04a1-4d29-b605-72e2ffb1dc7f\n"
     "[NATIVE] nvme0 LBA0 read=0 sig=0a00 (want 55aa) | LBA1 read=-5 hdr=EFI PART (want EFI PART)\n"

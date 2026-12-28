@@ -1,0 +1,2 @@
+# Experimental x86-64 RTX 5070 driver on top of the default desktop kernel.
+CONFIG_NVIDIA=y

@@ -1,0 +1,5 @@
+# Isolated Q35 guest, secondary RTX 5070, large BAR1 and no host copy helper.
+CONFIG_NVIDIA=y
+CONFIG_NVIDIA_FIRMWARE=y
+CONFIG_NVIDIA_GSP_TEST=y
+CONFIG_NVIDIA_NATIVE_COPY_TEST=y

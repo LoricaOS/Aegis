@@ -130,6 +130,9 @@ ISR_NOERR 0x2F ; IRQ15 — secondary ATA / spurious slave
 ; LAPIC timer vector 0x30 — periodic timer interrupt from local APIC.
 ISR_NOERR 0x30
 
+; Idle CPU wakeup IPI (LAPIC_IDLE_WAKE_VECTOR).
+ISR_NOERR 0x31
+
 ; virtio-net MSI-X RX vector 0x40 — message-signalled interrupt from the NIC.
 ; Delivered straight to the LAPIC (no IOAPIC pin); isr_dispatch sends LAPIC EOI.
 ISR_NOERR 0x40
@@ -340,6 +343,10 @@ isr_stubs:
 global isr_stub_lapic_timer
 isr_stub_lapic_timer:
     dq isr_0x30
+
+global isr_stub_idle_wake
+isr_stub_idle_wake:
+    dq isr_0x31
 
 ; virtio-net MSI-X RX stub — idt.c references as: extern void *isr_stub_virtio_net;
 global isr_stub_virtio_net

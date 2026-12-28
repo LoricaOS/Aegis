@@ -1,0 +1,4 @@
+# Local x86-64 development only. Native SuperSpeed xHCI debug device.
+# The shared test VID/PID must not ship on redistributed hardware.
+CONFIG_USB=y
+CONFIG_USB_DEBUG=y

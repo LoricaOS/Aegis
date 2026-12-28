@@ -49,6 +49,37 @@ Selecting a [profile](configs/) replaces `.config` and generates
 To keep your settings after `make clean` or edits to `Kconfig` or `.config`,
 run `python tools/gen-config.py .config` in the same Python environment.
 
+For local x86-64 driver development, the [USB boot logger](docs/usb-debug.md)
+adds a ten-second receiver window and streams kernel messages to a second
+computer. The normal profiles leave it disabled.
+
+The experimental [GeForce RTX 5070 driver](docs/nvidia.md) reads the GPU
+timer and the scan position of an existing firmware display. Choose
+`configs/nvidia_defconfig` for local x86-64 testing. Rendering stays on the CPU.
+The [host-assisted copy test](docs/nvidia.md#offscreen-copy-engine-test)
+uses `configs/nvidia_copy_defconfig` and a Linux host with a physical RTX 5070.
+The [native firmware experiment](docs/nvidia-gsp.md) runs in a separate
+Q35 VM with a directly assigned secondary RTX 5070 and a virtual display.
+The [native copy profile](docs/nvidia-native.md) adds GPU page tables, an
+Aegis-owned copy queue and a byte-checked 2560×1080 offscreen transfer.
+The [persistent profile](docs/nvidia-native.md#persistent-operation) keeps
+that channel running through desktop startup and checks eight asynchronous
+batches at a time until the guest powers off or reboots.
+The [compute profile](docs/nvidia-compute.md) launches a fixed SM120
+vector-add program on the assigned GPU before starting the copy worker.
+The [persistent compute profile](docs/nvidia-compute.md#persistent-fp32-compute)
+keeps the channel open and checks FP32 sums and matrix products on the desktop.
+The [tensor profile](docs/nvidia-compute.md#resident-matrix-products) adds
+chained products in VRAM, FP16 Tensor Core execution and packed Q4_0 weights.
+The [inference profile](docs/nvidia-compute.md#userspace-projections) runs
+Llama and Qwen2.5 (0.5B and 1.5B) decoder steps on the RTX 5070. It keeps up to
+1 GiB of weights, intermediate activations and up to 448 MiB of KV history
+in VRAM. The GPU reads packed Q4_0, Q4_K, Q6_K and Q8_0 weights directly.
+Qwen can [prefill up to eight prompt tokens](docs/nvidia-compute.md#prefill-a-qwen-prompt)
+per call with up to 8,192 positions. The decoder can return full logits or
+[select a token on the GPU](docs/nvidia-compute.md#select-a-token-on-the-gpu).
+This profile requires an explicit `COMPUTE` grant and the local firmware bundle.
+
 ### Build and test
 
 ```
@@ -114,6 +145,20 @@ arm64. It balances runnable work across per-CPU queues while preferring a task's
 last CPU for cache locality. The previous round-robin scheduler remains
 available for comparison and recovery with the `sched=rr` kernel command-line
 option; the active policy is reported by `/proc/scheduler`.
+
+When threads from one process contend for a CPU, the fair scheduler can send
+work to an idle CPU. On x86-64 a targeted interrupt wakes that CPU so short
+parallel jobs can begin before its next timer tick.
+
+### Vector registers on x86-64
+
+Aegis reports the enabled register state at boot with `[CPU] XSTATE`.
+Applications should check both CPUID and XGETBV before dispatching SIMD code.
+An XCR0 mask of `0x7` includes YMM state and `0xe7` also includes opmask and ZMM
+state. The kernel preserves these registers during context switches, fork and
+signal delivery. Active AVX-512 state can grow the signal frame to 3,248 bytes.
+Allow additional space for alignment, the handler and any nested signals when
+setting up an alternate signal stack. A 2 KiB stack is too small for that frame.
 
 ## Supervised logins
 

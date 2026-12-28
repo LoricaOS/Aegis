@@ -27,6 +27,7 @@ extern void *isr_stubs[48];
 
 /* LAPIC timer vector stub (vector 0x30) defined in isr.asm */
 extern void *isr_stub_lapic_timer;
+extern void *isr_stub_idle_wake;
 
 /* virtio-net MSI-X RX vector stub (vector 0x40) defined in isr.asm */
 extern void *isr_stub_virtio_net;
@@ -77,6 +78,7 @@ idt_init(void)
 
     /* Vector 0x30 — LAPIC timer interrupt (periodic, ~100Hz). */
     idt_gate_set(0x30, isr_stub_lapic_timer);
+    idt_gate_set(LAPIC_IDLE_WAKE_VECTOR, isr_stub_idle_wake);
 
     /* Vector 0x40 — virtio-net MSI-X RX interrupt (message-signalled, LAPIC). */
     idt_gate_set(0x40, isr_stub_virtio_net);
@@ -374,6 +376,13 @@ isr_dispatch(cpu_state_t *s)
          * Edge-triggered periodic LAPIC timer: EOI-first is safe. */
         lapic_eoi();
         lapic_timer_handler();
+    } else if (s->vector == LAPIC_IDLE_WAKE_VECTOR) {
+        /* Acknowledge before any context switch. The timer may already
+         * have picked a task since the sender saw us idle. */
+        lapic_eoi();
+        aegis_task_t *cur = sched_is_ready() ? sched_current() : NULL;
+        if (cur && cur->is_idle && cur == percpu_self()->idle_task)
+            sched_yield_to_next();
     } else if (s->vector == 0x40) {
         /* virtio-net MSI-X RX interrupt — message-signalled, delivered straight
          * to the LAPIC (edge-triggered), so EOI before servicing. The handler

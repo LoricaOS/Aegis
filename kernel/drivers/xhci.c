@@ -16,6 +16,9 @@
  * No MSI/MSI-X — event ring is polled, not interrupt-driven.
  */
 #include "xhci.h"
+#ifdef CONFIG_USB_DEBUG
+#include "usb_debug.h"
+#endif
 #include "arch.h"
 #include "pcie.h"
 #include "vmm.h"
@@ -125,7 +128,11 @@ static int                       s_post_boot      = 0;
  * redirect the unchanged driver body at it. xhci_init_at() and xhci_poll()
  * set s_cur; nothing else in the logic changes. */
 #ifndef XHCI_MAX_HC
+#ifdef CONFIG_USB_DEBUG
+#define XHCI_MAX_HC XHCI_MAX_CONTROLLERS
+#else
 #define XHCI_MAX_HC 2u
+#endif
 #endif
 struct xhci_ctrl {
     int                        active;
@@ -615,6 +622,9 @@ update_erdp(void)
 }
 
 static void dispatch_transfer(uint32_t ctrl, uint32_t status);
+#ifdef CONFIG_USB_DEBUG_FTDI
+static void ftdi_complete(const xhci_trb_t *event);
+#endif
 
 /* The timer and synchronous waits consume ONE ring. Neither may lose a
  * different port's change or swallow the only outstanding HID report.
@@ -642,6 +652,9 @@ static int next_event(xhci_trb_t *event)
         if (port && port <= s_max_ports && port <= XHCI_MAX_PORTS)
             s_port_changed[port] = 1;
     } else if (type == XHCI_TRB_TRANSFER_EVENT) {
+#ifdef CONFIG_USB_DEBUG_FTDI
+        ftdi_complete(event);
+#endif
         dispatch_transfer(ctrl, event->status);
     }
     return 1;
@@ -1173,7 +1186,7 @@ detect_hid_protocol(uint8_t slot_id)
 /* ---- USB Ethernet (ASIX AX88179 / AX88179A) -------------------------- */
 
 /* Single USB ethernet device state. The AX88179 presents a vendor-specific
- * configuration (class 0xFF) with bulk IN/OUT endpoints; probe_usb_ethernet
+ * configuration (class 0xFF) with bulk IN/OUT endpoints; probe_vendor_device
  * records what it discovers so the bulk + driver paths can use it. */
 typedef struct {
     int      present;
@@ -1274,6 +1287,7 @@ static struct {
 static uint8_t s_hdiag_count;
 static uint8_t s_hdiag_total;
 static int8_t  s_hdiag_adopted = -1;
+static struct xhci_ctrl *s_hdiag_ctrl;
 
 /* Per-root-port enumeration progress (how far enumerate_port got) — for
  * /proc/usbnet, so a serial-less laptop can see exactly where a device stalls. */
@@ -1304,17 +1318,20 @@ xhci_host_diag(xhci_host_diag_t *out)
         out->ctrl[i].result = s_hdiag[i].result;
     }
     out->adopted_max_ports = 0;
+    /* Polling may be visiting a different controller from the one named
+     * by adopted_index. Never mix its port states into this snapshot. */
+    struct xhci_ctrl *hc = s_hdiag_ctrl ? s_hdiag_ctrl : s_cur;
     for (i = 0; i <= (uint32_t)XHCI_DIAG_MAX_PORTS; i++) {
         out->port[i] = 0;
-        out->enum_stage[i] = (i <= XHCI_MAX_PORTS) ? s_enum_stage[i] : 0u;
-        out->enum_cc[i]    = (i <= XHCI_MAX_PORTS) ? s_enum_cc[i]    : 0u;
-        out->is_usb3[i]    = (i <= XHCI_MAX_PORTS) ? s_port_is_usb3[i] : 0u;
-        out->enum_usbsts[i]= (i <= XHCI_MAX_PORTS) ? s_enum_usbsts[i] : 0u;
+        out->enum_stage[i] = (i <= XHCI_MAX_PORTS) ? hc->enum_stage[i] : 0u;
+        out->enum_cc[i]    = (i <= XHCI_MAX_PORTS) ? hc->enum_cc[i]    : 0u;
+        out->is_usb3[i]    = (i <= XHCI_MAX_PORTS) ? hc->port_is_usb3[i] : 0u;
+        out->enum_usbsts[i]= (i <= XHCI_MAX_PORTS) ? hc->enum_usbsts[i] : 0u;
     }
     /* Live-read the adopted controller's PORTSC array (read-only, no RW1C). */
-    if (s_op && s_hdiag_adopted >= 0) {
-        uint8_t *op_base = (uint8_t *)s_op;
-        uint32_t mp = s_max_ports;
+    if (hc->op && s_hdiag_adopted >= 0) {
+        uint8_t *op_base = (uint8_t *)hc->op;
+        uint32_t mp = hc->max_ports;
         if (mp > (uint32_t)XHCI_DIAG_MAX_PORTS) mp = (uint32_t)XHCI_DIAG_MAX_PORTS;
         out->adopted_max_ports = (uint8_t)mp;
         for (i = 1; i <= mp; i++) {
@@ -1944,6 +1961,29 @@ typedef struct {
     blkdev_t  blk;
 } usb_msc_dev_t;
 static usb_msc_dev_t s_msc[XHCI_MSC_MAX];
+/* Readers need an insertion hint only. Never publish the private device,
+ * disk generation, geometry or mount rights to the desktop. Event words
+ * outlive slot retirement, and the high bits change even on fast swaps. */
+static uint32_t s_storage_events[XHCI_MSC_MAX];
+uint32_t xhci_storage_event(unsigned slot)
+{
+    if (slot>=XHCI_MSC_MAX) return 0;
+    return __atomic_load_n(&s_storage_events[slot],__ATOMIC_ACQUIRE);
+}
+
+static void storage_arrived(unsigned slot)
+{
+    uint32_t next=(xhci_storage_event(slot)&~3u)+5u;
+    __atomic_store_n(&s_storage_events[slot],next,__ATOMIC_RELEASE);
+}
+
+static void storage_removed(unsigned slot,uint32_t event,int ejected)
+{
+    if (!(event&1u)) return;
+    uint32_t next=(event&~3u) | (ejected?2u:0u);
+    __atomic_compare_exchange_n(&s_storage_events[slot],&event,next,0,
+                                __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
+}
 _Static_assert(XHCI_MSC_MAX <= 10, "usbN names have one decimal digit");
 
 /* A controller can reuse its slot as soon as Disable Slot completes.
@@ -2060,50 +2100,66 @@ msc_bbb(usb_msc_dev_t *m, const uint8_t *cdb, uint8_t cdb_len, uint32_t data_len
     return csw[12] == 0 ? 0 : -1;                                /* bCSWStatus */
 }
 
+/* Paired bulk endpoints for single-interface devices. The caller owns
+ * both rings until the controller acknowledges Disable Slot. */
+struct bulk_endpoint {
+    uint8_t dci, burst;
+    uint16_t mps;
+    xhci_trb_t *ring;
+    uint64_t phys;
+};
+
+static int
+configure_bulk_pair(uint8_t slot, uint8_t port, uint8_t speed,
+                    struct bulk_endpoint in, struct bulk_endpoint out)
+{
+    uint64_t phys;
+    uint8_t *ctx = alloc_page(&phys);
+    if (!ctx) return -1;
+    uint8_t hi = in.dci > out.dci ? in.dci : out.dci;
+    ((uint32_t *)ctx)[1] = 1u | (1u << in.dci) | (1u << out.dci);
+    uint32_t *sc = (uint32_t *)(ctx + XHCI_CTX_ENTRY_SIZE);
+    sc[0] = ((uint32_t)speed << 20) | ((uint32_t)hi << 27);
+    sc[1] = (uint32_t)port << 16;
+
+    for (unsigned i = 0; i < 2; ++i) {
+        const struct bulk_endpoint *b = i ? &out : &in;
+        uint32_t type = i ? XHCI_EP_TYPE_BULK_OUT : XHCI_EP_TYPE_BULK_IN;
+        uint32_t mps = speed == XHCI_SPEED_SS ? 1024u : b->mps;
+        xhci_trb_t *link = &b->ring[XHCI_TRANSFER_RING_SIZE-1];
+        link->param = b->phys;
+        link->control = (XHCI_TRB_LINK << 10) | (1u << 1) | 1u;
+        uint32_t *ep = (uint32_t *)(ctx + (b->dci + 1u) * XHCI_CTX_ENTRY_SIZE);
+        ep[1] = (3u << 1) | (type << 3) | ((uint32_t)b->burst << 8) | (mps << 16);
+        ep[2] = (uint32_t)b->phys | 1u;
+        ep[3] = (uint32_t)(b->phys >> 32);
+        ep[4] = 1024u;
+    }
+    enqueue_cmd(phys, 0, (XHCI_TRB_CONFIGURE_EP << 10) | ((uint32_t)slot << 24));
+    ring_cmd_doorbell();
+    uint8_t completed = poll_cmd_completion();
+    if (s_last_cmd_cc != 0xffu) kva_free_pages(ctx, 1);
+    return completed == slot ? 0 : -1;
+}
+
 static int
 msc_configure_bulk(usb_msc_dev_t *m)
 {
-    uint64_t ictx_phys;
-    uint8_t *ictx;
     m->in_ring = alloc_page(&m->in_ring_phys);
     m->out_ring = alloc_page(&m->out_ring_phys);
     if (!m->in_ring || !m->out_ring) return -1;
     m->in_cycle = m->out_cycle = 1;
-    m->in_ring[XHCI_TRANSFER_RING_SIZE-1].param   = m->in_ring_phys;
-    m->in_ring[XHCI_TRANSFER_RING_SIZE-1].control = (uint32_t)(XHCI_TRB_LINK<<10)|(1u<<1)|1u;
-    m->out_ring[XHCI_TRANSFER_RING_SIZE-1].param   = m->out_ring_phys;
-    m->out_ring[XHCI_TRANSFER_RING_SIZE-1].control = (uint32_t)(XHCI_TRB_LINK<<10)|(1u<<1)|1u;
     m->data = s_xhci_dma_nc ? kva_alloc_pages_low_nc(1) : kva_alloc_pages_low(1);
     m->cbw  = s_xhci_dma_nc ? kva_alloc_pages_low_nc(1) : kva_alloc_pages_low(1);
     if (!m->data || !m->cbw) return -1;
     m->data_phys = kva_page_phys(m->data);
     m->cbw_phys  = kva_page_phys(m->cbw);
 
-    uint32_t add = 1u | (1u<<m->bulk_in_dci) | (1u<<m->bulk_out_dci);
-    uint8_t  hi  = m->bulk_out_dci; if (m->bulk_in_dci > hi) hi = m->bulk_in_dci;
-    ictx = (uint8_t *)alloc_page(&ictx_phys);
-    if (!ictx) return -1;
-    ((volatile uint32_t *)ictx)[0]=0; ((volatile uint32_t *)ictx)[1]=add;
-    { uint8_t *sc = ictx + XHCI_CTX_ENTRY_SIZE;
-      ((volatile uint32_t *)sc)[0] = ((uint32_t)m->speed<<20)|((uint32_t)hi<<27);
-      ((volatile uint32_t *)sc)[1] = (uint32_t)m->port_num<<16; }
-    uint16_t in_mps  = (m->speed==4u)?1024u:m->bulk_in_mps;
-    uint16_t out_mps = (m->speed==4u)?1024u:m->bulk_out_mps;
-    { uint8_t *ep = ictx + (uint32_t)(m->bulk_in_dci+1u)*XHCI_CTX_ENTRY_SIZE;
-      ((volatile uint32_t *)ep)[1]=(3u<<1)|(XHCI_EP_TYPE_BULK_IN<<3)|((uint32_t)m->bulk_in_burst<<8)|((uint32_t)in_mps<<16);
-      ((volatile uint32_t *)ep)[2]=(uint32_t)(m->in_ring_phys & 0xFFFFFFF0u)|1u;
-      ((volatile uint32_t *)ep)[3]=(uint32_t)(m->in_ring_phys>>32);
-      ((volatile uint32_t *)ep)[4]=1024u; }
-    { uint8_t *ep = ictx + (uint32_t)(m->bulk_out_dci+1u)*XHCI_CTX_ENTRY_SIZE;
-      ((volatile uint32_t *)ep)[1]=(3u<<1)|(XHCI_EP_TYPE_BULK_OUT<<3)|((uint32_t)m->bulk_out_burst<<8)|((uint32_t)out_mps<<16);
-      ((volatile uint32_t *)ep)[2]=(uint32_t)(m->out_ring_phys & 0xFFFFFFF0u)|1u;
-      ((volatile uint32_t *)ep)[3]=(uint32_t)(m->out_ring_phys>>32);
-      ((volatile uint32_t *)ep)[4]=1024u; }
-    enqueue_cmd(ictx_phys, 0, (uint32_t)(XHCI_TRB_CONFIGURE_EP<<10)|((uint32_t)m->slot_id<<24));
-    ring_cmd_doorbell();
-    uint8_t slot = poll_cmd_completion();
-    if (s_last_cmd_cc != 0xffu) kva_free_pages(ictx,1);
-    return slot == m->slot_id ? 0 : -1;
+    return configure_bulk_pair(m->slot_id, m->port_num, m->speed,
+        (struct bulk_endpoint){ m->bulk_in_dci, m->bulk_in_burst, m->bulk_in_mps,
+                                m->in_ring, m->in_ring_phys },
+        (struct bulk_endpoint){ m->bulk_out_dci, m->bulk_out_burst, m->bulk_out_mps,
+                                m->out_ring, m->out_ring_phys });
 }
 
 /* Poll never waits for a transfer. Process context owns the controller
@@ -2171,7 +2227,13 @@ static int msc_blk_write(blkdev_t *dev, uint64_t lba, uint32_t count, const void
 static int msc_flush(blkdev_t *dev)
 { return msc_request(dev,0,0,0,NULL,0x35); } /* SYNCHRONIZE CACHE(10) */
 static int msc_eject(blkdev_t *dev)
-{ return msc_request(dev,0,0,0,NULL,0x1b); }
+{
+    unsigned i=(unsigned)((usb_msc_dev_t *)dev->priv-s_msc);
+    uint32_t event=xhci_storage_event(i);
+    int rc=msc_request(dev,0,0,0,NULL,0x1b);
+    if (!rc) storage_removed(i,event,1);
+    return rc;
+}
 
 /* detect_interface_class — first Interface Descriptor's bInterfaceClass. */
 static uint8_t
@@ -2263,6 +2325,7 @@ probe_usb_msc(uint8_t slot_id, uint8_t port_num, uint8_t speed)
     };
     if (!msc_connected(m) || blkdev_register(&m->blk)) return 0;
     m->registered = 1;
+    storage_arrived(index);
 
     /* Boot scans the GPT after controller initialization. A hot insertion
      * can be scanned from process context by the administrator. */
@@ -2271,16 +2334,152 @@ probe_usb_msc(uint8_t slot_id, uint8_t port_num, uint8_t speed)
     return 1;
 }
 
-/* probe_usb_ethernet — called for a non-HID device. Claims an ASIX AX88179/
- * AX88179A (VID 0x0B95): reads its (single, vendor) configuration, locates the
- * primary bulk IN/OUT endpoints, selects the configuration, and records the
- * device in s_eth. Returns 1 if claimed, 0 otherwise.
+#ifdef CONFIG_USB_DEBUG_FTDI
+/* Single-port FT232R and FT232BM. The control ring uses the first KiB
+ * of its slot page. Put the two bulk rings after it, on the same 64-byte
+ * boundaries. EP0's descriptor buffer likewise has room for separate RX
+ * and TX packets. Disable Slot already manages both pages' DMA lifetime. */
+enum { FTDI_PACKET = 64, FTDI_RX_DCI = 3, FTDI_TX_DCI = 4 };
+_Static_assert(3 * XHCI_TRANSFER_RING_SIZE * sizeof(xhci_trb_t) <= 4096,
+               "EP0 and both FTDI rings must fit in the slot page");
+
+struct ftdi_pipe {
+    struct bulk_endpoint ep;
+    uint64_t expected;
+    unsigned enqueue, cycle, offset;
+};
+
+static struct {
+    struct xhci_ctrl *hc;
+    uint8_t slot;
+    struct ftdi_pipe rx, tx;
+} s_ftdi;
+
+static void ftdi_submit(struct ftdi_pipe *pipe, unsigned len)
+{
+    uint8_t slot = s_ftdi.slot;
+    xhci_trb_t *trb = &pipe->ep.ring[pipe->enqueue];
+    unsigned cycle = pipe->cycle;
+    pipe->expected = pipe->ep.phys + pipe->enqueue * sizeof(*trb);
+    /* Publish the link before the last data TRB changes ownership. */
+    if (++pipe->enqueue == XHCI_TRANSFER_RING_SIZE - 1) {
+        pipe->ep.ring[pipe->enqueue].control =
+            (XHCI_TRB_LINK << 10) | (1u << 1) | cycle;
+        pipe->cycle ^= 1;
+        pipe->enqueue = 0;
+    }
+    trb->param = s_hid_buf_phys[slot] + pipe->offset;
+    trb->status = len;
+    /* IOC and, for RX, ISP so a short FTDI packet completes the request. */
+    arch_wmb();
+    trb->control = (XHCI_TRB_NORMAL << 10) | (1u << 5) |
+                   (pipe == &s_ftdi.rx ? 1u << 2 : 0u) | cycle;
+    arch_wmb();
+    ((volatile uint32_t *)(s_bar0_va + s_dboff))[slot] = pipe->ep.dci;
+}
+
+int xhci_debug_attached(void)
+{
+    return s_ftdi.hc != NULL;
+}
+
+int xhci_debug_tx(const uint8_t *data, unsigned len)
+{
+    if (s_ftdi.hc != s_cur || s_ftdi.tx.expected || !len || len > FTDI_PACKET)
+        return 0;
+    __builtin_memcpy(s_hid_buf[s_ftdi.slot] + s_ftdi.tx.offset, data, len);
+    ftdi_submit(&s_ftdi.tx, len);
+    return 1;
+}
+
+static void ftdi_detach(void)
+{
+    int pending = s_ftdi.tx.expected != 0;
+    __builtin_memset(&s_ftdi, 0, sizeof(s_ftdi));
+    if (pending) usb_debug_tx_done(0);
+    usb_debug_detach();
+}
+
+static void ftdi_complete(const xhci_trb_t *event)
+{
+    if (s_ftdi.hc != s_cur || event->control >> 24 != s_ftdi.slot)
+        return;
+    unsigned dci = (event->control >> 16) & 31u;
+    unsigned cc = event->status >> 24;
+    unsigned left = event->status & 0xffffffu;
+    if (dci == FTDI_RX_DCI && s_ftdi.rx.expected && event->param == s_ftdi.rx.expected) {
+        if ((cc != 1 && cc != 13) || left > FTDI_PACKET) {
+            ftdi_detach();
+            return;
+        }
+        /* The FTDI modem and line status prefix is present even on an
+         * otherwise empty packet. Never parse bytes after the short read. */
+        s_ftdi.rx.expected = 0;
+        uint8_t *buf = s_hid_buf[s_ftdi.slot] + s_ftdi.rx.offset;
+        unsigned got = FTDI_PACKET - left;
+        if (got > 2 && !(buf[1] & 0x1eu))
+            usb_debug_rx(buf + 2, got - 2);
+        /* Only rearm once per poll. A stream of immediately completing
+         * packets must never monopolize the shared event ring drain. */
+    } else if (dci == FTDI_TX_DCI && s_ftdi.tx.expected && event->param == s_ftdi.tx.expected) {
+        if (cc != 1 || left) {
+            ftdi_detach();
+            return;
+        }
+        s_ftdi.tx.expected = 0;
+        usb_debug_tx_done(1);
+    }
+}
+
+static int probe_ftdi(uint8_t slot, uint8_t port, uint8_t speed)
+{
+    if (!usb_debug_listening() || s_ftdi.hc || speed != XHCI_SPEED_FS) return 0;
+    /* Expect exactly the FT232 single vendor interface, EP1 IN and EP2 OUT.
+     * Check the configuration before sending any vendor requests. */
+    uint8_t *d = s_hid_buf[slot];
+    __builtin_memset(d, 0, 32);
+    if (issue_control_transfer(slot, 0x0680u | (0x0200ull << 16) | (32ull << 48), 1) < 0 ||
+        d[0] != 9 || d[1] != 2 || d[2] != 32 || d[3] || d[4] != 1 || !d[5] ||
+        d[9] != 9 || d[10] != 4 || d[11] || d[12] || d[13] != 2 || d[14] != 0xff)
+        return -1;
+    for (unsigned i = 18; i < 32; i += 7) {
+        if (d[i] != 7 || d[i+1] != 5 || d[i+2] != (i == 18 ? 0x81 : 0x02) ||
+            d[i+3] != 2 || d[i+4] != FTDI_PACKET || d[i+5])
+            return -1;
+    }
+    /* SET_CONFIGURATION, FTDI reset (no flow control), 8N1, 115200
+     * (3 MHz / 26). The bridge is usable only after all four complete. */
+    if (issue_control_transfer(slot, 0x0900u | ((uint64_t)d[5] << 16), 0) < 0 ||
+        issue_control_transfer(slot, 0x0040u, 0) < 0 ||
+        issue_control_transfer(slot, 0x0440u | (8u << 16), 0) < 0 ||
+        issue_control_transfer(slot, 0x0340u | (26u << 16), 0) < 0)
+        return -1;
+
+    uint64_t stride = XHCI_TRANSFER_RING_SIZE * sizeof(xhci_trb_t);
+    struct bulk_endpoint rx = { FTDI_RX_DCI, 0, FTDI_PACKET,
+        s_xfer_ring[slot] + XHCI_TRANSFER_RING_SIZE, s_xfer_ring_phys[slot] + stride };
+    struct bulk_endpoint tx = { FTDI_TX_DCI, 0, FTDI_PACKET,
+        s_xfer_ring[slot] + 2 * XHCI_TRANSFER_RING_SIZE, s_xfer_ring_phys[slot] + 2 * stride };
+    if (configure_bulk_pair(slot, port, speed, rx, tx)) return -1;
+    s_ftdi.rx = (struct ftdi_pipe){ .ep = rx, .cycle = 1, .offset = 512 };
+    s_ftdi.tx = (struct ftdi_pipe){ .ep = tx, .cycle = 1, .offset = 512 + FTDI_PACKET };
+    s_ftdi.slot = slot;
+    s_ftdi.hc = s_cur;
+    printk("[XHCI] USB debug FTDI port %u slot %u, 115200 8N1\n",
+           (unsigned)port, (unsigned)slot);
+    return 1;
+}
+#endif
+
+/* Probe a vendor-specific interface. FTDI debug builds also recognize
+ * 0403:6001 before the ASIX AX88179/AX88179A probe. Return 1 if claimed,
+ * 0 if unclaimed, or -1 if the partially set-up slot should be retired.
  *
  * NOTE: the control-transfer return is the requested wLength (the residual is
  * read from the zero-length STATUS TRB), so it cannot be used as a byte count.
  * Descriptor walks are bounded by wTotalLength instead. */
 static int
-probe_usb_ethernet(uint8_t slot_id, uint8_t port_num, uint8_t speed)
+probe_vendor_device(uint8_t slot_id, uint8_t port_num, uint8_t speed)
 {
     uint8_t *buf = s_hid_buf[slot_id];
     uint64_t setup;
@@ -2297,6 +2496,10 @@ probe_usb_ethernet(uint8_t slot_id, uint8_t port_num, uint8_t speed)
         return 0;
     vid = (uint16_t)buf[8]  | ((uint16_t)buf[9]  << 8);
     pid = (uint16_t)buf[10] | ((uint16_t)buf[11] << 8);
+#ifdef CONFIG_USB_DEBUG_FTDI
+    if (vid == 0x0403 && pid == 0x6001 && buf[0] == 18 && buf[1] == 1)
+        return probe_ftdi(slot_id, port_num, speed);
+#endif
     s_probe_saw = 1;
     s_probe_vid = vid;
     s_probe_pid = pid;
@@ -2305,6 +2508,11 @@ probe_usb_ethernet(uint8_t slot_id, uint8_t port_num, uint8_t speed)
                (unsigned)slot_id, (unsigned)vid, (unsigned)pid);
         return 0;
     }
+#ifdef CONFIG_USB_DEBUG
+    /* Scanning all controllers must not replace an active adapter on an
+     * earlier one. The AX88179 path supports one network interface. */
+    if (s_eth.present) return 0;
+#endif
     /* bcdDevice (offsets 12-13): >= 0x0200 == AX88179A — needs the FW_MODE
      * legacy-mode force before MDIO/RX work (see ax88179_reset). */
     s_eth.bcd_device = (uint16_t)buf[12] | ((uint16_t)buf[13] << 8);
@@ -2548,8 +2756,15 @@ portsc_rmw_mask(uint32_t portsc)
 /* Includes failed probes: they may already have installed DMA rings. */
 static void remove_slot(uint8_t slot)
 {
+#ifdef CONFIG_USB_DEBUG_FTDI
+    if (s_ftdi.hc == s_cur && s_ftdi.slot == slot) ftdi_detach();
+#endif
     usb_msc_dev_t *m = msc_for_slot(slot);
-    if (m && m->registered) blkdev_disconnect(&m->blk);
+    if (m && m->registered) {
+        unsigned i=(unsigned)(m-s_msc);
+        storage_removed(i,xhci_storage_event(i),0);
+        blkdev_disconnect(&m->blk);
+    }
     if (s_eth.hc == s_cur && s_eth.slot_id == slot) {
         s_eth.present = s_eth.configured = s_eth.tx_inflight = 0;
         __atomic_store_n(&s_eth.carrier, NET_LINK_DOWN, __ATOMIC_RELEASE);
@@ -2759,13 +2974,15 @@ enumerate_port(uint32_t port_num)
                (unsigned)slot_id, (unsigned)proto);
 
         if (proto != 1 && proto != 2) {
-            /* Not HID — hand off to the USB-ethernet probe, which configures
-             * its OWN bulk endpoints. The HID interrupt EP is never installed. */
+            /* Each bulk driver configures its own endpoints. */
             if (port_num <= XHCI_MAX_PORTS) s_enum_stage[port_num] = XHCI_ENUM_PROBED;
             if (detect_interface_class(slot_id) == 0x08u) { /* USB mass storage */
                 if (!probe_usb_msc(slot_id, (uint8_t)port_num, speed)) goto enum_fail;
-            } else
-                probe_usb_ethernet(slot_id, (uint8_t)port_num, speed);
+            } else if (probe_vendor_device(slot_id, (uint8_t)port_num, speed) < 0) {
+                if (port_num <= XHCI_MAX_PORTS) s_enum_stage[port_num] = XHCI_ENUM_CFG_FAIL;
+                printk("[XHCI] slot %u vendor setup failed\n", (unsigned)slot_id);
+                goto enum_fail;
+            }
             return;
         }
 
@@ -2842,17 +3059,25 @@ xhci_init(void)
      * class=0x0C (Serial Bus), subclass=0x03 (USB), prog-if=0x30 (xHCI).
      *
      * Modern AMD platforms (Ryzen 6800H) expose 2-4 xHCI controllers.
-     * We try each in order, stopping at the first one that successfully
-     * initializes AND has at least one connected port. The keyboard may
-     * be on any of them depending on which physical USB jack is used. */
+     * Ordinary boots stop at the first controller with a device. In a
+     * debug build a second controller may own the cable, even if a camera
+     * or boot drive was already found on the first. Keep empty ports live
+     * for a cable connected during the boot wait. */
     int n_xhci = 0;
     int n_dev = pcie_device_count();
     int j;
+#if defined(CONFIG_USB_DEBUG) && defined(__x86_64__)
+    /* Debug builds initialize xHCI immediately after TSC calibration.
+     * A fixed 1 GHz estimate would shorten the 120 ms hotplug debounce
+     * below the 100 ms minimum on a faster laptop. */
+    s_cycles_per_ms = arch_tsc_hz() / 1000u;
+#endif
     /* Count total xHCI controllers up front (for /proc/usbnet diagnostics) so
      * the user can tell "4 controllers exist, only #1 was scanned". */
     s_hdiag_total = 0;
     s_hdiag_count = 0;
     s_hdiag_adopted = -1;
+    s_hdiag_ctrl = NULL;
     for (j = 0; j < n_dev; j++) {
         const pcie_device_t *d = &pcie_get_devices()[j];
         if (d->class_code == 0x0C && d->subclass == 0x03 && d->progif == 0x30)
@@ -2862,6 +3087,11 @@ xhci_init(void)
         const pcie_device_t *d = &pcie_get_devices()[j];
         if (d->class_code != 0x0C || d->subclass != 0x03 || d->progif != 0x30)
             continue;
+#ifdef CONFIG_USB_DEBUG
+        if (s_hc_count >= XHCI_MAX_HC) break;
+        s_cur = &s_hc[s_hc_count];
+        s_post_boot = 0;
+#endif
         n_xhci++;
         pr_dbg("[XHCI] trying controller #%u at %x:%x.%x (vendor=%x device=%x)\n",
                (unsigned)n_xhci, (unsigned)d->bus, (unsigned)d->dev, (unsigned)d->fn,
@@ -2875,9 +3105,18 @@ xhci_init(void)
             s_hdiag[s_hdiag_count].vendor = d->vendor_id;
             s_hdiag[s_hdiag_count].device = d->device_id;
             s_hdiag[s_hdiag_count].result = (rc > 0) ? 1 : (rc == 0 ? 0 : -1);
-            if (rc > 0) s_hdiag_adopted = (int8_t)s_hdiag_count;
+            if (rc > 0 && !s_hdiag_ctrl) {
+                s_hdiag_adopted = (int8_t)s_hdiag_count;
+                s_hdiag_ctrl = s_cur;
+            }
             s_hdiag_count++;
         }
+#ifdef CONFIG_USB_DEBUG
+        if (rc >= 0) {
+            s_hc_count++;
+            continue;
+        }
+#else
         if (rc > 0 || (rc == 0 && n_xhci == s_hdiag_total)) {
             pr_dbg("[XHCI] controller #%u ready — adopting\n",
                    (unsigned)n_xhci);
@@ -2909,10 +3148,15 @@ xhci_init(void)
             __builtin_memset(s_port_changed, 0, sizeof(s_port_changed));
             continue;
         }
+#endif
         printk("[XHCI] controller #%u init failed, trying next\n",
                (unsigned)n_xhci);
     }
-    if (n_xhci == 0)
+#ifdef CONFIG_USB_DEBUG
+    s_post_boot = 1;
+    s_cur = s_hdiag_ctrl ? s_hdiag_ctrl : &s_hc[0];
+#endif
+    if (n_xhci == 0 || s_hc_count)
         return;   /* no xHCI device — silent skip */
     printk("[XHCI] no xHCI controller had connected devices\n");
 }
@@ -3251,6 +3495,10 @@ xhci_init_one(const pcie_device_t *dev)
         xhci_busy_wait_ms(150);
     }
 
+#if defined(CONFIG_USB_DEBUG) && !defined(CONFIG_USB_DEBUG_FTDI)
+    usb_dbc_probe(s_bar0_va, XHCI_BAR0_BYTES);
+#endif
+
     /* Step 12: Pre-scan ports to see if any have a connected device.
      * If none do, return 0 to let xhci_init try the next controller
      * — the keyboard might be on a different xhci PCI device. */
@@ -3378,6 +3626,16 @@ xhci_poll(void)
         while (next_event(&event)) { }
         poll_ports();
     }
+#ifdef CONFIG_USB_DEBUG
+#ifdef CONFIG_USB_DEBUG_FTDI
+    if (s_ftdi.hc) {
+        s_cur = s_ftdi.hc;
+        if (usb_debug_listening() && !s_ftdi.rx.expected)
+            ftdi_submit(&s_ftdi.rx, FTDI_PACKET);
+    }
+#endif
+    usb_debug_service();
+#endif
     __atomic_store_n(&s_poll_inflight, 0u, __ATOMIC_RELEASE);
 }
 

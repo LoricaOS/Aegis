@@ -49,9 +49,15 @@
 #include "ext2.h"
 #include "gpt.h"
 #include "xhci.h"
+#ifdef CONFIG_USB_DEBUG
+#include "usb_debug.h"
+#endif
 #include "ps2_mouse.h"
 #include "virtio_net.h"
 #include "virtio_gpu.h"
+#ifdef CONFIG_NVIDIA
+#include "nvidia/nvidia.h"
+#endif
 #include "rtl8169.h"
 #include "rtl8139.h"
 #include "e1000.h"
@@ -132,6 +138,11 @@ static int g_bootprof;   /* `bootprof` cmdline → print the per-phase [BOOTPROF
 static void
 bph(const char *name)
 {
+#if defined(CONFIG_USB_DEBUG) && !defined(CONFIG_USB_DEBUG_FTDI)
+    /* Before interrupts, give the native link a chance to send the
+     * previous driver's messages even if the next driver hangs. */
+    usb_debug_drain(2);
+#endif
     if (s_bph_n < BOOT_NPHASE) {
         s_bph[s_bph_n].name = name;
         s_bph[s_bph_n].tsc  = arch_get_cycles();
@@ -273,6 +284,10 @@ kernel_main(uint32_t mb_magic, void *mb_info)
         uint64_t mod3_phys = 0, mod3_size = 0;
         arch_get_module(&mod_phys, &mod_size);
         ramdisk_init(mod_phys, mod_size);    /* ramdisk0 = rootfs */
+        /* A supplied live image must survive the copy. If it failed, stop
+         * before starting persistent hardware or probing an installed OS. */
+        if (mod_size && !blkdev_get("ramdisk0"))
+            panic_halt("[BOOT] could not load supplied root filesystem");
         arch_get_module2(&mod2_phys, &mod2_size);
         ramdisk_init2(mod2_phys, mod2_size); /* ramdisk1 = ESP image */
         arch_get_module3(&mod3_phys, &mod3_size);
@@ -340,10 +355,25 @@ kernel_main(uint32_t mb_magic, void *mb_info)
     bph("intr+calib");
     pcie_init();            /* enumerate PCIe devices — [PCIE] OK            */
     bph("pcie");
+#ifdef CONFIG_USB_DEBUG
+    /* USB first in a development build. One deadline covers all ports. */
+    xhci_init();
+    usb_debug_boot();
+    bph("usb-debug");
+#endif
     fb_check_amd();         /* warn if AMD GPU present but no UEFI fb tag    */
     virtio_gpu_init(sunrise); /* keep the firmware screen through unlock    */
+#if defined(CONFIG_NVIDIA) && !defined(CONFIG_NVIDIA_PERSISTENT)
+    nvidia_init();
+#endif
+#ifdef CONFIG_NVIDIA_COPY_TEST
+    nvidia_copy_test();
+#endif
     virtio_rng_init();      /* virtio-rng entropy — [RNG] mix or silent skip */
 #ifdef CONFIG_NVME
+#if defined(CONFIG_USB_DEBUG) && !defined(CONFIG_USB_DEBUG_FTDI)
+    usb_debug_drain(2);
+#endif
     nvme_init();            /* NVMe block device — [NVME] OK or silent skip  */
 #endif
 #ifdef CONFIG_AHCI
@@ -376,8 +406,10 @@ kernel_main(uint32_t mb_magic, void *mb_info)
     hv_kvp_init();          /* Hyper-V KVP/data-exchange IC → guest OS info to host; silent if absent */
 #endif
     bph("dev-probe");
-    /* USB input/storage must exist before an encrypted-root prompt. */
+#ifndef CONFIG_USB_DEBUG
+    /* USB input/storage must exist before the root prompt. */
     xhci_init();
+#endif
     gpt_scan("nvme0");      /* GPT partitions — [GPT] OK or silent (no NVMe) */
     gpt_scan("sata0");      /* GPT on AHCI/SATA — silent if absent           */
     gpt_scan("vblk0");      /* GPT on virtio-blk — silent if absent          */
@@ -459,6 +491,9 @@ kernel_main(uint32_t mb_magic, void *mb_info)
     }
 #endif
 #ifdef CONFIG_AUDIO_HDA
+#if defined(CONFIG_USB_DEBUG) && !defined(CONFIG_USB_DEBUG_FTDI)
+    usb_debug_drain(2);
+#endif
     hda_init();             /* Intel HD Audio — [HDA] OK or silent skip      */
 #endif
 #ifdef CONFIG_PVPANIC
@@ -484,7 +519,7 @@ kernel_main(uint32_t mb_magic, void *mb_info)
                 sched_spawn_idle_for(c, task_idle);
     bph("sched");
     /* Boot stopwatch readout + per-phase breakdown (µs per phase, ms total).
-     * kernel entry → here = all in-kernel init done, about to enter ring 3.
+     * kernel entry → here, before loading init and any persistent GPU.
      * Guard on a calibrated TSC (0 without invariant). */
     if (arch_tsc_hz()) {
         uint64_t mhz = arch_tsc_hz() / 1000000;
@@ -498,6 +533,16 @@ kernel_main(uint32_t mb_magic, void *mb_info)
         }
     }
     proc_spawn_init();      /* spawn init user process in ring 3             */
+#ifdef CONFIG_AUDIO_HDA
+    hda_start_jack_monitor();
+#endif
+#ifdef CONFIG_NVIDIA_PERSISTENT
+    /* A missing or invalid init halts the boot without a shutdown path.
+     * Only leave firmware running once PID 1 can request its teardown.
+     * The scheduler still holds userspace until the worker is ready. */
+    nvidia_init();
+    nvidia_worker_start();
+#endif
     /* All TCBs and stacks are in kva range at this point —
      * safe to remove the identity map. */
     vmm_teardown_identity(); /* pml4[0] = 0, CR3 reload — [VMM] OK          */

@@ -6,9 +6,7 @@
 #include "../core/spinlock.h"   /* irqflags_t (sched_block_locked) */
 
 #ifdef __x86_64__
-/* Set by arch_sse_init() when AVX (XSAVE) is enabled; selects XSAVE vs FXSAVE
- * in the fpu_state_* helpers and ctx_switch.asm. Defined in arch_smap.c. */
-extern uint8_t g_use_xsave;
+#include "xstate.h"
 #endif
 
 extern spinlock_t sched_lock;
@@ -29,7 +27,7 @@ typedef struct aegis_task_t {
      * task is safely suspended and may be picked up by another CPU. */
     int32_t              on_cpu;           /* offset 8 */
     uint8_t              is_idle;          /* offset 12 — 1 = per-CPU idle task (never queued) */
-    uint8_t              _pad_on_cpu;      /* offset 13 — align last_cpu */
+    uint8_t              is_user;          /* offset 13 — 1 for a user process, 0 for a kernel task */
     int16_t              last_cpu;         /* offset 14 — preferred/last CPU (-1 = none) */
 #if defined(__aarch64__)
     /* fpu_state — AArch64 FP/SIMD save area for this task's user NEON state:
@@ -42,39 +40,14 @@ typedef struct aegis_task_t {
      * (FPU_OFF in ctx_switch.S — _Static_assert in sched.c). */
     __attribute__((aligned(16))) uint8_t fpu_state[528];
 #elif defined(__x86_64__)
-    /* fpu_state — 512-byte FXSAVE/FXRSTOR area for this task's user FPU/SSE
-     * state (x87 ST0-7, FCW/FSW/FTW/FOP, XMM0-15, MXCSR).
-     *
-     * The kernel is compiled -mno-sse and never touches these registers, but
-     * user code does (musl memcpy uses SSE).  ctx_switch.asm does
-     * fxsave/fxrstor on this area so a timer preemption mid-SSE in task A
-     * cannot let task B clobber A's live XMM/x87/MXCSR state.
-     *
-     * Offset is fixed at 16 — FPU_STATE_OFF in ctx_switch.asm must match;
-     * enforced by a _Static_assert in sched.c.  The 16-byte alignment is
-     * mandatory: FXSAVE/FXRSTOR #GP on a misaligned operand.  All TCBs are
-     * kva page allocations (4 KiB aligned) or, for sched_start's one-shot
-     * outgoing dummy, a stack local whose 16-byte alignment the compiler
-     * provides because the member alignment propagates to the struct.
-     *
-     * Must hold VALID state before the task is first switched in (fxrstor
-     * runs at switch-in): every creation path calls fpu_state_init() or
-     * fpu_state_save_live() below.  All-zeros is NOT valid default state —
-     * FCW=0/MXCSR=0 unmask every x87/SSE exception.
-     *
-     * Sized + aligned for XSAVE (AVX): 512-byte legacy FXSAVE region + 64-byte
-     * XSAVE header + 256-byte YMM_Hi region = 832 bytes for XCR0=0x7; 1024
-     * leaves margin.  XSAVE/XRSTOR #GP on a non-64-byte-aligned operand (FXSAVE
-     * only needed 16), so alignment is 64 and the compiler pads the offset to
-     * 64 — which must equal FPU_STATE_OFF in ctx_switch.asm (_Static_assert in
-     * sched.c).  With g_use_xsave==0 (no AVX, e.g. qemu64) only the first 512
-     * bytes are touched by FXSAVE/FXRSTOR; the rest is harmless slack. */
-    __attribute__((aligned(64))) uint8_t fpu_state[1024];
+    /* Standard XSAVE area, also used for FXSAVE when AVX is unavailable.
+     * XSAVE requires 64-byte alignment. Each creation path initializes the
+     * header and the legacy FP defaults or copies the parent's live state. */
+    __attribute__((aligned(64))) uint8_t fpu_state[XSTATE_MAX_BYTES];
 #endif
     uint8_t             *stack_base;       /* usable base above guard; release with kva_free_stack */
     uint64_t             kernel_stack_top; /* RSP0 value: kernel stack top for this task */
     uint32_t             tid;              /* task ID */
-    uint8_t              is_user;          /* 1 = user process (aegis_process_t), 0 = kernel task */
     uint64_t             stack_pages;      /* usable pages, excluding the guard */
     uint32_t             state;        /* TASK_RUNNING=0 TASK_BLOCKED=1 TASK_ZOMBIE=2 */
     uint32_t             wake_pending; /* lost-wakeup guard. Set by sched_wake when a wake
@@ -145,22 +118,20 @@ typedef struct aegis_task_t {
 static inline void
 fpu_state_init(aegis_task_t *task)
 {
-    int i;
-    for (i = 0; i < 1024; i++)
-        task->fpu_state[i] = 0;
+    __builtin_memset(task->fpu_state, 0, sizeof(task->fpu_state));
     task->fpu_state[0]  = 0x7F;   /* FCW  = 0x037F (lo) */
     task->fpu_state[1]  = 0x03;   /* FCW  = 0x037F (hi) */
     task->fpu_state[24] = 0x80;   /* MXCSR = 0x1F80 (lo) */
     task->fpu_state[25] = 0x1F;   /* MXCSR = 0x1F80 (hi) */
     /* XSAVE header: XSTATE_BV (byte 512) = x87|SSE present (restored from the
-     * legacy region above); AVX bit (2) clear → XRSTOR inits YMM to zero.
+     * legacy region above); clear extension bits reset all YMM/ZMM and opmask state.
      * XCOMP_BV (byte 520) stays 0 = standard (non-compacted) format.  FXRSTOR
      * ignores bytes >= 512, so writing this unconditionally is harmless when
-     * g_use_xsave == 0. */
+     * g_xsave_mask == 0. */
     task->fpu_state[512] = 0x03;
 }
 
-/* fpu_state_save_live — FXSAVE the CPU's live FPU/SSE registers into a
+/* fpu_state_save_live — save the CPU's live FP and vector registers into a
  * task's save area.  Used by fork/clone: at syscall entry the live FPU
  * state is the parent's user state (the -mno-sse kernel never modifies
  * it), so saving it into the CHILD's area gives POSIX fork semantics —
@@ -171,19 +142,14 @@ fpu_state_save_live(aegis_task_t *task)
     /* Both formats leave reserved bytes untouched. Signal frames copy the
      * snapshot to userspace, and XRSTOR requires a clean standard header. */
     __builtin_memset(task->fpu_state, 0, sizeof(task->fpu_state));
-    if (g_use_xsave) {
-        /* (mask EAX:EDX = 7 via mov, with eax/edx clobbered so the "r" pointer
-         * is never allocated to rax/rdx.) */
-        __asm__ volatile("mov $7, %%eax\n\t"
-                         "xor %%edx, %%edx\n\t"
-                         "xsave (%0)"
-                         : : "r"(task->fpu_state) : "eax", "edx", "memory");
-    } else {
-        __asm__ volatile("fxsave (%0)" : : "r"(task->fpu_state) : "memory");
-    }
+    if (g_xsave_mask)
+        __asm__ volatile("xsave %0" : "+m"(task->fpu_state)
+                         : "a"((uint32_t)g_xsave_mask), "d"(0) : "memory");
+    else
+        __asm__ volatile("fxsave %0" : "+m"(task->fpu_state) : : "memory");
 }
 
-/* fpu_state_restore_live — FXRSTOR a task's save area into the live FPU
+/* fpu_state_restore_live — restore a task's save area into the live FP
  * registers.  Used by execve to reset the new image's FPU state to the
  * ABI defaults (pair with fpu_state_init).  Caller must be the current
  * task and not be preempted between init and restore (syscall context
@@ -191,13 +157,11 @@ fpu_state_save_live(aegis_task_t *task)
 static inline void
 fpu_state_restore_live(const aegis_task_t *task)
 {
-    if (g_use_xsave)
-        __asm__ volatile("mov $7, %%eax\n\t"
-                         "xor %%edx, %%edx\n\t"
-                         "xrstor (%0)"
-                         : : "r"(task->fpu_state) : "eax", "edx", "memory");
+    if (g_xsave_mask)
+        __asm__ volatile("xrstor %0" : : "m"(task->fpu_state),
+                         "a"((uint32_t)g_xsave_mask), "d"(0) : "memory");
     else
-        __asm__ volatile("fxrstor (%0)" : : "r"(task->fpu_state) : "memory");
+        __asm__ volatile("fxrstor %0" : : "m"(task->fpu_state) : "memory");
 }
 #elif defined(__aarch64__)
 /* arm64 FP/SIMD helpers.  arm64_fpu_save/restore live in ctx_switch.S
@@ -244,8 +208,8 @@ void sched_init(void);
 /* Boot-selected scheduling policy name ("fair" or "rr"). */
 const char *sched_policy_name(void);
 
-/* Allocate a TCB and 16KB stack from PMM; wire fn as entry point; add to queue. */
-void sched_spawn(void (*fn)(void));
+/* Queue a kernel task. Return zero if its TCB or stack could not be allocated. */
+int sched_spawn(void (*fn)(void));
 
 /* Spawn the idle task: same allocation/linking as sched_spawn, but the task
  * is registered as the scheduler's idle fallback and is NEVER inserted into

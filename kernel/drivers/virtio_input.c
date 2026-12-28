@@ -3,7 +3,7 @@
  * QEMU exposes each input device (virtio-keyboard, virtio-mouse/tablet) as a
  * separate virtio-input PCI device. We claim every one we find and route its
  * event stream by type/code, so a single poll loop drives both:
- *   - EV_KEY, code < 128  → keyboard keycode → kbd_usb_inject (like PS/2/USB)
+ *   - EV_KEY, code < 256  → keyboard keycode → kbd_usb_inject (like PS/2/USB)
  *   - EV_KEY, BTN_LEFT/RIGHT/MIDDLE (0x110..0x112) → mouse button level
  *   - EV_REL REL_X/REL_Y/REL_WHEEL → accumulate pointer delta / wheel
  *   - EV_SYN SYN_REPORT → flush this device's pointer event to /dev/mouse
@@ -56,7 +56,7 @@ typedef struct {
     virtq_t      eventq, statusq;
     uint64_t     ev_pa[VINPUT_SLOTS];
     uintptr_t    ev_va[VINPUT_SLOTS];
-    uint8_t      modifiers;
+    kbd_state_t  keyboard;
     /* Other queues can report while this device's frame spans polls. */
     uint8_t      buttons;          /* held across frames */
     uint8_t      pointer_dirty;
@@ -73,9 +73,9 @@ vinput_handle(vinput_dev_t *v, const virtio_input_event_t *e)
 {
     switch (e->type) {
     case EV_KEY:
-        if (e->code < 128u) {                     /* keyboard keycode */
+        if (e->code < 256u) {                     /* keyboard or media key */
             if (e->value <= 2u)  /* release, press, autorepeat */
-                kbd_key_event(&v->modifiers, e->code, e->value != 0, kbd_usb_inject);
+                kbd_key_event(&v->keyboard, e->code, e->value != 0, kbd_usb_inject);
         } else {                                  /* mouse button (level) */
             uint8_t bit = e->code == BTN_LEFT   ? 0x1u :
                           e->code == BTN_RIGHT  ? 0x2u :

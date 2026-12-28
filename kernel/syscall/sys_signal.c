@@ -206,10 +206,18 @@ sys_rt_sigreturn(syscall_frame_t *frame)
         sched_exit();
         __builtin_unreachable();
     }
-    /* Rebuild the header with only the enabled x87, SSE and AVX bits. */
-    uint8_t present = sf.fp_state[512] & 7;
+    /* Rebuild a standard header using only components enabled on every
+     * CPU. Absent components reset to their initial values on XRSTOR. */
+    uint8_t present = sf.fp_state[512] & g_xsave_mask;
     __builtin_memset(sf.fp_state + 512, 0, 64);
     sf.fp_state[512] = present;
+    uint64_t tail = x86_signal_tail(&sf);
+    if (tail && (!user_ptr_valid(sigframe_addr, sizeof(sf) + tail) ||
+                 copy_from_user(proc->task.fpu_state + XSTATE_AVX_BYTES,
+                                (const void *)(sigframe_addr + sizeof(sf)), tail))) {
+        sched_exit();
+        __builtin_unreachable();
+    }
 #endif
     __builtin_memcpy(proc->task.fpu_state, sf.fp_state, sizeof(sf.fp_state));
     fpu_state_restore_live(&proc->task);

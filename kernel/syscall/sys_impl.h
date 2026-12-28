@@ -327,6 +327,24 @@ uint64_t sys_blkdev_io(uint64_t arg1, uint64_t arg2, uint64_t arg3,
 uint64_t sys_gpt_rescan(uint64_t arg1);
 uint64_t sys_fb_map(uint64_t arg1);
 uint64_t sys_fb_flush(void);
+uint64_t sys_fb_cursor(uint64_t op, uint64_t x, uint64_t y, uint64_t image);
+uint64_t sys_fb_present(uint64_t rects, uint64_t count);
+#ifdef CONFIG_NVIDIA_INFERENCE
+uint64_t sys_projection(uint64_t input, uint64_t weights, uint64_t output,
+                        uint64_t n, uint64_t k, uint64_t descriptor, int resident);
+uint64_t sys_gpu_expert_chain(uint64_t activations, uint64_t handles, uint64_t dst,
+                              uint64_t count, uint64_t tokens, uint64_t token_index);
+uint64_t sys_gpu_dot_group(uint64_t activations, uint64_t handles, uint64_t dst,
+                           uint64_t n, uint64_t k, uint64_t count);
+uint64_t sys_gpu_attention(uint64_t lhs, uint64_t rhs, uint64_t dst,
+                           uint64_t m, uint64_t n, uint64_t descriptor);
+uint64_t sys_gpu_step(uint64_t input, uint64_t rotation, uint64_t logits,
+                      uint64_t layout, uint64_t position, uint64_t sequence);
+uint64_t sys_gpu_select(uint64_t input, uint64_t rotation, uint64_t winner,
+                        uint64_t layout, uint64_t position, uint64_t sequence);
+uint64_t sys_gpu_prefill(uint64_t input, uint64_t rotation, uint64_t rows,
+                         uint64_t layout, uint64_t position, uint64_t sequence);
+#endif
 uint64_t sys_install_commit(void);
 uint64_t sys_admin_session(uint64_t on);
 uint64_t sys_admin_self(void);

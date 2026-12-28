@@ -79,13 +79,58 @@ jobs:
           python3 test/fb_console_test.py
           python3 test/hda_write_test.py
           python3 test/virtio_completion_test.py
+          python3 test/virtio_gpu_cursor_test.py
+          python3 test/ramdisk_test.py
+          python3 test/nvidia_test.py
+          python3 test/nvidia_memory_test.py
+          python3 test/nvidia_copy_test.py
+          python3 test/nvidia_copy_guest_test.py
+          python3 test/nvidia_copy_host_test.py
+          python3 test/nvidia_boot_test.py
+          python3 test/nvidia_firmware_test.py
+          python3 test/nvidia_fsp_test.py
+          python3 test/nvidia_fsp_boot_test.py
+          python3 test/nvidia_gsp_layout_test.py
+          python3 test/nvidia_gsp_info_test.py
+          python3 test/nvidia_gsp_rm_test.py
+          python3 test/nvidia_gsp_fifo_test.py
+          python3 test/nvidia_gsp_buffer_test.py
+          python3 test/nvidia_gsp_boot_test.py
+          python3 test/nvidia_gsp_serial_test.py
+          python3 test/nvidia_gsp_mmu_test.py
+          python3 test/nvidia_gsp_channel_test.py
+          python3 test/nvidia_gsp_compute_rm_test.py
+          python3 test/nvidia_vector_test.py
+          python3 test/nvidia_math_test.py
+          python3 test/nvidia_gemm_code_test.py
+          python3 test/nvidia_tiled_test.py
+          python3 test/nvidia_kquant_test.py
+          python3 test/nvidia_attention_test.py
+          python3 test/nvidia_argmax_test.py
+          python3 test/nvidia_tensor_test.py
+          python3 test/nvidia_weights_test.py
+          python3 test/nvidia_gsp_launch_test.py
+          python3 test/nvidia_gsp_compute_test.py
+          python3 test/nvidia_gsp_math_test.py
+          python3 test/nvidia_gsp_tensor_test.py
+          python3 test/nvidia_gsp_projection_test.py
+          python3 test/nvidia_projection_worker_test.py
+          python3 test/nvidia_gsp_queue_test.py
+          python3 test/nvidia_gsp_submit_test.py
+          python3 test/nvidia_gsp_live_test.py
+          python3 test/nvidia_gsp_worker_test.py
+          python3 test/nvidia_gsp_native_test.py
+          python3 test/usb_dbc_test.py
+          python3 test/usb_debug_host_test.py
           python3 test/scsi_geometry_test.py
           python3 test/fs_security_test.py
           python3 test/process_lifecycle_test.py
           python3 test/scheduler_policy_test.py
+          python3 test/x86_xstate_test.py
           python3 test/smp_startup_test.py
           python3 test/spinlock_shootdown_test.py
           python3 test/vma_shootdown_test.py
+          python3 test/file_fault_test.py
           python3 test/x86_platform_test.py
           python3 test/serial_rx_poll_test.py
           python3 test/keyboard_test.py

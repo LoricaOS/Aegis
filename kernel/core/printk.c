@@ -45,6 +45,9 @@ static int s_at_bol = 1;        /* serial cursor is at beginning of line */
 static char     klog_buf[KLOG_SIZE];
 static uint32_t klog_head = 0;   /* next write position */
 static uint32_t klog_used = 0;   /* bytes in buffer (capped at KLOG_SIZE) */
+#ifdef CONFIG_USB_DEBUG
+static uint64_t klog_total;
+#endif
 
 static void
 klog_putc(char c)
@@ -53,7 +56,38 @@ klog_putc(char c)
     klog_head = (klog_head + 1u) % KLOG_SIZE;
     if (klog_used < KLOG_SIZE)
         klog_used++;
+#ifdef CONFIG_USB_DEBUG
+    klog_total++;
+#endif
 }
+
+#ifdef CONFIG_USB_DEBUG
+int
+klog_read_since(uint64_t *cursor, uint8_t *buf, unsigned size)
+{
+    /* Never queue behind a stalled writer, even during panic. No USB
+     * operations are performed with the console lock held. */
+    irqflags_t flags = arch_irq_save();
+    if (!spin_trylock(&printk_lock)) {
+        arch_irq_restore(flags);
+        return -1;
+    }
+    int n = -2;
+    if (*cursor < klog_total - klog_used) {
+        *cursor = klog_total - klog_used;
+    } else {
+        uint64_t available = klog_total - *cursor;
+        n = (int)(available < size ? available : size);
+        uint32_t start = (uint32_t)(*cursor % KLOG_SIZE);
+        for (int i = 0; i < n; ++i)
+            buf[i] = klog_buf[(start + i) % KLOG_SIZE];
+        *cursor += (unsigned)n;
+    }
+    spin_unlock(&printk_lock);
+    arch_irq_restore(flags);
+    return n;
+}
+#endif
 
 uint32_t
 klog_read(char *buf, uint32_t bufsz)

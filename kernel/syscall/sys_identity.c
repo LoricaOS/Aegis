@@ -10,6 +10,9 @@
 #include "printk.h"
 #include "acpi.h"
 #include "blkdev.h"
+#ifdef CONFIG_NVIDIA_PERSISTENT
+#include "nvidia/nvidia.h"
+#endif
 #ifdef __x86_64__
 #include "thermal.h"
 #endif
@@ -383,6 +386,10 @@ sys_reboot(uint64_t cmd)
                      g_rootfs->mark_clean() || blkdev_flush_all();
         g_rootfs->unlock(fl);
         if (failed) return SYS_ERR(EIO);
+#ifdef CONFIG_NVIDIA_PERSISTENT
+        /* Quiesce the GPU only after a successful sync, outside the FS lock. */
+        if (!nvidia_worker_stop()) return SYS_ERR(EIO);
+#endif
     }
     if (cmd == 0) {
 #ifdef __x86_64__

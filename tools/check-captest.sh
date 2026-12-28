@@ -47,6 +47,7 @@ awk -v name="$name" '
         need["process group lifecycle"] = 1
         need["fork+cow (child isolated)"] = 1
         need["independent child empty and admin-drop cannot regrant"] = 1
+        need["fragmented mmap reuse and coalescing"] = 1
         need["anonymous shared/private fork and protection"] = 1
         need["mprotect COW isolation and write revocation"] = 1
         need["incremental anonymous arena growth"] = 1

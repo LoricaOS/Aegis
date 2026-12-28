@@ -18,6 +18,8 @@
 #define K_ECHO    0000010   /* echo input characters */
 #define K_ECHOE   0000020   /* echo ERASE as BS-SP-BS */
 #define K_TOSTOP  0000400   /* send SIGTTOU for background output */
+#define K_POINTER_MODS 0x20000000U /* raw desktop console: Ctrl/Shift in buttons 6/7 */
+#define K_ALTTAB  0x10000000U /* raw desktop console: Alt+Tab and media CSI events */
 
 /* c_cc indices */
 #define K_VINTR    0
@@ -120,6 +122,9 @@ int tty_is_fg(tty_t *tty);
 
 /* Return the global console tty (set by console driver at init). */
 tty_t *tty_console(void);
+int tty_console_alttab(void);
+void tty_pointer_keys(unsigned old, unsigned now);
+uint8_t tty_pointer_modifiers(void);
 
 /* tty_receive_isig — receive-time VINTR/VQUIT/VSUSP processing.  Returns 1
  * if c was consumed (signal sent to fg pgrp), 0 to buffer it normally.

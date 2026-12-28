@@ -10,6 +10,7 @@ from c_source import ROOT, function
 
 
 procfs = (ROOT / "kernel/fs/procfs.c").read_text()
+worker = (ROOT / "kernel/drivers/nvidia/gsp_worker.c").read_text()
 program = r'''
 #include <assert.h>
 #include <stdio.h>
@@ -21,6 +22,52 @@ program = r'''
 typedef unsigned long irqflags_t;
 #include "kernel/fs/fs_ops.h"
 #include "kernel/mm/vma.h"
+#define CONFIG_NVIDIA 1
+#include "kernel/drivers/nvidia/nvidia.h"
+#include "kernel/drivers/fb.h"
+#include "kernel/drivers/virtio_gpu.h"
+
+static int adapter, virtual_screen;
+static struct nvidia_info sample = {
+    .boot0=0x1b5000a1, .subsystem=0x89f21043, .bus=1,
+    .timer_running=1, .timer=1798300245568773312ull, .framebuffer=1, .timing=1,
+    .width=2560, .height=1080, .scanline=83, .refresh_millihz=59978,
+    .vblank_ns=9035919429ull,
+};
+int nvidia_read(struct nvidia_info *s) { *s = sample; return adapter; }
+#ifdef CONFIG_NVIDIA_PERSISTENT
+static struct nvidia_progress stats;
+static unsigned stats_lock, reads;
+static irqflags_t spin_lock_irqsave(unsigned *lock)
+{
+    assert(lock == &stats_lock && !*lock);
+    *lock = 1;
+    ++reads;
+    return 1234;
+}
+static void spin_unlock_irqrestore(unsigned *lock, irqflags_t flags)
+{
+    assert(lock == &stats_lock && *lock && flags == 1234);
+    *lock = 0;
+}
+''' + function(worker, "nvidia_progress_read") + r'''
+#endif
+int fb_get_phys_info(uint64_t *phys, uint32_t *w, uint32_t *h, uint32_t *pitch)
+{
+    *phys = 0x200000000ull;
+    *w = sample.width; *h = sample.height; *pitch = 16384;
+    return 1;
+}
+uint8_t *virtio_gpu_framebuffer(uint32_t *w, uint32_t *h, uint32_t *pitch)
+{
+    static uint8_t image;
+    *w = 1280; *h = 800; *pitch = 5120;
+    return virtual_screen ? &image : NULL;
+}
+void fb_stats_read(struct fb_stats *s)
+{
+    *s = (struct fb_stats){.frames=136, .full_frames=99, .device_cursor=virtual_screen};
+}
 
 uint64_t pmm_total_pages(void) { return 1048576; }
 uint64_t pmm_free_pages(void) { return 123; }
@@ -91,7 +138,7 @@ for name in """
     pfs_end pfs_finish pfs_bput pfs_bstr pfs_bnum pfs_bdec pfs_bhex pfs_line
     pfs_basename pfs_state pfs_threads_locked gen_stat gen_status
     gen_exe gen_cmdline gen_maps gen_meminfo gen_uptime pfs_dynamic_mounts
-    gen_mounts gen_volumes
+    gen_mounts gen_volumes display_timing gen_nvidia gen_display
 """.split():
     program += function(procfs, name)
 
@@ -143,6 +190,82 @@ static void check_process(unsigned threads)
 
 int main(void)
 {
+    /* Two snapshots of the RTX 5070 desktop. Optional timestamps must
+     * disappear when the raster stalls or the virtual display takes over. */
+#define COUNTERS "frames 136\nfull_frames 99\nbytes 0\npresent_ns 0\ncursor_moves 0\nerrors 0\n"
+#define DIRECT "backend framebuffer\nwidth 2560\nheight 1080\ncursor software\n" COUNTERS
+#define TIMING "refresh_millihz 59978\nvblank_ns 9035919429\n"
+#define DEVICE "device GeForce RTX 5070 GB205\npci 10de:2f04 01:00.0\n" \
+               "subsystem 1043:89f2\nboot0 1b5000a1\nptimer 1798300245568773312\n"
+#define PRIMARY DEVICE "firmware_fb yes\nhead 0\nmode 2560x1080\nscanline 83\n" TIMING
+#define SECONDARY DEVICE "firmware_fb no\ntiming unavailable\n"
+#ifdef CONFIG_NVIDIA_COMPUTE_LIVE
+#define COMPUTE(I,R,G) "compute_issued " #I "\ncompute_retired " #R "\n" \
+                       "fp32_add_grids " #G "\nmatmul_grids " #G "\n"
+#else
+#define COMPUTE(I,R,G) ""
+#endif
+#ifdef CONFIG_NVIDIA_TENSOR_TEST
+#define TENSORS(R,G) "tensor_rounds " #R "\ntiled_grids " #G "\n" \
+                     "hmma_grids " #R "\nq4_grids " #G "\n"
+#else
+#define TENSORS(R,G) ""
+#endif
+    check(gen_nvidia, "device none\n", TEXT);
+    check(gen_display, DIRECT, TEXT);
+    adapter = 1;
+#ifdef CONFIG_NVIDIA_PERSISTENT
+    assert(!reads);
+    check(gen_nvidia, PRIMARY "copy_engine offline\ncopy_issued 0\ncopy_retired 0\n"
+          "copy_fences 0\ncopy_verified_bursts 0\n" COMPUTE(0,0,0) TENSORS(0,0), TEXT);
+    assert(!stats_lock && reads == PAGE_SIZE + 1);
+#else
+    check(gen_nvidia, PRIMARY, TEXT);
+#endif
+    check(gen_display, DIRECT TIMING, TEXT);
+    virtual_screen = 1;
+    check(gen_display, "backend virtio-gpu\nwidth 1280\nheight 800\ncursor device\n" COUNTERS, TEXT);
+    virtual_screen = sample.timing = 0;
+    check(gen_display, DIRECT, TEXT);
+    sample.framebuffer = 0;
+#ifdef CONFIG_NVIDIA_PERSISTENT
+    /* The copy channel belongs to the secondary adapter. Progress still
+     * appears without scanout, including partial retirement and shutdown. */
+    stats = (struct nvidia_progress){.running=1, .issued=1040, .retired=1037,
+                                     .fences=5185, .bursts=129};
+#ifdef CONFIG_NVIDIA_COMPUTE_LIVE
+    /* A pending batch must not contribute to either verified grid count. */
+    stats.compute_issued = 536;
+    stats.compute_retired = 528;
+#endif
+#ifdef CONFIG_NVIDIA_TENSOR_TEST
+    stats.tensor_rounds = 37;
+#endif
+    check(gen_nvidia, SECONDARY "copy_engine active\ncopy_issued 1040\ncopy_retired 1037\n"
+          "copy_fences 5185\ncopy_verified_bursts 129\n" COMPUTE(536,528,264) TENSORS(37,74), TEXT);
+    stats.failed = 1;
+    check(gen_nvidia, SECONDARY "copy_engine failed\ncopy_issued 1040\ncopy_retired 1037\n"
+          "copy_fences 5185\ncopy_verified_bursts 129\n" COMPUTE(536,528,264) TENSORS(37,74), TEXT);
+    stats.running = 0;
+    check(gen_nvidia, SECONDARY "copy_engine failed\ncopy_issued 1040\ncopy_retired 1037\n"
+          "copy_fences 5185\ncopy_verified_bursts 129\n" COMPUTE(536,528,264) TENSORS(37,74), TEXT);
+    stats = (struct nvidia_progress){.issued=4294967304ull, .retired=4294967304ull,
+                                     .fences=21474836520ull, .bursts=536870913};
+#ifdef CONFIG_NVIDIA_COMPUTE_LIVE
+    stats.compute_issued = stats.compute_retired = 8589934608ull;
+#endif
+#ifdef CONFIG_NVIDIA_TENSOR_TEST
+    stats.tensor_rounds = 4294967297ull;
+#endif
+    check(gen_nvidia, SECONDARY "copy_engine offline\ncopy_issued 4294967304\ncopy_retired 4294967304\n"
+          "copy_fences 21474836520\ncopy_verified_bursts 536870913\n"
+          COMPUTE(8589934608,8589934608,4294967304) TENSORS(4294967297,8589934594), TEXT);
+    adapter = 0;
+    check(gen_nvidia, "device none\n", TEXT);
+    assert(!stats_lock && reads == 5 * (PAGE_SIZE + 1));
+#else
+    check(gen_nvidia, SECONDARY, TEXT);
+#endif
     aegis_task_t kernel = { .next=&proc.task };
     aegis_process_t other = { .task={TASK_RUNNING, 1, &kernel}, .pid=50, .tgid=50 };
     aegis_process_t leader = { .task={TASK_STOPPED, 1, &other.task}, .pid=40, .tgid=40 };
@@ -172,9 +295,12 @@ int main(void)
 
 with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / "procfs"
-    subprocess.run([os.getenv("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
-                    "-I", ROOT, "-I", ROOT / "kernel/core", "-x", "c", "-", "-o", exe],
-                   input=program, text=True, check=True)
-    subprocess.run([exe], check=True, timeout=5)
+    persistent = ["-DCONFIG_NVIDIA_PERSISTENT"]
+    compute = [*persistent, "-DCONFIG_NVIDIA_COMPUTE_LIVE"]
+    for flags in ([], persistent, compute, [*compute, "-DCONFIG_NVIDIA_TENSOR_TEST"]):
+        subprocess.run([os.getenv("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
+                        *flags, "-I", ROOT, "-I", ROOT / "kernel/core", "-x", "c", "-", "-o", exe],
+                       input=program, text=True, check=True)
+        subprocess.run([exe], check=True, timeout=5)
 
 print("procfs output checks: ok")

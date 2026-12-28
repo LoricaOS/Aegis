@@ -36,12 +36,12 @@ _Static_assert(offsetof(aegis_task_t, on_cpu) == 8,
  * 64-aligned. */
 _Static_assert(offsetof(aegis_task_t, fpu_state) == 64,
     "fpu_state must be at offset 64 — FPU_STATE_OFF in ctx_switch.asm");
-_Static_assert(sizeof(((aegis_task_t *)0)->fpu_state) == 1024,
-    "fpu_state must be the 1024-byte XSAVE area size");
+_Static_assert(sizeof(aegis_task_t) <= 4096,
+    "kernel task must fit in one TCB page");
 /* ctx_switch.asm hardcodes IS_USER_OFF to skip the FPU save/restore for
  * kernel tasks (-mno-sse: they never own live FPU state). */
-_Static_assert(offsetof(aegis_task_t, is_user) == 1108,
-    "is_user must be at offset 1108 — IS_USER_OFF in ctx_switch.asm");
+_Static_assert(offsetof(aegis_task_t, is_user) == 13,
+    "is_user must be at offset 13 — IS_USER_OFF in ctx_switch.asm");
 #endif
 
 #ifdef __aarch64__
@@ -457,7 +457,7 @@ fair_remove_locked(aegis_task_t *task)
 }
 
 static uint32_t
-fair_select_cpu_locked(aegis_task_t *task)
+fair_select_cpu_locked(aegis_task_t *task, int peer)
 {
     uint32_t best = 0;
     uint32_t best_load = fair_cpu_load(0);
@@ -473,8 +473,11 @@ fair_select_cpu_locked(aegis_task_t *task)
     }
 
     int prev = task->last_cpu;
+    /* Keep serial fork/exec locality. When one thread wakes another,
+     * prefer a free CPU over lining up behind the running thread. */
+    uint32_t slack = peer && !best_load ? 0 : 1;
     if (prev >= 0 && fair_cpu_online((uint32_t)prev) &&
-        fair_cpu_load((uint32_t)prev) <= best_load + 1)
+        fair_cpu_load((uint32_t)prev) <= best_load + slack)
         return (uint32_t)prev;
     return best;
 }
@@ -484,7 +487,20 @@ fair_enqueue_locked(aegis_task_t *task)
 {
     if (task->state != TASK_RUNNING || task->is_idle || task->sched_queued)
         return;
-    fair_insert_cpu_locked(task, fair_select_cpu_locked(task));
+    int peer = 0;
+#ifdef __x86_64__
+    aegis_task_t *cur = g_percpu[percpu_self()->cpu_id].current_task;
+    peer = task->on_cpu < 0 && task->is_user && cur && cur->is_user &&
+           ((aegis_process_t *)cur)->tgid == ((aegis_process_t *)task)->tgid;
+#endif
+    uint32_t cpu = fair_select_cpu_locked(task, peer);
+    fair_insert_cpu_locked(task, cpu);
+#ifdef __x86_64__
+    /* A short parallel job can finish before the next scheduler tick.
+     * Notify just the first arrival on an idle CPU's empty run queue. */
+    if (peer && s_fair_rq[cpu].nr_queued == 1)
+        arch_wake_idle_cpu(cpu);
+#endif
 }
 
 static void
@@ -655,6 +671,7 @@ sched_spawn_task_locked(void (*fn)(void))
     task->state            = TASK_RUNNING;
     task->wake_pending     = 0;
     task->waiting_for      = 0;
+    task->sleep_deadline   = 0;
     task->on_cpu           = -1;   /* not running on any CPU yet */
     task->last_cpu         = -1;   /* scheduler affinity: no home core yet */
     task->is_idle          = 0;
@@ -681,7 +698,7 @@ sched_spawn_task_locked(void (*fn)(void))
     return task;
 }
 
-void
+int
 sched_spawn(void (*fn)(void))
 {
     irqflags_t fl = spin_lock_irqsave(&sched_lock);
@@ -690,13 +707,14 @@ sched_spawn(void (*fn)(void))
     if (!task) {
         spin_unlock_irqrestore(&sched_lock, fl);
         printk("[SCHED] FAIL: out of memory spawning kernel task\n");
-        return;
+        return 0;
     }
 
     /* Insert into the RUNNING-only run queue. */
     run_list_insert_locked(task);
 
     spin_unlock_irqrestore(&sched_lock, fl);
+    return 1;
 }
 
 void
@@ -1519,11 +1537,9 @@ sched_start(void)
      * handles the PML4 switch before iretq (same as the timer-preemption
      * first-entry path). */
 
-    /* dummy is outgoing-only: ctx_switch writes dummy.sp and fxsaves the
-     * live FPU state into dummy.fpu_state (x86), both immediately abandoned.
-     * The compiler 16-byte-aligns the local because the fpu_state member's
-     * alignment propagates to the struct — FXSAVE requires it. */
+    /* The first switch has no outgoing user register file to save. */
     aegis_task_t dummy;
+    dummy.is_user = 0;
     ctx_switch(&dummy, first);
     __builtin_unreachable();
 }

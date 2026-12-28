@@ -61,6 +61,11 @@ int vma_init(struct aegis_process *proc);
 vma_entry_t *vma_find(struct aegis_process *proc, uint64_t va);
 int vma_find_copy(struct aegis_process *proc, uint64_t va, vma_entry_t *out);
 
+/* Smallest page-aligned hole for len in [low, high). The caller holds
+ * vma_op_lock and still checks PTEs before reserving the candidate. */
+int vma_best_gap(struct aegis_process *proc, uint64_t low, uint64_t high,
+                 uint64_t len, uint64_t *base);
+
 /* vma_range_covered — 1 if [addr, addr+len) is fully spanned by VMAs (no hole).
  * Cheap (O(VMAs spanned) binary searches) — the uaccess fast path uses it to
  * validate a user buffer without a per-page windowed PTE walk. */

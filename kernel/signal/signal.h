@@ -105,6 +105,7 @@ typedef struct {
 } rt_sigframe_t;
 
 #else /* x86-64 */
+#include "../arch/x86_64/xstate.h"
 
 /* x86-64 musl struct sigaction layout */
 typedef struct {
@@ -159,11 +160,19 @@ typedef struct {
     uint64_t __reserved1[8];
     uint64_t uc_sigmask;
     uint8_t  _uc_sigmask_pad[120];
-    uint8_t  fp_state[832];         /* FXSAVE + XSAVE header + YMM upper halves */
+    uint8_t  fp_state[XSTATE_AVX_BYTES]; /* legacy state, XSAVE header and YMM */
 } rt_sigframe_t;
 
 _Static_assert(__builtin_offsetof(rt_sigframe_t, fp_state) == 560,
     "signal context offsets must remain unchanged");
+
+/* Keep the original frame and alternate-stack requirements for callers
+ * without live AVX-512 state. Non-initial ZMM/opmask components append the
+ * rest of the standard XSAVE image, including any holes in the layout. */
+static inline uint64_t x86_signal_tail(const rt_sigframe_t *sf)
+{
+    return (sf->fp_state[512] & XSTATE_ZMM) ? XSTATE_MAX_BYTES - XSTATE_AVX_BYTES : 0;
+}
 
 #endif /* __aarch64__ / x86-64 */
 

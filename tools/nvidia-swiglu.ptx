@@ -1,0 +1,84 @@
+// GB205 FP32 SwiGLU, output[i] = SiLU(gate[i]) * up[i].
+// Use the tensor launch layout with M=K=1 and N elements per vector.
+// Packing modes: 0 plain FP32, 1 compact high halves, 2 high + residual.
+.version 8.7
+.target sm_120
+.address_size 64
+
+.visible .entry aegis_swiglu(
+    .param .u64 lhs,
+    .param .u64 rhs,
+    .param .u64 dst,
+    .param .u32 m,
+    .param .u32 n,
+    .param .u32 k,
+    .param .u32 pack
+)
+.reqntid 128, 1, 1
+{
+    .reg .pred %outside;
+    .reg .u32 %thread, %cta, %index, %size;
+    .reg .u64 %a, %b, %out;
+    .reg .f32 %x, %y, %result;
+    .reg .f32 %exponent, %denom, %silu;
+    .reg .pred %packed, %compact;
+    .reg .u32 %slot, %partIndex;
+    .reg .u64 %packedOut;
+    .reg .u32 %mode;
+    .reg .b16 %coarse, %residual;
+    .reg .f32 %rounded, %error32;
+
+    ld.param.u32 %mode, [pack];
+    setp.eq.u32 %compact, %mode, 1;
+    setp.eq.or.u32 %packed, %mode, 2, %compact;
+
+    mov.u32 %thread, %tid.x;
+    mov.u32 %cta, %ctaid.x;
+    mad.lo.u32 %index, %cta, 128, %thread;
+    ld.param.u32 %size, [n];
+    setp.ge.u32 %outside, %index, %size;
+    @%outside ret;
+
+    ld.param.u64 %a, [lhs];
+    ld.param.u64 %b, [rhs];
+    ld.param.u64 %out, [dst];
+    mad.wide.u32 %a, %index, 4, %a;
+    mad.wide.u32 %b, %index, 4, %b;
+    ld.global.f32 %x, [%a];
+    ld.global.f32 %y, [%b];
+    // exp(-x) = 2^(-x * log2(e)). Divide before multiplying by up.
+    mul.rn.f32 %exponent, %x, 0fbfb8aa3b;
+    ex2.approx.f32 %denom, %exponent;
+    add.rn.f32 %denom, %denom, 0f3f800000;
+    div.full.f32 %silu, %x, %denom;
+    mul.rn.f32 %result, %silu, %y;
+
+    @!%packed bra store;
+    // Within 16 elements, pairs i and i+8 share one MMA fragment.
+    // Bits 2:1 select a record. Bit 3 chooses the pair within it,
+    // bit 0 the half. Only the 16-byte record carries residuals.
+    and.b32 %slot, %index, 0xfffffff0;
+    and.b32 %partIndex, %index, 6;
+    mad.lo.u32 %slot, %partIndex, 2, %slot;
+    and.b32 %partIndex, %index, 1;
+    @!%compact add.u32 %slot, %slot, %slot;
+    or.b32 %slot, %slot, %partIndex;
+    and.b32 %partIndex, %index, 8;
+    shr.u32 %partIndex, %partIndex, 2;
+    or.b32 %slot, %slot, %partIndex;
+    mad.wide.u32 %packedOut, %slot, 2, %out;
+
+    cvt.rn.f16.f32 %coarse, %result;
+    st.global.b16 [%packedOut], %coarse;
+    @%compact ret;
+    cvt.f32.f16 %rounded, %coarse;
+    sub.rn.f32 %error32, %result, %rounded;
+    mul.rn.f32 %error32, %error32, 0f45000000;
+    cvt.rn.f16.f32 %residual, %error32;
+    st.global.b16 [%packedOut+8], %residual;
+    ret;
+store:
+    mad.wide.u32 %out, %index, 4, %out;
+    st.global.f32 [%out], %result;
+    ret;
+}

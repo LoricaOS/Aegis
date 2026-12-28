@@ -16,6 +16,7 @@
 #include "cryptroot.h"
 #endif
 #include "fb.h"
+#include "arch.h"
 #include "virtio_gpu.h"
 #include "kva.h"
 #include "spinlock.h"
@@ -384,8 +385,8 @@ sys_fb_map(uint64_t arg1)
 
     /* virtio-gpu path: when an accelerated GPU is live, publish its backing
      * framebuffer (WB-cached RAM the compositor draws into) instead of the
-     * direct Limine scanout. The compositor calls sys_fb_flush() after each
-     * frame to push the backing to the host (TRANSFER_TO_HOST_2D + FLUSH). The
+     * direct Limine scanout. The compositor submits damage via sys_fb_present
+     * or pushes the complete backing to the host via sys_fb_flush. The
      * backing is KVA-contiguous but physically scattered, so map per page. */
     if (virtio_gpu_active()) {
         uint32_t gw, gh, gpitch;
@@ -480,27 +481,102 @@ sys_fb_map(uint64_t arg1)
     return base_va;
 }
 
-/*
- * sys_fb_flush — syscall 515
- * Present the compositor's framebuffer to the display. On virtio-gpu this
- * issues TRANSFER_TO_HOST_2D + RESOURCE_FLUSH for the full scanout; on a direct
- * Limine framebuffer writes already reach the scanout. Distinguish a
- * headless machine from a failed transfer on an active device.
- *
- * Requires CAP_KIND_FB — the same gate sys_fb_map uses. Presenting the
- * framebuffer is a display-owner operation; only the compositor (which already
- * holds FB to map the scanout) has any business pushing scanout to the host.
- * Gating it closes the inconsistency where map was capability-gated but the
- * paired present was not (T1 cap-completeness audit).
- */
+/* Serialize only the counter snapshot. Never wait for a display response
+ * with this lock held. Device time excludes rasterization in user space. */
+static spinlock_t display_lock = SPINLOCK_INIT;
+static struct fb_stats display_totals;
+
+void
+fb_stats_read(struct fb_stats *out)
+{
+    irqflags_t flags = spin_lock_irqsave(&display_lock);
+    *out = display_totals;
+    spin_unlock_irqrestore(&display_lock, flags);
+}
+
+static uint64_t
+display_present(const struct fb_rect *rects, unsigned count)
+{
+    uint32_t w, h, pitch;
+    uint64_t phys;
+    int gpu = virtio_gpu_framebuffer(&w, &h, &pitch) != NULL;
+    if (!gpu && !fb_get_phys_info(&phys, &w, &h, &pitch))
+        return SYS_ERR(ENODEV);
+    for (unsigned i = 0; i < count; ++i) {
+        const struct fb_rect *r = &rects[i];
+        if (!r->w || !r->h || r->x >= w || r->y >= h ||
+            r->w > w - r->x || r->h > h - r->y)
+            return SYS_ERR(EINVAL);
+    }
+    int full = !count || (count == 1 && rects->w == w && rects->h == h);
+    uint64_t bytes = 0, elapsed = 0;
+    if (gpu) {
+        uint64_t start = arch_clock_mono_ns();
+        bytes = virtio_gpu_present(rects, count, &full);
+        uint64_t end = arch_clock_mono_ns();
+        if (end > start) elapsed = end - start;
+    }
+    int failed = gpu && !bytes;
+    irqflags_t flags = spin_lock_irqsave(&display_lock);
+    if (failed) {
+        display_totals.errors++;
+    } else {
+        display_totals.frames++;
+        if (full) display_totals.full_frames++;
+        display_totals.bytes += bytes;
+        display_totals.present_ns += elapsed;
+    }
+    spin_unlock_irqrestore(&display_lock, flags);
+    return failed ? SYS_ERR(EIO) : 0;
+}
+
+/* 515 remains a full-frame operation for older compositors and Bastion. */
 uint64_t
 sys_fb_flush(void)
 {
     aegis_process_t *proc = current_proc();
-    if (cap_check(proc->caps, CAP_TABLE_SIZE,
-                  CAP_KIND_FB, CAP_RIGHTS_WRITE) != 0)
+    if (cap_check(proc->caps, CAP_TABLE_SIZE, CAP_KIND_FB, CAP_RIGHTS_WRITE) != 0)
+        return SYS_ERR(ENOCAP);
+    return display_present(NULL, 0);
+}
+
+/* 525 takes one immutable batch of rectangles in framebuffer pixels. */
+uint64_t
+sys_fb_present(uint64_t ptr, uint64_t count)
+{
+    aegis_process_t *proc = current_proc();
+    if (cap_check(proc->caps, CAP_TABLE_SIZE, CAP_KIND_FB, CAP_RIGHTS_WRITE) != 0)
+        return SYS_ERR(ENOCAP);
+    if (!count || count > FB_MAX_RECTS)
+        return SYS_ERR(EINVAL);
+    struct fb_rect rects[FB_MAX_RECTS];
+    uint64_t length = count * sizeof(*rects);
+    if (!user_ptr_readable(ptr, length) ||
+        copy_from_user(rects, (const void *)(uintptr_t)ptr, length))
+        return SYS_ERR(EFAULT);
+    return display_present(rects, (unsigned)count);
+}
+
+/* 524 only needs the sprite on a shape change. A missing device cursor
+ * is normal, and lets the compositor retain its software pointer. */
+uint64_t
+sys_fb_cursor(uint64_t op, uint64_t x, uint64_t y, uint64_t ptr)
+{
+    aegis_process_t *proc = current_proc();
+    if (cap_check(proc->caps, CAP_TABLE_SIZE, CAP_KIND_FB, CAP_RIGHTS_WRITE) != 0)
         return SYS_ERR(ENOCAP);
     if (!virtio_gpu_active())
-        return fb_available ? 0 : SYS_ERR(ENODEV);
-    return virtio_gpu_flush() ? 0 : SYS_ERR(EIO);
+        return SYS_ERR(ENODEV);
+    if (op > FB_CURSOR_UPDATE || x > UINT32_MAX || y > UINT32_MAX)
+        return SYS_ERR(EINVAL);
+    struct fb_cursor_image image;
+    if (op == FB_CURSOR_UPDATE)
+        COPY_FROM_USER(&image, ptr);
+    if (!virtio_gpu_cursor(op, x, y, op == FB_CURSOR_UPDATE ? &image : NULL))
+        return SYS_ERR(EIO);
+    irqflags_t flags = spin_lock_irqsave(&display_lock);
+    display_totals.device_cursor = op != FB_CURSOR_HIDE;
+    if (op == FB_CURSOR_MOVE) display_totals.cursor_moves++;
+    spin_unlock_irqrestore(&display_lock, flags);
+    return 0;
 }

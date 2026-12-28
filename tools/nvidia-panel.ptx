@@ -1,0 +1,347 @@
+// One 64x128 output tile per CTA, four 32x64 warp tiles. The
+// A operand is a 16-column panel of FP16 weights in MMA register
+// order. The prompt uses 8-byte records of packed activations.
+.version 8.7
+.target sm_120
+.address_size 64
+
+.visible .entry aegis_panel(
+    .param .u64 lhs,
+    .param .u64 rhs,
+    .param .u64 dst,
+    .param .u32 m,
+    .param .u32 n,
+    .param .u32 k,
+    .param .u32 pitch
+)
+.reqntid 128, 1, 1
+{
+    .shared .align 16 .b8 panels[18432];
+    .reg .pred %more, %prefetch, %wrap, %valid, %mr, %nr<4>;
+    .reg .u32 %id, %lane, %warp, %rows, %cols, %width, %pitch;
+    .reg .u32 %m0, %n0, %i, %j, %row, %col, %last, %count;
+    .reg .u32 %base, %load, %read, %write, %xbase, %wbase, %sx, %sw;
+    .reg .u64 %a, %w, %srcX<1>, %srcW<2>, %dst, %out;
+    .reg .b32 %x<8>, %b<16>;
+    .reg .f32 %acc<64>;
+
+    mov.u32 %id, %tid.x;
+    and.b32 %lane, %id, 31;
+    shr.u32 %warp, %id, 5;
+    mov.u32 %m0, %ctaid.x;
+    mov.u32 %n0, %ctaid.y;
+    shl.b32 %m0, %m0, 6;
+    shl.b32 %n0, %n0, 7;
+    ld.param.u32 %rows, [m];
+    ld.param.u32 %cols, [n];
+    ld.param.u32 %width, [k];
+    ld.param.u64 %a, [lhs];
+    ld.param.u64 %w, [rhs];
+
+    // All 128 threads load complete 16-byte fragments. Clamp the
+    // final partial CTA to the last valid row and column panel.
+    shr.u32 %row, %id, 1;
+    add.u32 %row, %row, %m0;
+    sub.u32 %last, %rows, 1;
+    and.b32 %j, %id, 1;
+    mad.wide.u32 %a, %j, 16, %a;
+    min.u32 %i, %row, %last;
+    mul.lo.u32 %i, %i, %width;
+    mad.wide.u32 %srcX0, %i, 2, %a;
+
+    mad.lo.u32 %col, %warp, 16, %n0;
+    sub.u32 %last, %cols, 16;
+    mad.wide.u32 %w, %lane, 16, %w;
+    min.u32 %i, %col, %last;
+    mul.lo.u32 %i, %i, %width;
+    mad.wide.u32 %srcW0, %i, 2, %w;
+    add.u32 %col, %col, 64;
+    min.u32 %i, %col, %last;
+    mul.lo.u32 %i, %i, %width;
+    mad.wide.u32 %srcW1, %i, 2, %w;
+
+    mov.u32 %base, panels;
+    mad.lo.u32 %load, %id, 16, %base;
+    cp.async.cg.shared.global [%load+0], [%srcX0+0], 16;
+    cp.async.cg.shared.global [%load+2048], [%srcW0+0], 16;
+    cp.async.cg.shared.global [%load+4096], [%srcW1+0], 16;
+    cp.async.commit_group;
+    cp.async.cg.shared.global [%load+6144], [%srcX0+32], 16;
+    cp.async.cg.shared.global [%load+8192], [%srcW0+512], 16;
+    cp.async.cg.shared.global [%load+10240], [%srcW1+512], 16;
+    cp.async.commit_group;
+
+    // Warp bits select the column and row halves respectively.
+    and.b32 %i, %warp, 2;
+    mad.lo.u32 %xbase, %i, 512, %base;
+    mad.lo.u32 %xbase, %lane, 8, %xbase;
+    and.b32 %i, %warp, 1;
+    mad.lo.u32 %wbase, %i, 2048, %base;
+    mad.lo.u32 %wbase, %lane, 16, %wbase;
+    add.u32 %wbase, %wbase, 2048;
+    shr.u32 %count, %width, 4;
+    mov.u32 %read, 0;
+    mov.u32 %write, 12288;
+
+    mov.f32 %acc0, 0f00000000;
+    mov.f32 %acc1, 0f00000000;
+    mov.f32 %acc2, 0f00000000;
+    mov.f32 %acc3, 0f00000000;
+    mov.f32 %acc4, 0f00000000;
+    mov.f32 %acc5, 0f00000000;
+    mov.f32 %acc6, 0f00000000;
+    mov.f32 %acc7, 0f00000000;
+    mov.f32 %acc8, 0f00000000;
+    mov.f32 %acc9, 0f00000000;
+    mov.f32 %acc10, 0f00000000;
+    mov.f32 %acc11, 0f00000000;
+    mov.f32 %acc12, 0f00000000;
+    mov.f32 %acc13, 0f00000000;
+    mov.f32 %acc14, 0f00000000;
+    mov.f32 %acc15, 0f00000000;
+    mov.f32 %acc16, 0f00000000;
+    mov.f32 %acc17, 0f00000000;
+    mov.f32 %acc18, 0f00000000;
+    mov.f32 %acc19, 0f00000000;
+    mov.f32 %acc20, 0f00000000;
+    mov.f32 %acc21, 0f00000000;
+    mov.f32 %acc22, 0f00000000;
+    mov.f32 %acc23, 0f00000000;
+    mov.f32 %acc24, 0f00000000;
+    mov.f32 %acc25, 0f00000000;
+    mov.f32 %acc26, 0f00000000;
+    mov.f32 %acc27, 0f00000000;
+    mov.f32 %acc28, 0f00000000;
+    mov.f32 %acc29, 0f00000000;
+    mov.f32 %acc30, 0f00000000;
+    mov.f32 %acc31, 0f00000000;
+    mov.f32 %acc32, 0f00000000;
+    mov.f32 %acc33, 0f00000000;
+    mov.f32 %acc34, 0f00000000;
+    mov.f32 %acc35, 0f00000000;
+    mov.f32 %acc36, 0f00000000;
+    mov.f32 %acc37, 0f00000000;
+    mov.f32 %acc38, 0f00000000;
+    mov.f32 %acc39, 0f00000000;
+    mov.f32 %acc40, 0f00000000;
+    mov.f32 %acc41, 0f00000000;
+    mov.f32 %acc42, 0f00000000;
+    mov.f32 %acc43, 0f00000000;
+    mov.f32 %acc44, 0f00000000;
+    mov.f32 %acc45, 0f00000000;
+    mov.f32 %acc46, 0f00000000;
+    mov.f32 %acc47, 0f00000000;
+    mov.f32 %acc48, 0f00000000;
+    mov.f32 %acc49, 0f00000000;
+    mov.f32 %acc50, 0f00000000;
+    mov.f32 %acc51, 0f00000000;
+    mov.f32 %acc52, 0f00000000;
+    mov.f32 %acc53, 0f00000000;
+    mov.f32 %acc54, 0f00000000;
+    mov.f32 %acc55, 0f00000000;
+    mov.f32 %acc56, 0f00000000;
+    mov.f32 %acc57, 0f00000000;
+    mov.f32 %acc58, 0f00000000;
+    mov.f32 %acc59, 0f00000000;
+    mov.f32 %acc60, 0f00000000;
+    mov.f32 %acc61, 0f00000000;
+    mov.f32 %acc62, 0f00000000;
+    mov.f32 %acc63, 0f00000000;
+
+step:
+    .pragma "nounroll";
+    // Wait for the current panel and all readers of the previous
+    // panel before reusing that space. Empty commits drain the tail.
+    cp.async.wait_group 1;
+    bar.sync 0;
+    setp.gt.u32 %prefetch, %count, 2;
+    add.u32 %i, %load, %write;
+    @%prefetch cp.async.cg.shared.global [%i+0], [%srcX0+64], 16;
+    @%prefetch cp.async.cg.shared.global [%i+2048], [%srcW0+1024], 16;
+    @%prefetch cp.async.cg.shared.global [%i+4096], [%srcW1+1024], 16;
+    cp.async.commit_group;
+
+    add.u32 %sx, %xbase, %read;
+    add.u32 %sw, %wbase, %read;
+    ld.shared.v2.b32 {%x0, %x1}, [%sx+0];
+    ld.shared.v4.b32 {%b0, %b1, %b2, %b3}, [%sw+0];
+    ld.shared.v2.b32 {%x2, %x3}, [%sx+256];
+    ld.shared.v4.b32 {%b4, %b5, %b6, %b7}, [%sw+512];
+    ld.shared.v2.b32 {%x4, %x5}, [%sx+512];
+    ld.shared.v4.b32 {%b8, %b9, %b10, %b11}, [%sw+1024];
+    ld.shared.v2.b32 {%x6, %x7}, [%sx+768];
+    ld.shared.v4.b32 {%b12, %b13, %b14, %b15}, [%sw+1536];
+
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc0, %acc1, %acc2, %acc3}, {%b0, %b1, %b2, %b3}, {%x0, %x1}, {%acc0, %acc1, %acc2, %acc3};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc4, %acc5, %acc6, %acc7}, {%b4, %b5, %b6, %b7}, {%x0, %x1}, {%acc4, %acc5, %acc6, %acc7};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc8, %acc9, %acc10, %acc11}, {%b8, %b9, %b10, %b11}, {%x0, %x1}, {%acc8, %acc9, %acc10, %acc11};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc12, %acc13, %acc14, %acc15}, {%b12, %b13, %b14, %b15}, {%x0, %x1}, {%acc12, %acc13, %acc14, %acc15};
+
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc16, %acc17, %acc18, %acc19}, {%b0, %b1, %b2, %b3}, {%x2, %x3}, {%acc16, %acc17, %acc18, %acc19};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc20, %acc21, %acc22, %acc23}, {%b4, %b5, %b6, %b7}, {%x2, %x3}, {%acc20, %acc21, %acc22, %acc23};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc24, %acc25, %acc26, %acc27}, {%b8, %b9, %b10, %b11}, {%x2, %x3}, {%acc24, %acc25, %acc26, %acc27};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc28, %acc29, %acc30, %acc31}, {%b12, %b13, %b14, %b15}, {%x2, %x3}, {%acc28, %acc29, %acc30, %acc31};
+
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc32, %acc33, %acc34, %acc35}, {%b0, %b1, %b2, %b3}, {%x4, %x5}, {%acc32, %acc33, %acc34, %acc35};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc36, %acc37, %acc38, %acc39}, {%b4, %b5, %b6, %b7}, {%x4, %x5}, {%acc36, %acc37, %acc38, %acc39};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc40, %acc41, %acc42, %acc43}, {%b8, %b9, %b10, %b11}, {%x4, %x5}, {%acc40, %acc41, %acc42, %acc43};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc44, %acc45, %acc46, %acc47}, {%b12, %b13, %b14, %b15}, {%x4, %x5}, {%acc44, %acc45, %acc46, %acc47};
+
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc48, %acc49, %acc50, %acc51}, {%b0, %b1, %b2, %b3}, {%x6, %x7}, {%acc48, %acc49, %acc50, %acc51};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc52, %acc53, %acc54, %acc55}, {%b4, %b5, %b6, %b7}, {%x6, %x7}, {%acc52, %acc53, %acc54, %acc55};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc56, %acc57, %acc58, %acc59}, {%b8, %b9, %b10, %b11}, {%x6, %x7}, {%acc56, %acc57, %acc58, %acc59};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc60, %acc61, %acc62, %acc63}, {%b12, %b13, %b14, %b15}, {%x6, %x7}, {%acc60, %acc61, %acc62, %acc63};
+
+    mov.u32 %write, %read;
+    add.u32 %read, %read, 6144;
+    setp.eq.u32 %wrap, %read, 18432;
+    @%wrap mov.u32 %read, 0;
+    add.u64 %srcX0, %srcX0, 32;
+    add.u64 %srcW0, %srcW0, 512;
+    add.u64 %srcW1, %srcW1, 512;
+    sub.u32 %count, %count, 1;
+    setp.ne.u32 %more, %count, 0;
+    @%more bra step;
+
+    // A lane owns two successive prompt rows in each eight-row
+    // group and a pair of output columns eight places apart.
+    ld.param.u64 %dst, [dst];
+    ld.param.u32 %pitch, [pitch];
+    shr.u32 %i, %warp, 1;
+    mad.lo.u32 %row, %i, 32, %m0;
+    and.b32 %j, %lane, 3;
+    mad.lo.u32 %row, %j, 2, %row;
+    and.b32 %i, %warp, 1;
+    mad.lo.u32 %col, %i, 64, %n0;
+    shr.u32 %j, %lane, 2;
+    add.u32 %col, %j, %col;
+    add.u32 %i, %col, 0;
+    setp.lt.u32 %nr0, %i, %cols;
+    add.u32 %i, %col, 16;
+    setp.lt.u32 %nr1, %i, %cols;
+    add.u32 %i, %col, 32;
+    setp.lt.u32 %nr2, %i, %cols;
+    add.u32 %i, %col, 48;
+    setp.lt.u32 %nr3, %i, %cols;
+    add.u32 %i, %row, 0;
+    setp.ge.u32 %mr, %i, %rows;
+    @%mr ret;
+    mad.lo.u32 %j, %pitch, %i, %col;
+    mad.wide.u32 %out, %j, 4, %dst;
+    @%nr0 st.global.f32 [%out+0], %acc0;
+    @%nr0 st.global.f32 [%out+32], %acc2;
+    @%nr1 st.global.f32 [%out+64], %acc4;
+    @%nr1 st.global.f32 [%out+96], %acc6;
+    @%nr2 st.global.f32 [%out+128], %acc8;
+    @%nr2 st.global.f32 [%out+160], %acc10;
+    @%nr3 st.global.f32 [%out+192], %acc12;
+    @%nr3 st.global.f32 [%out+224], %acc14;
+    add.u32 %i, %row, 1;
+    setp.ge.u32 %mr, %i, %rows;
+    @%mr ret;
+    mad.lo.u32 %j, %pitch, %i, %col;
+    mad.wide.u32 %out, %j, 4, %dst;
+    @%nr0 st.global.f32 [%out+0], %acc1;
+    @%nr0 st.global.f32 [%out+32], %acc3;
+    @%nr1 st.global.f32 [%out+64], %acc5;
+    @%nr1 st.global.f32 [%out+96], %acc7;
+    @%nr2 st.global.f32 [%out+128], %acc9;
+    @%nr2 st.global.f32 [%out+160], %acc11;
+    @%nr3 st.global.f32 [%out+192], %acc13;
+    @%nr3 st.global.f32 [%out+224], %acc15;
+    add.u32 %i, %row, 8;
+    setp.ge.u32 %mr, %i, %rows;
+    @%mr ret;
+    mad.lo.u32 %j, %pitch, %i, %col;
+    mad.wide.u32 %out, %j, 4, %dst;
+    @%nr0 st.global.f32 [%out+0], %acc16;
+    @%nr0 st.global.f32 [%out+32], %acc18;
+    @%nr1 st.global.f32 [%out+64], %acc20;
+    @%nr1 st.global.f32 [%out+96], %acc22;
+    @%nr2 st.global.f32 [%out+128], %acc24;
+    @%nr2 st.global.f32 [%out+160], %acc26;
+    @%nr3 st.global.f32 [%out+192], %acc28;
+    @%nr3 st.global.f32 [%out+224], %acc30;
+    add.u32 %i, %row, 9;
+    setp.ge.u32 %mr, %i, %rows;
+    @%mr ret;
+    mad.lo.u32 %j, %pitch, %i, %col;
+    mad.wide.u32 %out, %j, 4, %dst;
+    @%nr0 st.global.f32 [%out+0], %acc17;
+    @%nr0 st.global.f32 [%out+32], %acc19;
+    @%nr1 st.global.f32 [%out+64], %acc21;
+    @%nr1 st.global.f32 [%out+96], %acc23;
+    @%nr2 st.global.f32 [%out+128], %acc25;
+    @%nr2 st.global.f32 [%out+160], %acc27;
+    @%nr3 st.global.f32 [%out+192], %acc29;
+    @%nr3 st.global.f32 [%out+224], %acc31;
+    add.u32 %i, %row, 16;
+    setp.ge.u32 %mr, %i, %rows;
+    @%mr ret;
+    mad.lo.u32 %j, %pitch, %i, %col;
+    mad.wide.u32 %out, %j, 4, %dst;
+    @%nr0 st.global.f32 [%out+0], %acc32;
+    @%nr0 st.global.f32 [%out+32], %acc34;
+    @%nr1 st.global.f32 [%out+64], %acc36;
+    @%nr1 st.global.f32 [%out+96], %acc38;
+    @%nr2 st.global.f32 [%out+128], %acc40;
+    @%nr2 st.global.f32 [%out+160], %acc42;
+    @%nr3 st.global.f32 [%out+192], %acc44;
+    @%nr3 st.global.f32 [%out+224], %acc46;
+    add.u32 %i, %row, 17;
+    setp.ge.u32 %mr, %i, %rows;
+    @%mr ret;
+    mad.lo.u32 %j, %pitch, %i, %col;
+    mad.wide.u32 %out, %j, 4, %dst;
+    @%nr0 st.global.f32 [%out+0], %acc33;
+    @%nr0 st.global.f32 [%out+32], %acc35;
+    @%nr1 st.global.f32 [%out+64], %acc37;
+    @%nr1 st.global.f32 [%out+96], %acc39;
+    @%nr2 st.global.f32 [%out+128], %acc41;
+    @%nr2 st.global.f32 [%out+160], %acc43;
+    @%nr3 st.global.f32 [%out+192], %acc45;
+    @%nr3 st.global.f32 [%out+224], %acc47;
+    add.u32 %i, %row, 24;
+    setp.ge.u32 %mr, %i, %rows;
+    @%mr ret;
+    mad.lo.u32 %j, %pitch, %i, %col;
+    mad.wide.u32 %out, %j, 4, %dst;
+    @%nr0 st.global.f32 [%out+0], %acc48;
+    @%nr0 st.global.f32 [%out+32], %acc50;
+    @%nr1 st.global.f32 [%out+64], %acc52;
+    @%nr1 st.global.f32 [%out+96], %acc54;
+    @%nr2 st.global.f32 [%out+128], %acc56;
+    @%nr2 st.global.f32 [%out+160], %acc58;
+    @%nr3 st.global.f32 [%out+192], %acc60;
+    @%nr3 st.global.f32 [%out+224], %acc62;
+    add.u32 %i, %row, 25;
+    setp.ge.u32 %mr, %i, %rows;
+    @%mr ret;
+    mad.lo.u32 %j, %pitch, %i, %col;
+    mad.wide.u32 %out, %j, 4, %dst;
+    @%nr0 st.global.f32 [%out+0], %acc49;
+    @%nr0 st.global.f32 [%out+32], %acc51;
+    @%nr1 st.global.f32 [%out+64], %acc53;
+    @%nr1 st.global.f32 [%out+96], %acc55;
+    @%nr2 st.global.f32 [%out+128], %acc57;
+    @%nr2 st.global.f32 [%out+160], %acc59;
+    @%nr3 st.global.f32 [%out+192], %acc61;
+    @%nr3 st.global.f32 [%out+224], %acc63;
+    ret;
+}

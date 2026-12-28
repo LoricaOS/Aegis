@@ -273,7 +273,7 @@ proc_spawn(const uint8_t *elf_data, size_t elf_len)
     proc->brk_base = er.brk;
 
     /* Initialise mmap bump allocator base (112 TB — safely above heap, below stack). */
-    proc->mmap_base = 0x0000700000000000ULL;
+    proc->mmap_base = AEGIS_MMAP_BASE;
 
     /* FS base starts at zero; arch_prctl(ARCH_SET_FS) sets it at musl startup. */
     proc->task.fs_base = 0;

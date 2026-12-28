@@ -1,11 +1,11 @@
 /* Test-only link wrappers. Stop on the BSP before the scheduler starts. */
 #include "arch.h"
 #include "smp.h"
+#include "xstate.h"
 #include "printk.h"
 #include "cryptroot_crypto.h"
 #include "../kernel/lib/string.h"
 
-extern uint8_t g_use_xsave;
 void __real_arch_sse_init(void);
 void __real_x86_aes256_block(uint8_t *, const uint8_t *, int);
 
@@ -32,16 +32,16 @@ void __wrap_x86_aes256_block(uint8_t *data, const uint8_t *keys, int enc)
     ++calls;
     for (unsigned i = 0; i < sizeof(before); ++i)
         before[i] = (uint8_t)(i * 37 + calls);
-    if (g_use_xsave)
+    if (g_xsave_mask)
         __asm__ volatile("vmovdqu (%0), %%ymm0; vmovdqu 32(%0), %%ymm1" :: "r"(before) : "memory");
     else
         __asm__ volatile("movdqu (%0), %%xmm0; movdqu 16(%0), %%xmm1" :: "r"(before) : "memory");
     __real_x86_aes256_block(data, keys, enc);
-    if (g_use_xsave)
+    if (g_xsave_mask)
         __asm__ volatile("vmovdqu %%ymm0, (%0); vmovdqu %%ymm1, 32(%0)" :: "r"(after) : "memory");
     else
         __asm__ volatile("movdqu %%xmm0, (%0); movdqu %%xmm1, 16(%0)" :: "r"(after) : "memory");
-    CHECK(!kmemcmp(before, after, g_use_xsave ? 64 : 32));
+    CHECK(!kmemcmp(before, after, g_xsave_mask ? 64 : 32));
 }
 
 void __wrap_arch_sse_init(void)
@@ -79,6 +79,6 @@ void __wrap_arch_sse_init(void)
     }
     /* Each sector needs one tweak and 32 data blocks, in both directions. */
     CHECK(calls == hw * 4 * 33);
-    printk("[XTS] PASS aes=%u avx=%u calls=%u\n", hw, (unsigned)g_use_xsave, calls);
+    printk("[XTS] PASS aes=%u avx=%u calls=%u\n", hw, (unsigned)!!g_xsave_mask, calls);
     for (;;) arch_halt();
 }

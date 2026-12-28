@@ -11,6 +11,8 @@
 /* usb0 .. usb7, shared across controllers. Includes disconnected media
  * while their block devices are still pinned. */
 #define XHCI_MSC_MAX 8u
+/* Per-slot connection sequence, low bits 1 attached, 2 ejected, 0 absent. */
+uint32_t xhci_storage_event(unsigned slot);
 
 /* Capability Registers (BAR0 base) */
 typedef struct __attribute__((packed)) {

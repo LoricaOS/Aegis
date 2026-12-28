@@ -1,0 +1,134 @@
+// Gated delta net for one decode step or verification window, GGML transposed state.
+// Four warps per block, one warp per value row. Grid X = 32 * m.
+// n packs fresh count in bits 0..7, replay count in 8..15 and keep in bit 16.
+// lhs = (replay+fresh)*m records of [q128, k128, v128, exp(g), beta], rhs = [m,128,128]
+// dst = [fresh*m*128 outputs | m*128*128 updated state]. All tensors FP32.
+.version 8.7
+.target sm_120
+.address_size 64
+
+.visible .entry aegis_q4gdn(
+    .param .u64 lhs,
+    .param .u64 rhs,
+    .param .u64 dst,
+    .param .u32 m,
+    .param .u32 n,
+    .param .u32 k
+)
+.reqntid 128, 1, 1
+{
+    .reg .pred %leader, %update, %done, %past, %hold;
+    .reg .u32 %step, %fresh, %replay, %total, %commit, %desc, %keep;
+    .reg .u32 %thread, %cta, %lane, %row, %head, %j, %off;
+    .reg .u64 %x, %in, %out, %next, %addr;
+    .reg .f32 %s<4>, %q<4>, %key<4>, %v, %gate, %beta, %dot, %other;
+    mov.u32 %thread, %tid.x;
+    mov.u32 %cta, %ctaid.x;
+    and.b32 %lane, %thread, 31;
+    shr.u32 %row, %thread, 5;
+    mad.lo.u32 %row, %cta, 4, %row;
+    shr.u32 %head, %row, 7;
+    and.b32 %j, %row, 127;
+    ld.param.u64 %x, [lhs];
+    ld.param.u64 %in, [rhs];
+    ld.param.u64 %out, [dst];
+    ld.param.u32 %desc, [n];
+    and.b32 %fresh, %desc, 255;
+    shr.u32 %replay, %desc, 8;
+    and.b32 %replay, %replay, 255;
+    add.u32 %total, %replay, %fresh;
+    and.b32 %keep, %desc, 65536;
+    setp.ne.u32 %hold, %keep, 0;
+    selp.u32 %commit, %replay, %total, %hold;
+    mov.u32 %step, 0;
+    setp.eq.u32 %leader, %lane, 0;
+    mad.wide.u32 %x, %head, 1544, %x;
+    mad.lo.u32 %off, %row, 128, %lane;
+    mad.wide.u32 %in, %off, 4, %in;
+    mad.wide.u32 %next, %fresh, 16384, %out;
+    mad.wide.u32 %next, %off, 4, %next;
+    mad.wide.u32 %out, %row, 4, %out;
+    ld.global.f32 %s0, [%in];
+    ld.global.f32 %s1, [%in+128];
+    ld.global.f32 %s2, [%in+256];
+    ld.global.f32 %s3, [%in+384];
+    // For speculative windows, commit after replay and keep the
+    // proposed suffix in registers only. A normal step commits last.
+STEP:
+    .pragma "nounroll";
+    setp.eq.u32 %update, %step, %commit;
+    @%update st.global.f32 [%next], %s0;
+    @%update st.global.f32 [%next+128], %s1;
+    @%update st.global.f32 [%next+256], %s2;
+    @%update st.global.f32 [%next+384], %s3;
+    setp.eq.u32 %done, %step, %total;
+    @%done bra DONE;
+    mad.wide.u32 %addr, %j, 4, %x;
+    ld.global.f32 %v, [%addr+1024];
+    ld.global.f32 %gate, [%x+1536];
+    ld.global.f32 %beta, [%x+1540];
+    mad.wide.u32 %addr, %lane, 4, %x;
+    ld.global.f32 %key0, [%addr+512];
+    ld.global.f32 %key1, [%addr+640];
+    ld.global.f32 %key2, [%addr+768];
+    ld.global.f32 %key3, [%addr+896];
+    ld.global.f32 %q0, [%addr];
+    ld.global.f32 %q1, [%addr+128];
+    ld.global.f32 %q2, [%addr+256];
+    ld.global.f32 %q3, [%addr+384];
+
+    // Match the 32 AVX2 accumulation lanes. A pair of horizontal adds
+    // finishes each dot, so the last two shuffle distances are 1 then 2.
+    // Decay the entire row before computing the prediction error.
+    mul.f32 %s0, %gate, %s0;
+    mul.f32 %s1, %gate, %s1;
+    mul.f32 %s2, %gate, %s2;
+    mul.f32 %s3, %gate, %s3;
+    mul.f32 %dot, %s0, %key0;
+    fma.rn.f32 %dot, %s1, %key1, %dot;
+    fma.rn.f32 %dot, %s2, %key2, %dot;
+    fma.rn.f32 %dot, %s3, %key3, %dot;
+    shfl.sync.bfly.b32 %other, %dot, 16, 31, 0xffffffff;
+    add.f32 %dot, %dot, %other;
+    shfl.sync.bfly.b32 %other, %dot, 8, 31, 0xffffffff;
+    add.f32 %dot, %dot, %other;
+    shfl.sync.bfly.b32 %other, %dot, 4, 31, 0xffffffff;
+    add.f32 %dot, %dot, %other;
+    shfl.sync.bfly.b32 %other, %dot, 1, 31, 0xffffffff;
+    add.f32 %dot, %dot, %other;
+    shfl.sync.bfly.b32 %other, %dot, 2, 31, 0xffffffff;
+    add.f32 %dot, %dot, %other;
+    sub.f32 %v, %v, %dot;
+    mul.f32 %v, %v, %beta;
+
+    // Apply the outer product, then project the updated state onto q.
+    fma.rn.f32 %s0, %v, %key0, %s0;
+    fma.rn.f32 %s1, %v, %key1, %s1;
+    fma.rn.f32 %s2, %v, %key2, %s2;
+    fma.rn.f32 %s3, %v, %key3, %s3;
+    setp.lt.u32 %past, %step, %replay;
+    @%past bra ADVANCE;
+    mul.f32 %dot, %s0, %q0;
+    fma.rn.f32 %dot, %s1, %q1, %dot;
+    fma.rn.f32 %dot, %s2, %q2, %dot;
+    fma.rn.f32 %dot, %s3, %q3, %dot;
+    shfl.sync.bfly.b32 %other, %dot, 16, 31, 0xffffffff;
+    add.f32 %dot, %dot, %other;
+    shfl.sync.bfly.b32 %other, %dot, 8, 31, 0xffffffff;
+    add.f32 %dot, %dot, %other;
+    shfl.sync.bfly.b32 %other, %dot, 4, 31, 0xffffffff;
+    add.f32 %dot, %dot, %other;
+    shfl.sync.bfly.b32 %other, %dot, 1, 31, 0xffffffff;
+    add.f32 %dot, %dot, %other;
+    shfl.sync.bfly.b32 %other, %dot, 2, 31, 0xffffffff;
+    add.f32 %dot, %dot, %other;
+    mul.f32 %dot, %dot, 0f3db504f3; // 1/sqrt(128)
+    @%leader st.global.f32 [%out], %dot;
+    add.u64 %out, %out, 16384;
+ADVANCE:
+    add.u64 %x, %x, 49408;
+    add.u32 %step, %step, 1;
+    bra STEP;
+DONE:
+    ret;
+}

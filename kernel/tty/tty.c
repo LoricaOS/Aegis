@@ -73,6 +73,41 @@ tty_t *tty_console(void)
     return s_console_tty;
 }
 
+/* Each keyboard contributes at most one Ctrl and one Shift. Sample at
+ * pointer event creation so a release cannot change an enqueued click. */
+static unsigned pointer_ctrl, pointer_shift;
+
+void tty_pointer_keys(unsigned old, unsigned now)
+{
+    irqflags_t fl = spin_lock_irqsave(&tty_global_lock);
+    if ((old ^ now) & 1) {
+        if (now & 1) ++pointer_ctrl;
+        else if (pointer_ctrl) --pointer_ctrl;
+    }
+    if ((old ^ now) & 2) {
+        if (now & 2) ++pointer_shift;
+        else if (pointer_shift) --pointer_shift;
+    }
+    spin_unlock_irqrestore(&tty_global_lock, fl);
+}
+
+uint8_t tty_pointer_modifiers(void)
+{
+    irqflags_t fl = spin_lock_irqsave(&tty_global_lock);
+    uint32_t flags = s_console_tty ? s_console_tty->termios.c_lflag : 0;
+    uint8_t bits = (pointer_ctrl ? 64 : 0) | (pointer_shift ? 128 : 0);
+    spin_unlock_irqrestore(&tty_global_lock, fl);
+    return (flags & (K_POINTER_MODS | K_ICANON)) == K_POINTER_MODS ? bits : 0;
+}
+
+int tty_console_alttab(void)
+{
+    irqflags_t fl = spin_lock_irqsave(&tty_global_lock);
+    uint32_t flags = s_console_tty ? s_console_tty->termios.c_lflag : 0;
+    spin_unlock_irqrestore(&tty_global_lock, fl);
+    return (flags & (K_ALTTAB | K_ICANON)) == K_ALTTAB;
+}
+
 /* Called by the console driver to register the console tty. */
 void tty_set_console(tty_t *tty)
 {

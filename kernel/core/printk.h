@@ -50,6 +50,12 @@ int  printk_get_quiet(void);
  * printk_lock internally — do not call from a path that holds it. */
 uint32_t klog_read(char *buf, uint32_t bufsz);
 
+#ifdef CONFIG_USB_DEBUG
+/* Nonblocking copy for the USB log reader. Advances its private cursor.
+ * Returns -1 when busy, -2 if the cursor was advanced past lost bytes. */
+int klog_read_since(uint64_t *cursor, uint8_t *buf, unsigned size);
+#endif
+
 /* printk_emit_bytes — write a raw byte buffer to the console sinks (serial,
  * plus VGA/FB if allow_screen and not quiet) under printk_lock.  This is the
  * ONE serialized path to the console: the user /dev/console writer routes

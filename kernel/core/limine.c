@@ -119,8 +119,21 @@ limine_boot_entry(void)
         for (uint64_t i = 0; i < s_module.response->module_count &&
                              i < BOOTINFO_MAX_MODULES; i++) {
             struct limine_file *f = s_module.response->modules[i];
-            s_bi.module[i].phys = to_phys((uint64_t)(uintptr_t)f->address, hhdm);
-            s_bi.module[i].size = f->size;
+            unsigned slot = i;
+#ifdef CONFIG_NVIDIA_FIRMWARE
+            /* A disk-root boot has no rootfs, ESP or Wi-Fi modules. Only
+             * a single explicitly labelled payload can occupy slot four. */
+            if (s_module.response->module_count == 1 && f->string) {
+                static const char tag[] = "aegis-nvidia";
+                unsigned j = 0;
+                while (tag[j] && tag[j] == f->string[j])
+                    j++;
+                if (!tag[j] && !f->string[j])
+                    slot = 3;
+            }
+#endif
+            s_bi.module[slot].phys = to_phys((uint64_t)(uintptr_t)f->address, hhdm);
+            s_bi.module[slot].size = f->size;
         }
     }
 
