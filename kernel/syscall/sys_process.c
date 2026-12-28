@@ -90,6 +90,15 @@ proc_child_count(aegis_process_t *parent)
     return n;
 }
 
+int
+proc_child_limit_reached(aegis_process_t *parent)
+{
+    irqflags_t fl = spin_lock_irqsave(&sched_lock);
+    uint32_t n = proc_child_count(parent);
+    spin_unlock_irqrestore(&sched_lock, fl);
+    return n >= AEGIS_MAX_CHILDREN_PER_PROC;
+}
+
 /* ── Clone flags (Linux ABI) ──────────────────────────────────────────────── */
 #define CLONE_VM             0x00000100u
 #define CLONE_FS             0x00000200u

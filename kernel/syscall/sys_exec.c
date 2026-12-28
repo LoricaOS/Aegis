@@ -587,6 +587,8 @@ sys_spawn(uint64_t path_uptr, uint64_t argv_uptr,
 
     if (proc_fork_count() >= MAX_PROCESSES)
         return SYS_ERR(EAGAIN);
+    if (proc_child_limit_reached(parent))
+        return SYS_ERR(EAGAIN);
     if (!random_is_ready())
         return SYS_ERR(EAGAIN);
 
