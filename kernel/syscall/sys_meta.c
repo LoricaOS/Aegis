@@ -297,9 +297,8 @@ sys_readlink(uint64_t arg1, uint64_t arg2, uint64_t arg3)
             while (len < sizeof(proc->exe_path) && proc->exe_path[len])
                 len++;
             if (len > bufsiz) len = bufsiz;
-            if (!user_ptr_valid(arg2, (uint64_t)len))
+            if (!copy_to_user_checked_(arg2, proc->exe_path, len))
                 return SYS_ERR(EFAULT);
-            copy_to_user((void *)(uintptr_t)arg2, proc->exe_path, len);
             return (uint64_t)len;
         }
     }
@@ -307,9 +306,10 @@ sys_readlink(uint64_t arg1, uint64_t arg2, uint64_t arg3)
     int n = g_rootfs->readlink(resolved, kbuf, bufsiz);
     if (n < 0) return (uint64_t)(int64_t)n;
 
-    if (!user_ptr_valid(arg2, (uint64_t)n))
+    if (!copy_to_user_checked_(arg2, kbuf, (uint32_t)n))
         return SYS_ERR(EFAULT);
-    copy_to_user((void *)(uintptr_t)arg2, kbuf, (uint32_t)n);
+    for (unsigned i = 0; i < sizeof(kbuf); i++)
+        ((volatile char *)kbuf)[i] = 0;
     return (uint64_t)n;
 }
 
