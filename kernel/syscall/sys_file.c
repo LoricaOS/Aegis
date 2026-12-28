@@ -54,46 +54,14 @@ finish_open(fd_table_t *table, int fd, int rc, vfs_file_t *opened, uint32_t flag
     return (uint64_t)(int64_t)(rc < 0 ? rc : fd);
 }
 
-/*
- * sys_open — syscall 2
- *
- * arg1 = user pointer to null-terminated path string
- * arg2 = flags (O_RDONLY, O_WRONLY, O_RDWR, O_CREAT, O_TRUNC, O_APPEND, etc.)
- * arg3 = mode (applied only when O_CREAT actually creates the file)
- *
- * Returns fd on success, negative errno on failure.
- */
-uint64_t
-sys_open(uint64_t arg1, uint64_t arg2, uint64_t arg3)
+static uint64_t
+open_kernel_path(char kpath[256], uint64_t arg2, uint64_t arg3)
 {
     aegis_process_t *proc = current_proc();
     if (cap_check(proc->caps, CAP_TABLE_SIZE,
                   CAP_KIND_VFS_OPEN, CAP_RIGHTS_READ) != 0)
         return SYS_ERR(ENOCAP);
 
-    /* arg3 = mode: applied only when O_CREAT actually creates the file.
-     * Threaded through so e.g. herald-installed executables land 0755. */
-    if (!user_ptr_readable(arg1, 1))
-        return SYS_ERR(EFAULT);
-    /* Copy byte-by-byte until null terminator — never read past the string.
-     * A bulk 256-byte copy can cross a page boundary if the path string is
-     * placed near the end of the mapped user stack (e.g. argv[1] from execve
-     * is placed within 256 bytes of USER_STACK_TOP), causing a kernel #PF.
-     * Stopping at the null avoids reading into the unmapped page above the stack. */
-    char kpath[256];
-    {
-        uint64_t i;
-        for (i = 0; i < 255; i++) {
-            if (!user_ptr_readable(arg1 + i, 1))
-                return SYS_ERR(EFAULT);
-            char c = 0;
-            if (copy_from_user(&c, (const void *)(uintptr_t)(arg1 + i), 1) != 0)
-                return SYS_ERR(EFAULT);
-            kpath[i] = c;
-            if (c == '\0') break;
-        }
-        kpath[255] = '\0';
-    }
     /* Resolve relative paths against proc->cwd.
      * "."       → cwd itself (e.g. "/")
      * "bin"     → cwd + "/" + "bin" (e.g. "/bin")
@@ -229,6 +197,50 @@ sys_open(uint64_t arg1, uint64_t arg2, uint64_t arg3)
 }
 
 /*
+ * sys_open — syscall 2
+ *
+ * arg1 = user pointer to null-terminated path string
+ * arg2 = flags (O_RDONLY, O_WRONLY, O_RDWR, O_CREAT, O_TRUNC, O_APPEND, etc.)
+ * arg3 = mode (applied only when O_CREAT actually creates the file)
+ *
+ * Returns fd on success, negative errno on failure.
+ */
+uint64_t
+sys_open(uint64_t arg1, uint64_t arg2, uint64_t arg3)
+{
+    aegis_process_t *proc = current_proc();
+    if (cap_check(proc->caps, CAP_TABLE_SIZE,
+                  CAP_KIND_VFS_OPEN, CAP_RIGHTS_READ) != 0)
+        return SYS_ERR(ENOCAP);
+
+    char kpath[256] = {0};
+    /* arg3 = mode: applied only when O_CREAT actually creates the file.
+     * Threaded through so e.g. herald-installed executables land 0755. */
+    if (!user_ptr_readable(arg1, 1))
+        return SYS_ERR(EFAULT);
+    /* Copy byte-by-byte until null terminator — never read past the string.
+     * A bulk 256-byte copy can cross a page boundary if the path string is
+     * placed near the end of the mapped user stack (e.g. argv[1] from execve
+     * is placed within 256 bytes of USER_STACK_TOP), causing a kernel #PF.
+     * Stopping at the null avoids reading into the unmapped page above the stack. */
+    {
+        uint64_t i;
+        for (i = 0; i < 255; i++) {
+            if (!user_ptr_readable(arg1 + i, 1))
+                return SYS_ERR(EFAULT);
+            char c = 0;
+            if (copy_from_user(&c, (const void *)(uintptr_t)(arg1 + i), 1) != 0)
+                return SYS_ERR(EFAULT);
+            kpath[i] = c;
+            if (c == '\0') break;
+        }
+        kpath[255] = '\0';
+    }
+    return open_kernel_path(kpath, arg2, arg3);
+}
+
+
+/*
  * sys_openat — syscall 257
  *
  * arg1 = dirfd (AT_FDCWD = -100 means resolve relative to CWD)
@@ -242,10 +254,10 @@ sys_open(uint64_t arg1, uint64_t arg2, uint64_t arg3)
 uint64_t
 sys_openat(uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4)
 {
-    char path[256];
+    char path[256] = {0};
     uint32_t i;
     for (i = 0; i < sizeof(path) - 1; i++) {
-        if (!user_ptr_valid(arg2 + i, 1))
+        if (!user_ptr_readable(arg2 + i, 1))
             return SYS_ERR(EFAULT);
         if (copy_from_user(&path[i], (const void *)(uintptr_t)(arg2 + i), 1) != 0)
             return SYS_ERR(EFAULT);
@@ -253,7 +265,7 @@ sys_openat(uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4)
     }
     path[sizeof(path) - 1] = '\0';
     if (path[0] == '/' || (int64_t)(int32_t)arg1 == -100)
-        return sys_open(arg2, arg3, arg4);
+        return open_kernel_path(path, arg3, arg4);
     if (path[0] == '\0')
         return SYS_ERR(ENOENT);
 

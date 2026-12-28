@@ -48,7 +48,8 @@ open_install = publish.index("table->fds[fd] = *opened")
 open_unlock = publish.index("spin_unlock_irqrestore(&table->lock")
 assert open_lock < open_install < publish.index("table->opening[fd] = 0") < open_unlock
 assert publish.index("opened->flags = flags") < open_lock
-for name, backend in (("sys_open", "vfs_open_ex("), ("sys_openat", "vfs_openat_ext2(")):
+assert "open_kernel_path(" in body(file_src, "sys_open")
+for name, backend in (("open_kernel_path", "vfs_open_ex("), ("sys_openat", "vfs_openat_ext2(")):
     opening = body(file_src, name)
     call = opening.index(backend)
     assert opening.index("reserve_open(") < call < opening.index("opened.kflags", call)
