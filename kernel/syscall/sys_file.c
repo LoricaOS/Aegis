@@ -84,7 +84,7 @@ open_kernel_path(char kpath[256], uint64_t arg2, uint64_t arg3)
             if (sep) resolved[cwdlen] = '/';
             __builtin_memcpy(resolved + cwdlen + sep, kpath, pathlen + 1);
         }
-        __builtin_memcpy(kpath, resolved, sizeof(kpath));
+        __builtin_memcpy(kpath, resolved, sizeof(resolved));
     }
     /* Normalize absolute path: collapse "//", ".", ".." so that path
      * traversal (e.g. "/etc/../etc/shadow") cannot bypass the shadow

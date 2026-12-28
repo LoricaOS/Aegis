@@ -306,10 +306,11 @@ sys_readlink(uint64_t arg1, uint64_t arg2, uint64_t arg3)
     int n = g_rootfs->readlink(resolved, kbuf, bufsiz);
     if (n < 0) return (uint64_t)(int64_t)n;
 
-    if (!copy_to_user_checked_(arg2, kbuf, (uint32_t)n))
-        return SYS_ERR(EFAULT);
+    int copied = copy_to_user_checked_(arg2, kbuf, (uint32_t)n);
     for (unsigned i = 0; i < sizeof(kbuf); i++)
         ((volatile char *)kbuf)[i] = 0;
+    if (!copied)
+        return SYS_ERR(EFAULT);
     return (uint64_t)n;
 }
 
