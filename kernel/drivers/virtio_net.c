@@ -129,12 +129,15 @@ virtio_net_setup_msix(virtio_net_priv_t *p)
 
     /* Map the page(s) of the BAR covering table entry 0 as uncached MMIO. */
     uint64_t  tbl_pa   = d->bar[bir] + tbl_off;
-    uintptr_t page_va  = (uintptr_t)kva_alloc_pages(1);
+    uint64_t  pages    = ((tbl_pa & 0xFFFULL) + sizeof(msix_entry_t) > 0x1000ULL) ? 2 : 1;
+    uintptr_t page_va  = (uintptr_t)kva_alloc_pages(pages);
     if (!page_va)
         return -1;
-    vmm_unmap_page(page_va);
-    vmm_map_page(page_va, tbl_pa & ~0xFFFULL,
-                 VMM_FLAG_WRITABLE | VMM_FLAG_WC | VMM_FLAG_UCMINUS);
+    for (uint64_t i = 0; i < pages; i++) {
+        vmm_unmap_page(page_va + i * 0x1000ULL);
+        vmm_map_page(page_va + i * 0x1000ULL, (tbl_pa & ~0xFFFULL) + i * 0x1000ULL,
+                     VMM_FLAG_WRITABLE | VMM_FLAG_WC | VMM_FLAG_UCMINUS);
+    }
     msix_entry_t *tbl = (msix_entry_t *)(page_va + (tbl_pa & 0xFFFULL));
 
     /* Entry 0 → vector 0x40 on the BSP LAPIC. MSI address/data (Intel SDM
