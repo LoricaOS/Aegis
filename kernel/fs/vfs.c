@@ -707,7 +707,8 @@ vfs_fchown(vfs_file_t *f, uint16_t uid, uint16_t gid)
     ext2_inode_t inode;
     int r = g_rootfs->read_inode(ino, &inode);
     if (r != 0) return r;
-    inode.i_uid = uid;
-    inode.i_gid = gid;
+    /* (uint16_t)-1 means leave the corresponding field unchanged. */
+    if (uid != 0xFFFFu) inode.i_uid = uid;
+    if (gid != 0xFFFFu) inode.i_gid = gid;
     return g_rootfs->write_inode(ino, &inode);
 }

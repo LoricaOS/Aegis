@@ -478,6 +478,15 @@ sys_fchown(uint64_t arg1, uint64_t arg2, uint64_t arg3)
         goto out;
     }
 
+    /* No give-away chown — see sys_chown. */
+    int has_install = (cap_check(proc->caps, CAP_TABLE_SIZE, CAP_KIND_INSTALL,
+                                 CAP_RIGHTS_WRITE) == 0);
+    if (!has_install && (uint32_t)arg2 != 0xFFFFFFFFu &&
+        (uint32_t)arg2 != proc->uid) {
+        ret = SYS_ERR(EPERM);
+        goto out;
+    }
+
     irqflags_t fl = g_rootfs->lock();
     int r = fd_meta_gate_locked(f, proc);
     if (r == 0) r = vfs_fchown(f, (uint16_t)arg2, (uint16_t)arg3);
