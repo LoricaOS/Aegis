@@ -359,7 +359,7 @@ int uaccess_range_mapped(uint64_t addr, uint64_t len) {
     return addr && len;
 }
 int uaccess_range_accessible(uint64_t addr, uint64_t len, uint32_t prot) {
-    assert(prot == 1 && len == 32);
+    assert(prot == 1 && (len == 32 || len == 1)); /* timestamp struct or path byte */
     return uaccess_range_mapped(addr, len);
 }
 int mount_covers(const char *path) { (void)path; return 0; }
