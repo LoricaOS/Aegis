@@ -1163,6 +1163,8 @@ sys_mprotect_impl(uint64_t addr, uint64_t len, uint64_t prot)
 {
     if (addr & 0xFFFUL)
         return SYS_ERR(EINVAL);   /* -EINVAL: not page-aligned */
+    if (prot & ~(uint64_t)(PROT_READ | PROT_WRITE | PROT_EXEC))
+        return SYS_ERR(EINVAL);
 
     uint64_t rlen = (len + 4095UL) & ~4095UL;
     if (rlen / 4096UL > MM_MAX_RANGE_PAGES)
