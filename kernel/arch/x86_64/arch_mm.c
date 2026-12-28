@@ -252,6 +252,9 @@ void arch_mm_init(void *mb_info)
         if (tag->type == 0)   /* end tag */
             break;
 
+        if (tag->size < sizeof(mb2_tag_t))
+            break;
+
         if (tag->type == MB2_TAG_CMDLINE) {
             /* Command line tag: type(4) + size(4) + NUL-terminated string */
             const char *str = (const char *)(p + sizeof(mb2_tag_t));
@@ -269,7 +272,7 @@ void arch_mm_init(void *mb_info)
             const uint8_t *ep  = p + sizeof(mb2_mmap_tag_t);
             const uint8_t *epe = p + mmap->size;
 
-            while (ep < epe && region_count < MAX_REGIONS) {
+            while (mmap->entry_size != 0 && ep < epe && region_count < MAX_REGIONS) {
                 const mb2_mmap_entry_t *e = (const mb2_mmap_entry_t *)ep;
                 if (e->type == MB2_MEM_AVAIL) {
                     regions[region_count].base = e->base_addr;
