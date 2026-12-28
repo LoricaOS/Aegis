@@ -73,7 +73,7 @@ sys_open(uint64_t arg1, uint64_t arg2, uint64_t arg3)
 
     /* arg3 = mode: applied only when O_CREAT actually creates the file.
      * Threaded through so e.g. herald-installed executables land 0755. */
-    if (!user_ptr_valid(arg1, 1))
+    if (!user_ptr_readable(arg1, 1))
         return SYS_ERR(EFAULT);
     /* Copy byte-by-byte until null terminator — never read past the string.
      * A bulk 256-byte copy can cross a page boundary if the path string is
@@ -84,10 +84,11 @@ sys_open(uint64_t arg1, uint64_t arg2, uint64_t arg3)
     {
         uint64_t i;
         for (i = 0; i < 255; i++) {
-            if (!user_ptr_valid(arg1 + i, 1))
+            if (!user_ptr_readable(arg1 + i, 1))
                 return SYS_ERR(EFAULT);
-            char c;
-            copy_from_user(&c, (const void *)(uintptr_t)(arg1 + i), 1);
+            char c = 0;
+            if (copy_from_user(&c, (const void *)(uintptr_t)(arg1 + i), 1) != 0)
+                return SYS_ERR(EFAULT);
             kpath[i] = c;
             if (c == '\0') break;
         }
@@ -338,14 +339,15 @@ stat_copy_path(uint64_t user_ptr, char *out, uint32_t bufsz)
      * path costs at most two walks, not one per byte. */
     uint64_t valid_pg = ~0ULL;
     for (i = 0; i < bufsz - 1; i++) {
-        uint8_t c;
+        uint8_t c = 0;
         uint64_t pg = (user_ptr + i) & ~0xFFFULL;
         if (pg != valid_pg) {
-            if (!user_ptr_valid(user_ptr + i, 1))
+            if (!user_ptr_readable(user_ptr + i, 1))
                 return -EFAULT;
             valid_pg = pg;
         }
-        copy_from_user(&c, (const void *)(uintptr_t)(user_ptr + i), 1);
+        if (copy_from_user(&c, (const void *)(uintptr_t)(user_ptr + i), 1) != 0)
+            return -EFAULT;
         out[i] = (char)c;
         if (c == 0) {
             /* Resolve relative paths against proc->cwd, matching sys_open, so
@@ -1115,7 +1117,7 @@ copy_path_from_user(char *kpath, uint64_t user_ptr, uint32_t bufsz)
     for (i = 0; i < bufsz - 1; i++) {
         uint64_t pg = (user_ptr + i) & ~0xFFFULL;
         if (pg != valid_pg) {
-            if (!user_ptr_valid(user_ptr + i, 1))
+            if (!user_ptr_readable(user_ptr + i, 1))
                 return -EFAULT;
             valid_pg = pg;
         }
