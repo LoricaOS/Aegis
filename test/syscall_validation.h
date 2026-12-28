@@ -31,6 +31,7 @@ static int validation_copies(void)
     if (sys3(SYS_getrandom, p, 0, 0) != 0) return 3;
     if (sys3(SYS_getrandom, p, 16, 0) != 16) return 4;
     for (unsigned i = 0; i < sizeof(path); i++) buf[i] = path[i];
+    buf[4095] = '/';
 
     if (sys3(SYS_mprotect, p, 4096, 1) != 0) return 5;
     if (sys3(SYS_getrandom, p, 16, 0) != -14) return 6;
@@ -39,7 +40,6 @@ static int validation_copies(void)
     if (fd < 0 || sys3(SYS_close, fd, 0, 0) != 0) return 8;
 
     /* A path whose second page is not readable must fail. */
-    buf[4095] = '/';
     if (sys3(SYS_mprotect, p + 4096, 4096, 4 /* PROT_EXEC */) != 0) return 9;
     if (sys6(SYS_openat, AT_FDCWD, p + 4095, 0, 0, 0, 0) != -14) return 10;
 #ifndef __aarch64__
