@@ -35,7 +35,7 @@ static int
 console_write_fn(void *priv, const void *buf, uint64_t len)
 {
     (void)priv;
-    char kbuf[CONSOLE_BUF];
+    char kbuf[CONSOLE_BUF] = {0};
     uint64_t n = (len > CONSOLE_BUF) ? CONSOLE_BUF : len;
     {
         uint64_t page_off = (uint64_t)(uintptr_t)buf & 0xFFFULL;
@@ -43,7 +43,8 @@ console_write_fn(void *priv, const void *buf, uint64_t len)
         if (n > to_end)
             n = to_end;
     }
-    copy_from_user(kbuf, buf, n);
+    if (copy_from_user(kbuf, buf, n) != 0)
+        return -EFAULT;
     /* Route through printk_emit_bytes so this userspace output is serialized
      * against kernel printk under the shared printk_lock — otherwise a console
      * write on one CPU interleaves character-by-character with a kernel printk
