@@ -104,6 +104,8 @@ static long k_stat_blocks(const void *st)
 #define SA_ONSTACK 0x08000000UL
 #define PROT_RW        0x3        /* PROT_READ | PROT_WRITE */
 #define MAP_ANON_PRIV  0x22       /* MAP_PRIVATE | MAP_ANONYMOUS */
+#define MAP_FIXED      0x10
+#define MAP_FIXED_NOREPLACE 0x100000
 #define MREMAP_MAYMOVE 1
 
 /* Linux clone places TLS before child-TID on arm64, after it on x86. */
@@ -530,6 +532,58 @@ static __attribute__((noinline)) int check_shared_brk(void)
     int status = -1;
     if (pid < 0 || sys3(SYS_wait4, pid, (long)&status, 0) != pid || status) return 7;
     return sys3(SYS_brk, 0, 0, 0) == base + 12288 && heap[12287] == 0x93 ? 0 : 8;
+}
+
+/* Run in a child so fixed replacement and the allocator state are isolated. */
+static int mmap_hints(void)
+{
+    const long page = 4096, top = 0x800000000000L;
+    const long hint = top - 2 * page;
+    volatile unsigned *word = (volatile unsigned *)hint;
+    if (sys6(SYS_mmap, hint, page, PROT_RW, MAP_ANON_PRIV, -1, 0) != hint)
+        return 1;
+
+    /* The rounded second page overlaps the untouched reservation. A high
+     * hint must leave room for the ordinary allocator below it. */
+    long other = sys6(SYS_mmap, hint - page, page + 1, PROT_RW, MAP_ANON_PRIV, -1, 0);
+    if (other <= 0 || (other & (page - 1)) || other > hint - 2 * page)
+        return 2;
+    *(volatile unsigned *)(other + page) = 42;
+    if (*word != 0) return 3;
+
+    *word = 73;
+    long copy = sys6(SYS_mmap, hint, page, PROT_RW, MAP_ANON_PRIV, -1, 0);
+    if (copy <= 0 || copy == hint || (copy & (page - 1)) || *word != 73)
+        return 4;
+    *(volatile unsigned *)copy = 99;
+    if (*word != 73 || *(volatile unsigned *)(other + page) != 42) return 5;
+
+    /* Reuse a cached hole as a PROT_NONE guard. Neither the hint nor the
+     * fallback through the now-stale cache may hand it out a second time. */
+    if (sys3(SYS_munmap, copy, page, 0) ||
+        sys6(SYS_mmap, copy, page, 0, MAP_ANON_PRIV, -1, 0) != copy)
+        return 6;
+    long fallback = sys6(SYS_mmap, copy, page, PROT_RW, MAP_ANON_PRIV, -1, 0);
+    if (fallback <= 0 || fallback == copy || fallback == hint || (fallback & (page - 1)))
+        return 7;
+
+    /* Unaligned, crossing the user limit, out of range and wrapping. */
+    const long bad[] = { 0x600000000001L, top - page, top, -page };
+    for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        long p = sys6(SYS_mmap, bad[i], 2 * page, PROT_RW, MAP_ANON_PRIV, -1, 0);
+        if (p <= 0 || (p & (page - 1)) || p > hint - 2 * page) return 8;
+    }
+
+    /* Aegis rejects standalone NOREPLACE at a nonzero address. Only a
+     * valid MAP_FIXED request may replace the page and discard its data. */
+    const long fixed = MAP_ANON_PRIV | MAP_FIXED;
+    if (sys6(SYS_mmap, hint, page, PROT_RW, MAP_ANON_PRIV | MAP_FIXED_NOREPLACE, -1, 0) != -22 ||
+        sys6(SYS_mmap, hint + 1, page, PROT_RW, fixed, -1, 0) != -22 ||
+        sys6(SYS_mmap, top - page, 2 * page, PROT_RW, fixed, -1, 0) != -22 ||
+        *word != 73) return 9;
+    if (sys6(SYS_mmap, hint, page, PROT_RW, fixed, -1, 0) != hint || *word != 0)
+        return 10;
+    return 0;
 }
 
 /* Make more disjoint holes than the small mmap cache can hold. Every
@@ -1124,6 +1178,16 @@ __attribute__((used)) static void test_main(const unsigned long *stack)
         if (pid > 0 && sys6(SYS_wait4, pid, (long)&st, 0, 0, 0, 0) == pid && st == 0) {
             pass++; out("[KTEST] PASS independent child empty and admin-drop cannot regrant\n");
         } else out("[KTEST] FAIL independent child authority\n");
+    }
+
+    total++;
+    {
+        long pid = k_clone(SIGCHLD, 0, 0, 0, 0);
+        if (!pid) sys3(SYS_exit, mmap_hints(), 0, 0);
+        int status = -1;
+        if (pid > 0 && sys6(SYS_wait4, pid, (long)&status, 0, 0, 0, 0) == pid && !status) {
+            pass++; out("[KTEST] PASS mmap hints and fixed replacement\n");
+        } else out("[KTEST] FAIL mmap hints and fixed replacement\n");
     }
 
     total++;

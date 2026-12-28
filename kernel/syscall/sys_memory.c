@@ -249,6 +249,8 @@ mmap_free_alloc(aegis_process_t *proc, uint64_t len, uint64_t *base)
     return found;
 }
 
+#define MAP_FIXED_NOREPLACE 0x100000
+
 /*
  * sys_mmap — syscall 9
  *
@@ -256,6 +258,7 @@ mmap_free_alloc(aegis_process_t *proc, uint64_t len, uint64_t *base)
  *
  * MAP_FIXED (addr != 0, MAP_FIXED set): map at exact address; silently unmap
  * existing pages first.  addr must be page-aligned, below 0x800000000000.
+ * Otherwise try a page-aligned hint once before normal allocation.
  *
  * File-backed (fd != -1, MAP_ANONYMOUS not set): read file content into mapped
  * pages via VFS.  MAP_PRIVATE semantics — pages are independent of file after
@@ -440,33 +443,39 @@ sys_mmap_impl(uint64_t arg1, uint64_t arg2, uint64_t arg3,
         }
         base = addr;
     } else {
-        if (addr != 0)
-            return SYS_ERR(EINVAL);   /* EINVAL — addr must be 0 */
+        /* Aegis has no MAP_FIXED_NOREPLACE implementation. Preserve its
+         * rejection for nonzero addresses instead of treating it as a hint. */
+        if (addr && (flags & MAP_FIXED_NOREPLACE))
+            return SYS_ERR(EINVAL);
+
+        /* Check the rounded span before any page-table walk. Stay within
+         * both the non-fixed allocator's limit and munmap's user range. */
+        enum { HINT, FREELIST, BUMP } source =
+            addr && !(addr & 0xFFFUL) && addr <= USER_ADDR_MAX - len &&
+            addr <= 0x800000000000ULL - len ? HINT : FREELIST;
+        base = addr;
         /* CLONE_VM threads share the VMA table and vma_op_lock but have
          * separate cache and bump hints. Validate candidates against both
          * VMAs and PTEs, even in gap lookup mode. A MAP_FIXED can occupy
          * a cached hole, and driver mappings may have PTEs outside the VMA
-         * table. Fall back to the bump scan if a candidate collides. */
-        int from_free = mmap_free_alloc(proc, len, &base);
-        if (!from_free || base + len > USER_ADDR_MAX || base + len < base) {
-            base = proc->mmap_base;
-            from_free = 0;
-        }
-        int oom = 0;
+         * table. Try the hint, then a cached gap, then the bump scan. */
         for (;;) {
-            if (base + len > USER_ADDR_MAX || base + len < base) {
-                oom = 1;
-                break;
+            if (source == FREELIST &&
+                (!mmap_free_alloc(proc, len, &base) || !base || base > USER_ADDR_MAX - len)) {
+                base = proc->mmap_base;
+                source = BUMP;
             }
-            uint64_t sva, hit = 0, skip_to = 0;
+            if (base > USER_ADDR_MAX - len)
+                break;
+            uint64_t sva, skip_to = 0;
             for (sva = base; sva < base + len; sva += 4096UL) {
                 /* Occupied if a VMA reserves it OR a stray PTE is present.
                  * The VMA check is load-bearing for lazy anon mmap: a reserved-
                  * but-not-yet-faulted region has NO present PTE, so the phys
                  * scan alone is blind to it and would hand the range out twice,
                  * overlapping a live region (thread stack / lib BSS) and
-                 * corrupting it. The phys check still catches stale-freelist /
-                 * incomplete-delist pages with no backing VMA.
+                 * corrupting it. Check the entire raw PTE, including entries
+                 * with PRESENT cleared or driver flags but no backing VMA.
                  *
                  * On a VMA hit, skip past the WHOLE VMA (skip_to = end), not one
                  * page: bumping a page at a time and re-scanning the full len
@@ -476,39 +485,42 @@ sys_mmap_impl(uint64_t arg1, uint64_t arg2, uint64_t arg3,
                  * PTE with no VMA is rare, so skip just that page. */
                 vma_entry_t v;
                 if (vma_find_copy(proc, sva, &v)) {
-                    hit = sva; skip_to = v.base + v.len; break;
+                    skip_to = v.base + v.len; break;
                 }
-                if (vmm_phys_of_user_raw(proc->pml4_phys, sva) != 0) {
-                    hit = sva; skip_to = sva + 4096UL; break;
+                if (vmm_pte_of_user_raw(proc->pml4_phys, sva) != 0) {
+                    skip_to = sva + 4096UL; break;
                 }
             }
-            if (hit) {
-                /* Occupied. Stale freelist range → restart from the monotonic
-                 * mmap_base; bump collision → skip past the whole colliding VMA. */
-                if (from_free) { base = proc->mmap_base; from_free = 0; }
-                else           { base = skip_to; }
-                continue;
+            if (!skip_to) {
+                /* Reserve atomically. A sibling may have won the range
+                 * since the scan (-2). Even a full table (-1) at a hint
+                 * can still allow a merge at the allocator's address. */
+                int r = vma_insert(proc, base, len, (uint32_t)(prot & 0x07), vma_type);
+                if (r == 0) {
+                    reserved = 1;
+                    /* A high hint (even after munmap and reuse) must not
+                     * strand free space below it. Advance past a mapping
+                     * that covers the cursor, or a successful bump scan. */
+                    if (source == BUMP ||
+                        (base <= proc->mmap_base && proc->mmap_base < base + len))
+                        proc->mmap_base = base + len;
+                    break;
+                }
+                if (r != -2 && source != HINT)
+                    break;
+                skip_to = base + 4096UL;
             }
-            /* Clear run — try to atomically reserve it. vma_insert self-locks the
-             * shared table and rejects a strict overlap (-2) if a sibling grabbed
-             * [base,len) since our scan; on -2 re-select and retry. -1 = table
-             * full → ENOMEM. 0 = reserved. */
-            int r = vma_insert(proc, base, len, (uint32_t)(prot & 0x07), vma_type);
-            if (r == 0) {
-                reserved = 1;
-                if (base >= proc->mmap_base)
-                    proc->mmap_base = base + len;
-                break;
+
+            if (source == HINT) {
+                source = FREELIST;
+            } else if (source == FREELIST) {
+                source = BUMP;
+                base = proc->mmap_base;
+            } else {
+                base = skip_to;
             }
-            if (r == -2) {
-                if (from_free) { base = proc->mmap_base; from_free = 0; }
-                else           { base = base + 4096UL; }
-                continue;   /* lost the race — re-select */
-            }
-            oom = 1;   /* r == -1: VMA table full */
-            break;
         }
-        if (oom) {
+        if (!reserved) {
             printk("[MMAP] OOM: no free %lx-byte VA gap pid=%u mmap_base=%lx\n",
                    len, proc->pid, proc->mmap_base);
             return SYS_ERR(ENOMEM);  /* -ENOMEM — VA space / VMA table exhausted */
@@ -600,8 +612,6 @@ sys_mmap_impl(uint64_t arg1, uint64_t arg2, uint64_t arg3,
             return SYS_ERR(ENOMEM);  /* -ENOMEM */
         }
 
-        /* mmap_base already advanced under the lock for the reserved (non-fixed)
-         * path; only the fixed path could need it, and fixed never advances it. */
         return base;
     }
 
@@ -685,8 +695,8 @@ sys_mmap_impl(uint64_t arg1, uint64_t arg2, uint64_t arg3,
      * vma_op_lock). On table-full, roll back like the OOM path above —
      * unmap+free every private frame mapped for this request. Return -ENOMEM.
      * (For the reserved non-fixed path this is a no-op: the VMA is already in
-     * the table with the correct prot/type, and mmap_base was already advanced
-     * under the lock; lazy-anon thus completes with zero further work.) */
+     * the table with the correct prot/type and the allocator has already
+     * handled mmap_base; lazy-anon thus completes with zero further work.) */
     if (!reserved &&
         vma_insert(proc, base, len, (uint32_t)(prot & 0x07), vma_type) != 0) {
         uint64_t v2;
