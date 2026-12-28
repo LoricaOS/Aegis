@@ -1109,6 +1109,8 @@ sys_mremap_impl(uint64_t old_addr, uint64_t old_size, uint64_t new_size,
 
     if (nsz < osz) {                     /* shrink: drop and free the tail */
         uint64_t tail = old_addr + nsz, tlen = osz - nsz;
+        if (tlen / 4096UL > MM_MAX_RANGE_PAGES)
+            return SYS_ERR(EINVAL);
         if (vma_remove(proc, tail, tlen) != 0)
             return SYS_ERR(ENOMEM);      /* table full for the split — untouched */
         for (uint64_t va = tail; va < tail + tlen; va += 4096UL) {
