@@ -561,6 +561,8 @@ static int fragmented_mmap(void)
     return sys6(SYS_mmap, 0, span, PROT_RW, MAP_ANON_PRIV, -1, 0) == base ? 0 : 7;
 }
 
+#include "syscall_validation.h"
+
 __attribute__((used)) static void test_main(const unsigned long *stack)
 {
     if (stack[0] == 4) {
@@ -2458,6 +2460,90 @@ __attribute__((used)) static void test_main(const unsigned long *stack)
         if (pid > 0 && sys3(SYS_wait4, pid, (long)&st, 0) == pid && st == 0) {
             pass++; out("[KTEST] PASS per-parent fork cap (bounded fill + recovery)\n");
         } else out("[KTEST] FAIL per-parent fork cap\n");
+    }
+
+    total++;
+    {
+        long pid = k_clone(SIGCHLD, 0, 0, 0, 0);
+        if (pid == 0) sys3(SYS_exit, validation_fchown(), 0, 0);
+        int status = -1;
+        if (pid > 0 && sys3(SYS_wait4, pid, (long)&status, 0) == pid && status == 0) {
+            pass++; out("[KTEST] PASS fchown ownership validation\n");
+        } else {
+            out_num("[KTEST] FAIL fchown ownership validation status=", status);
+        }
+    }
+
+    total++;
+    {
+        long pid = k_clone(SIGCHLD, 0, 0, 0, 0);
+        if (pid == 0) sys3(SYS_exit, validation_mprotect(), 0, 0);
+        int status = -1;
+        if (pid > 0 && sys3(SYS_wait4, pid, (long)&status, 0) == pid && status == 0) {
+            pass++; out("[KTEST] PASS mprotect rejects unknown protection bits\n");
+        } else {
+            out_num("[KTEST] FAIL mprotect rejects unknown protection bits status=", status);
+        }
+    }
+
+    total++;
+    {
+        long pid = k_clone(SIGCHLD, 0, 0, 0, 0);
+        if (pid == 0) sys3(SYS_exit, validation_copies(), 0, 0);
+        int status = -1;
+        if (pid > 0 && sys3(SYS_wait4, pid, (long)&status, 0) == pid && status == 0) {
+            pass++; out("[KTEST] PASS syscall user buffer permissions\n");
+        } else {
+            out_num("[KTEST] FAIL syscall user buffer permissions status=", status);
+        }
+    }
+
+    total++;
+    {
+        long pid = k_clone(SIGCHLD, 0, 0, 0, 0);
+        if (pid == 0) sys3(SYS_exit, validation_mremap(), 0, 0);
+        int status = -1;
+        if (pid > 0 && sys3(SYS_wait4, pid, (long)&status, 0) == pid && status == 0) {
+            pass++; out("[KTEST] PASS mremap shrink releases tail\n");
+        } else {
+            out_num("[KTEST] FAIL mremap shrink releases tail status=", status);
+        }
+    }
+
+    total++;
+    {
+        long pid = k_clone(SIGCHLD, 0, 0, 0, 0);
+        if (pid == 0) sys3(SYS_exit, validation_sigaltstack(), 0, 0);
+        int status = -1;
+        if (pid > 0 && sys3(SYS_wait4, pid, (long)&status, 0) == pid && status == 0) {
+            pass++; out("[KTEST] PASS sigaltstack validates whole range\n");
+        } else {
+            out_num("[KTEST] FAIL sigaltstack validates whole range status=", status);
+        }
+    }
+
+    total++;
+    {
+        long pid = k_clone(SIGCHLD, 0, 0, 0, 0);
+        if (pid == 0) sys3(SYS_exit, validation_spawn(), 0, 0);
+        int status = -1;
+        if (pid > 0 && sys3(SYS_wait4, pid, (long)&status, 0) == pid && status == 0) {
+            pass++; out("[KTEST] PASS per-parent spawn cap (bounded fill + recovery)\n");
+        } else {
+            out_num("[KTEST] FAIL per-parent spawn cap (bounded fill + recovery) status=", status);
+        }
+    }
+
+    total++;
+    {
+        long pid = k_clone(SIGCHLD, 0, 0, 0, 0);
+        if (pid == 0) sys3(SYS_exit, validation_paths(), 0, 0);
+        int status = -1;
+        if (pid > 0 && sys3(SYS_wait4, pid, (long)&status, 0) == pid && status == 0) {
+            pass++; out("[KTEST] PASS openat paths and pts index validation\n");
+        } else {
+            out_num("[KTEST] FAIL openat paths and pts index validation status=", status);
+        }
     }
 
     /* The reader signals after dup. It may or may not be asleep when the
