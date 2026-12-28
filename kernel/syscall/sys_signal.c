@@ -103,7 +103,8 @@ sys_sigaltstack(uint64_t arg1, uint64_t arg2)
                 return SYS_ERR(EINVAL);
             if (n.ss_size < MINSIGSTKSZ)
                 return SYS_ERR(ENOMEM);
-            if (!user_ptr_valid(n.ss_sp, 1))
+            if (n.ss_size > UINT64_MAX - n.ss_sp ||
+                !user_ptr_valid(n.ss_sp, n.ss_size))
                 return SYS_ERR(EFAULT);
             proc->altstack_sp   = n.ss_sp;
             proc->altstack_size = n.ss_size;
