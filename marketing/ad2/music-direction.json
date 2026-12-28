@@ -1,0 +1,57 @@
+{
+  "seconds": 72,
+  "seed": 491037,
+  "caption": {
+    "description": "An original instrumental short film score, 'Leave the Light On'. 100 BPM, 4/4. A filmmaker's love letter to late nights making things on a childhood computer, dawn over the ocean. Start with an arrestingly small, simple felt piano figure answered by glassy FM bell tones. Tender, wistful, suspended harmony with major ninths, a tiny ache. Let its recurring theme grow into a breathtakingly big, optimistic and beautifully detailed melodic electronic release with warm wide strings, a pulsing sub bass, twinkling sequenced synths and intricate syncopated two-step drums. One coherent composition with a very distinct quiet clearing before the climax. Open space and stereo depth. Wordless instrumental only. Absolutely no singing, voice, speech or vocal samples. End deliberately with air and a gentle real decay to silence.",
+    "genres": [
+      "cinematic electronica",
+      "ambient",
+      "future garage"
+    ],
+    "instruments": [
+      "felt piano",
+      "FM bells",
+      "arpeggiated synthesizer",
+      "strings",
+      "breakbeats"
+    ],
+    "keywords": [
+      "luminous",
+      "nostalgic",
+      "intimate",
+      "soaring"
+    ]
+  },
+  "sections": [
+    {
+      "label": "An unfinished idea",
+      "start": 0,
+      "end": 14.4,
+      "description": "Start sparse with the sound of a close soft piano in an airy room, several clear bell notes like tiny lights blinking. A distinct short melodic question. Soft background shimmer."
+    },
+    {
+      "label": "Remember",
+      "start": 14.4,
+      "end": 33.6,
+      "description": "A warm low pulse enters, magnetic syncopated electronic clicks, echoes and a bright syncopated arp. A hopeful counter-melody climbs and blooms in strings, percussion gains momentum."
+    },
+    {
+      "label": "A breath",
+      "start": 33.6,
+      "end": 38.4,
+      "description": "Suddenly pull away the drums and bass, leaving only a soft high suspended piano note and a reverse swelling intake of air."
+    },
+    {
+      "label": "The light comes on",
+      "start": 38.4,
+      "end": 62.4,
+      "description": "Big emotional downbeat. A beautiful rush of full spectrum, warm sub bass and intricate crisp broken beat, broad radiant synth strings and sparkling piano cascading in stereo. Opening motif soars high above, hear several distinct chord changes, a majestic sunrise. Lift again in the last eight seconds."
+    },
+    {
+      "label": "Home",
+      "start": 62.4,
+      "end": 72,
+      "description": "Beat stops cleanly, a long resolving luminous chord, then the opening motif alone on a glass bell and piano, the final soft chime at 68 seconds ringing out to silence."
+    }
+  ]
+}

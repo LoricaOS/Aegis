@@ -1,0 +1,131 @@
+[
+  {
+    "start": 0,
+    "end": 4.8,
+    "copy": [
+      "We’re building LoricaOS",
+      "for the newest",
+      "consumer PCs first."
+    ]
+  },
+  {
+    "start": 4.8,
+    "end": 9.6,
+    "copy": [
+      "A few older ones",
+      "made the cut.",
+      "Because I own them."
+    ]
+  },
+  {
+    "start": 9.6,
+    "end": 14.4,
+    "copy": [
+      "Why start there?",
+      "Every generation adds drivers",
+      "to write, machines to test",
+      "and years of upkeep."
+    ]
+  },
+  {
+    "start": 14.4,
+    "end": 19.2,
+    "copy": [
+      "We’re putting that time into",
+      "Lyra.",
+      "Our vision for local AI."
+    ]
+  },
+  {
+    "start": 19.2,
+    "end": 24,
+    "copy": [
+      "Lyra",
+      "Give these boats a way home.",
+      "WORKFLOW CONCEPT"
+    ]
+  },
+  {
+    "start": 24,
+    "end": 28.8,
+    "copy": [
+      "Three agents work in parallel.",
+      "Each has its own context window.",
+      "AGENT  01",
+      "Shape the sea",
+      "AGENT  02",
+      "Build the island",
+      "AGENT  03",
+      "Rig the light"
+    ]
+  },
+  {
+    "start": 28.8,
+    "end": 33.6,
+    "copy": [
+      "Lyra reviews each",
+      "result as it arrives.",
+      "Then it clears the tool history",
+      "from its own context.",
+      "Sea",
+      "Island",
+      "Light"
+    ]
+  },
+  {
+    "start": 33.6,
+    "end": 38.4,
+    "copy": [
+      "Together, they can take in more.",
+      "Lyra’s own window stays the same."
+    ]
+  },
+  {
+    "start": 38.4,
+    "end": 43.2,
+    "copy": []
+  },
+  {
+    "start": 43.2,
+    "end": 48,
+    "copy": [
+      "Keeping up is",
+      "the hard part.",
+      "They all need fast inference",
+      "on a single PC."
+    ]
+  },
+  {
+    "start": 48,
+    "end": 52.8,
+    "copy": [
+      "MY QWEN4 TESTS    /    LINUX    /    RTX 5070",
+      "Four or more agents",
+      "can slow to a crawl",
+      "near 256K tokens each."
+    ]
+  },
+  {
+    "start": 52.8,
+    "end": 57.6,
+    "copy": [
+      "We’re tackling this",
+      "on Linux first.",
+      "Then we’ll bring what works",
+      "home to LoricaOS."
+    ]
+  },
+  {
+    "start": 57.6,
+    "end": 62.4,
+    "copy": []
+  },
+  {
+    "start": 62.4,
+    "end": 72,
+    "copy": [
+      "LoricaOS",
+      "Leave the light on."
+    ]
+  }
+]

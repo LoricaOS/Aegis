@@ -1,0 +1,7 @@
+/build/
+/.venv/
+*.mp4
+*.mp3
+__pycache__/
+
+/ad1-source.zip

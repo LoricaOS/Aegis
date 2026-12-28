@@ -1,0 +1,5 @@
+/build/
+*.mp4
+*.mp3
+__pycache__/
+/ad2-source.zip
