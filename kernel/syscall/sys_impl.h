@@ -106,6 +106,8 @@ typedef struct {
 
 /* ── Fork count accessors (sys_process.c owns the state) ─────────────── */
 uint32_t proc_fork_count(void);
+struct aegis_process;
+int proc_child_limit_reached(struct aegis_process *parent);
 void     proc_inc_fork_count(void);
 
 /* ── Path helpers (sys_file.c) ──────────────────────────────────────────── */

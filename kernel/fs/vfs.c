@@ -350,8 +350,12 @@ vfs_open_ex(const char *path, int flags, uint16_t create_mode, vfs_file_t *out,
         path[5]=='p' && path[6]=='t' && path[7]=='s' && path[8]=='/') {
         uint32_t idx = 0;
         const char *s = path + 9;
-        while (*s >= '0' && *s <= '9')
-            idx = idx * 10 + (uint32_t)(*s++ - '0');
+        if (*s == '\0') return -ENOENT;
+        while (*s >= '0' && *s <= '9') {
+            uint32_t digit = (uint32_t)(*s++ - '0');
+            if (idx > (UINT32_MAX - digit) / 10u) return -ENOENT;
+            idx = idx * 10 + digit;
+        }
         if (*s != '\0') return -ENOENT;
         return pts_open(idx, flags, out);
     }
@@ -707,7 +711,8 @@ vfs_fchown(vfs_file_t *f, uint16_t uid, uint16_t gid)
     ext2_inode_t inode;
     int r = g_rootfs->read_inode(ino, &inode);
     if (r != 0) return r;
-    inode.i_uid = uid;
-    inode.i_gid = gid;
+    /* (uint16_t)-1 means leave the corresponding field unchanged. */
+    if (uid != 0xFFFFu) inode.i_uid = uid;
+    if (gid != 0xFFFFu) inode.i_gid = gid;
     return g_rootfs->write_inode(ino, &inode);
 }

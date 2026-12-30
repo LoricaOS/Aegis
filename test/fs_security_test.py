@@ -359,7 +359,7 @@ int uaccess_range_mapped(uint64_t addr, uint64_t len) {
     return addr && len;
 }
 int uaccess_range_accessible(uint64_t addr, uint64_t len, uint32_t prot) {
-    assert(prot == 1 && len == 32);
+    assert(prot == 1 && (len == 32 || len == 1)); /* timestamp struct or path byte */
     return uaccess_range_mapped(addr, len);
 }
 int mount_covers(const char *path) { (void)path; return 0; }
@@ -860,6 +860,32 @@ static void ext2_metadata(uint32_t ino) {
     ext2_root.writable = 1;
     assert(!ext2_read_inode(ino, &after) && !memcmp(&before, &after, sizeof before));
     assert(!sys_fchmod(3, 0644) && !sys_fchown(3, 0, 1));
+    {
+        ext2_inode_t original, current;
+        cap_slot_t saved_install = host_proc.caps[2];
+        host_proc.caps[2] = (cap_slot_t){0};
+        assert(!ext2_read_inode(ino, &original));
+        assert(original.i_uid == 0 && original.i_gid == 1);
+        assert(sys_fchown(3, 7, 2) == SYS_ERR(EPERM));
+        assert(!ext2_read_inode(ino, &current));
+        assert(current.i_uid == 0 && current.i_gid == 1);
+
+        assert(!sys_fchown(3, (uint64_t)-1, (uint64_t)-1));
+        assert(!ext2_read_inode(ino, &current));
+        assert(current.i_uid == 0 && current.i_gid == 1);
+        assert(!sys_fchown(3, (uint64_t)-1, 2));
+        assert(!ext2_read_inode(ino, &current));
+        assert(current.i_uid == 0 && current.i_gid == 2);
+
+        host_proc.caps[2] = (cap_slot_t){CAP_KIND_INSTALL, CAP_RIGHTS_WRITE};
+        assert(!sys_fchown(3, 7, (uint64_t)-1));
+        assert(!ext2_read_inode(ino, &current));
+        assert(current.i_uid == 7 && current.i_gid == 2);
+        assert(current.i_mode == original.i_mode);
+        assert(!ext2_write_inode(ino, &original));
+        host_proc.caps[2] = saved_install;
+        puts("ext2: fchown ownership rule and unchanged ids PASS");
+    }
     table.fds[3].ops->close(table.fds[3].priv);
     drop_cache();
     assert(!ext2_read_inode(ino, &after) && (after.i_mode & 0777) == 0644 && after.i_gid == 1);

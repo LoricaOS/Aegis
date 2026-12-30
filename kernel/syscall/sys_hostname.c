@@ -73,12 +73,13 @@ sys_sethostname(uint64_t name_uptr, uint64_t len)
     if (len > HOSTNAME_MAX)
         return SYS_ERR(EINVAL);
 
-    if (len > 0 && !user_ptr_valid(name_uptr, len))
+    if (len > 0 && !user_ptr_readable(name_uptr, len))
         return SYS_ERR(EFAULT);
 
-    char buf[HOSTNAME_MAX + 1];
-    if (len > 0)
-        copy_from_user(buf, (const void *)(uintptr_t)name_uptr, len);
+    char buf[HOSTNAME_MAX + 1] = {0};
+    if (len > 0 &&
+        copy_from_user(buf, (const void *)(uintptr_t)name_uptr, len) != 0)
+        return SYS_ERR(EFAULT);
     buf[len] = '\0';
 
     WITH_LOCKED(&s_host, h) {

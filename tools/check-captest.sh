@@ -95,6 +95,13 @@ awk -v name="$name" '
         need["login scope adoption, escalation and isolation"] = 1
         need["hostile-syscall battery (kernel survived)"] = 1
         need["per-parent fork cap (bounded fill + recovery)"] = 1
+        need["fchown ownership validation"] = 1
+        need["mprotect rejects unknown protection bits"] = 1
+        need["syscall user buffer permissions"] = 1
+        need["mremap shrink releases tail"] = 1
+        need["sigaltstack validates whole range"] = 1
+        need["per-parent spawn cap (bounded fill + recovery)"] = 1
+        need["openat paths and pts index validation"] = 1
         need["eventfd duplicates deliver value after close"] = 1
         need[arm ? "fp-survives-switch" : "interrupt user DF preserved"] = 1
     }

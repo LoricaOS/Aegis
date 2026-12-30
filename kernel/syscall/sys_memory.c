@@ -1119,6 +1119,8 @@ sys_mremap_impl(uint64_t old_addr, uint64_t old_size, uint64_t new_size,
 
     if (nsz < osz) {                     /* shrink: drop and free the tail */
         uint64_t tail = old_addr + nsz, tlen = osz - nsz;
+        if (tlen / 4096UL > MM_MAX_RANGE_PAGES)
+            return SYS_ERR(EINVAL);
         if (vma_remove(proc, tail, tlen) != 0)
             return SYS_ERR(ENOMEM);      /* table full for the split — untouched */
         for (uint64_t va = tail; va < tail + tlen; va += 4096UL) {
@@ -1173,6 +1175,8 @@ sys_mprotect_impl(uint64_t addr, uint64_t len, uint64_t prot)
 {
     if (addr & 0xFFFUL)
         return SYS_ERR(EINVAL);   /* -EINVAL: not page-aligned */
+    if (prot & ~(uint64_t)(PROT_READ | PROT_WRITE | PROT_EXEC))
+        return SYS_ERR(EINVAL);
 
     uint64_t rlen = (len + 4095UL) & ~4095UL;
     if (rlen / 4096UL > MM_MAX_RANGE_PAGES)

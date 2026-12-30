@@ -77,11 +77,12 @@ sys_cap_query(uint64_t pid_arg, uint64_t buf_uptr, uint64_t buflen)
         __builtin_memcpy(snapshot, caller->caps, sizeof(snapshot));
         spin_unlock_irqrestore(&sched_lock, fl);
     } else {
-        if (cap_check(caller->caps, CAP_TABLE_SIZE,
-                      CAP_KIND_CAP_QUERY, CAP_RIGHTS_READ) != 0)
-            return SYS_ERR(ENOCAP);
-
         irqflags_t fl = spin_lock_irqsave(&sched_lock);
+        if (cap_check(caller->caps, CAP_TABLE_SIZE,
+                      CAP_KIND_CAP_QUERY, CAP_RIGHTS_READ) != 0) {
+            spin_unlock_irqrestore(&sched_lock, fl);
+            return SYS_ERR(ENOCAP);
+        }
         aegis_process_t *target = proc_find_by_pid_locked((uint32_t)pid_arg);
         if (!target) {
             spin_unlock_irqrestore(&sched_lock, fl);

@@ -16,6 +16,10 @@ typedef struct { char cwd[256]; } aegis_process_t;
 static aegis_process_t caller = {"/home/river"};
 #define current_proc() (&caller)
 int uaccess_range_mapped(uint64_t p, uint64_t len) { return p && len; }
+int uaccess_range_accessible(uint64_t p, uint64_t len, uint32_t prot) {
+    assert(prot == 1);
+    return uaccess_range_mapped(p, len);
+}
 static int copy_from_user(void *to, const void *from, size_t len) {
     memcpy(to, from, len);
     return 0;
