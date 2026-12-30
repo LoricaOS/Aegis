@@ -8,6 +8,7 @@
 #include "../mm/uaccess_user.h"   /* COPY_FROM_USER / COPY_TO_USER (+ _checked) */
 #include "../limits.h"
 #include "../include/aegis_errno.h"
+#include "../include/login_scope.h"
 #include "../fs/vfs.h"       /* k_stat_t (emit_stat below) */
 #include <stdint.h>
 #include <stddef.h>
@@ -64,12 +65,6 @@ typedef struct {
     uint8_t  d_type;
     char     d_name[1];  /* flexible — actual size determined by d_reclen */
 } __attribute__((packed)) linux_dirent64_t;
-
-/* Canonical values live in limits.h (AEGIS_USER_STACK_*); these are the
- * exec/spawn-path aliases. Single-sourced — see proc.c for the init-path ones. */
-#define USER_STACK_TOP_EXEC   AEGIS_USER_STACK_TOP
-#define USER_STACK_NPAGES     AEGIS_USER_STACK_PAGES
-#define USER_STACK_BASE_EXEC  AEGIS_USER_STACK_BASE
 
 /* execve_argbuf_t — argv+envp working storage allocated from kva.
  *
@@ -142,6 +137,8 @@ uint64_t sys_brk(uint64_t a1);
 uint64_t sys_mmap(uint64_t a1, uint64_t a2, uint64_t a3,
                   uint64_t a4, uint64_t a5, uint64_t a6);
 uint64_t sys_munmap(uint64_t a1, uint64_t a2);
+uint64_t sys_madvise(uint64_t addr, uint64_t len, uint64_t advice);
+uint64_t sys_munlock(uint64_t addr, uint64_t len);
 uint64_t sys_mprotect(uint64_t a1, uint64_t a2, uint64_t a3);
 
 /* ── sys_process.c ──────────────────────────────────────────────────────── */
@@ -151,6 +148,7 @@ uint64_t sys_clone(syscall_frame_t *frame, uint64_t flags, uint64_t child_stack,
                    uint64_t ptid, uint64_t ctid, uint64_t tls,
                    uint64_t u_rdi, uint64_t u_rsi, uint64_t u_rdx);
 uint64_t sys_fork(syscall_frame_t *frame, uint64_t u_rdi, uint64_t u_rsi, uint64_t u_rdx);
+uint64_t sys_login_scope(syscall_frame_t *frame, uint64_t op, uint64_t generation);
 uint64_t sys_vfork(syscall_frame_t *frame, uint64_t u_rdi, uint64_t u_rsi, uint64_t u_rdx);
 uint64_t sys_waitpid(uint64_t a1, uint64_t a2, uint64_t a3);
 
@@ -164,7 +162,6 @@ uint64_t sys_getpid(void);
 uint64_t sys_gettid(void);
 uint64_t sys_getppid(void);
 uint64_t sys_set_tid_address(uint64_t a1);
-uint64_t sys_set_robust_list(uint64_t a1, uint64_t a2);
 uint64_t sys_arch_prctl(uint64_t a1, uint64_t a2);
 uint64_t sys_setuid(uint64_t uid_arg);
 uint64_t sys_setgid(uint64_t gid_arg);
@@ -221,6 +218,7 @@ uint64_t sys_dup2(uint64_t a1, uint64_t a2);
 uint64_t sys_dup3(uint64_t oldfd, uint64_t newfd, uint64_t flags);
 uint64_t sys_getrusage(uint64_t who, uint64_t ubuf);
 uint64_t sys_sync(void);
+uint64_t sys_fsync(uint64_t fd);
 uint64_t sys_mount(uint64_t source, uint64_t target, uint64_t fstype,
                    uint64_t mountflags, uint64_t data);
 uint64_t sys_umount(uint64_t target, uint64_t flags);
@@ -237,6 +235,8 @@ uint64_t sys_clock_nanosleep(uint64_t clk_id, uint64_t flags, uint64_t req_uptr,
 uint64_t sys_sched_yield(void);
 uint64_t sys_tgkill(uint64_t a1, uint64_t a2, uint64_t a3);
 uint64_t sys_clock_gettime(uint64_t clk_id, uint64_t timespec_uptr);
+uint64_t sys_gettimeofday(uint64_t tv_uptr, uint64_t tz_uptr);
+uint64_t sys_time(uint64_t seconds_uptr);
 uint64_t sys_clock_settime(uint64_t clk_id, uint64_t timespec_uptr);
 
 /* ── sys_dir.c ─────────────────────────────────────────────────────────── */
@@ -321,11 +321,30 @@ uint64_t sys_getrandom(uint64_t buf, uint64_t buflen, uint64_t flags);
 
 /* ── sys_disk.c ────────────────────────────────────────────────────────── */
 uint64_t sys_blkdev_list(uint64_t arg1, uint64_t arg2);
+uint64_t sys_media(uint64_t op, uint64_t ptr, uint64_t value);
 uint64_t sys_blkdev_io(uint64_t arg1, uint64_t arg2, uint64_t arg3,
                         uint64_t arg4, uint64_t arg5);
 uint64_t sys_gpt_rescan(uint64_t arg1);
 uint64_t sys_fb_map(uint64_t arg1);
 uint64_t sys_fb_flush(void);
+uint64_t sys_fb_cursor(uint64_t op, uint64_t x, uint64_t y, uint64_t image);
+uint64_t sys_fb_present(uint64_t rects, uint64_t count);
+#ifdef CONFIG_NVIDIA_INFERENCE
+uint64_t sys_projection(uint64_t input, uint64_t weights, uint64_t output,
+                        uint64_t n, uint64_t k, uint64_t descriptor, int resident);
+uint64_t sys_gpu_expert_chain(uint64_t activations, uint64_t handles, uint64_t dst,
+                              uint64_t count, uint64_t tokens, uint64_t token_index);
+uint64_t sys_gpu_dot_group(uint64_t activations, uint64_t handles, uint64_t dst,
+                           uint64_t n, uint64_t k, uint64_t count);
+uint64_t sys_gpu_attention(uint64_t lhs, uint64_t rhs, uint64_t dst,
+                           uint64_t m, uint64_t n, uint64_t descriptor);
+uint64_t sys_gpu_step(uint64_t input, uint64_t rotation, uint64_t logits,
+                      uint64_t layout, uint64_t position, uint64_t sequence);
+uint64_t sys_gpu_select(uint64_t input, uint64_t rotation, uint64_t winner,
+                        uint64_t layout, uint64_t position, uint64_t sequence);
+uint64_t sys_gpu_prefill(uint64_t input, uint64_t rotation, uint64_t rows,
+                         uint64_t layout, uint64_t position, uint64_t sequence);
+#endif
 uint64_t sys_install_commit(void);
 uint64_t sys_admin_session(uint64_t on);
 uint64_t sys_admin_self(void);

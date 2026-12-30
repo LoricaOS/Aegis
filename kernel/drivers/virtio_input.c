@@ -3,10 +3,10 @@
  * QEMU exposes each input device (virtio-keyboard, virtio-mouse/tablet) as a
  * separate virtio-input PCI device. We claim every one we find and route its
  * event stream by type/code, so a single poll loop drives both:
- *   - EV_KEY, code < 128  → keyboard keycode → kbd_usb_inject (like PS/2/USB)
+ *   - EV_KEY, code < 256  → keyboard keycode → kbd_usb_inject (like PS/2/USB)
  *   - EV_KEY, BTN_LEFT/RIGHT/MIDDLE (0x110..0x112) → mouse button level
  *   - EV_REL REL_X/REL_Y/REL_WHEEL → accumulate pointer delta / wheel
- *   - EV_SYN → flush the accumulated pointer event into the /dev/mouse ring
+ *   - EV_SYN SYN_REPORT → flush this device's pointer event to /dev/mouse
  * This is the arm64 desktop's input path (virt has no PS/2; framebuffer is from
  * the bootloader). Also works on x86 QEMU.
  *
@@ -17,6 +17,7 @@
  * References: VIRTIO v1.0 §5.8 Input Device; Linux evdev event codes.
  */
 #include "virtio.h"
+#include "kbd_layout.h"
 #include "arch.h"
 #include "printk.h"
 #include <stdint.h>
@@ -29,6 +30,7 @@
 #define EV_REL  0x02u
 #define EV_ABS  0x03u
 
+#define SYN_REPORT 0x00u
 #define REL_X      0x00u
 #define REL_Y      0x01u
 #define REL_WHEEL  0x08u
@@ -54,6 +56,11 @@ typedef struct {
     virtq_t      eventq, statusq;
     uint64_t     ev_pa[VINPUT_SLOTS];
     uintptr_t    ev_va[VINPUT_SLOTS];
+    kbd_state_t  keyboard;
+    /* Other queues can report while this device's frame spans polls. */
+    uint8_t      buttons;          /* held across frames */
+    uint8_t      pointer_dirty;
+    int32_t      dx, dy, wheel;
     int          active;
 } vinput_dev_t;
 
@@ -61,57 +68,37 @@ static vinput_dev_t s_in[MAX_VINPUT];
 static int          s_nin;
 static int          s_logged_first;
 
-/* Accumulated pointer state, flushed to /dev/mouse on EV_SYN. Global because
- * only the mouse device emits EV_REL/BTN; the keyboard's EV_SYN sees no pending
- * motion and is a no-op. Buttons are a level (persist across flushes). */
-static uint8_t  s_buttons;
-static int32_t  s_dx, s_dy, s_wheel;
-static int      s_pointer_dirty;
-
-/* US-layout evdev keycode → unshifted ASCII. */
-static const char s_evdev_ascii[128] = {
-    [2]='1',[3]='2',[4]='3',[5]='4',[6]='5',[7]='6',[8]='7',[9]='8',[10]='9',[11]='0',
-    [12]='-',[13]='=',[14]='\b',[15]='\t',
-    [16]='q',[17]='w',[18]='e',[19]='r',[20]='t',[21]='y',[22]='u',[23]='i',[24]='o',[25]='p',
-    [26]='[',[27]=']',[28]='\n',
-    [30]='a',[31]='s',[32]='d',[33]='f',[34]='g',[35]='h',[36]='j',[37]='k',[38]='l',
-    [39]=';',[40]='\'',[41]='`',[43]='\\',
-    [44]='z',[45]='x',[46]='c',[47]='v',[48]='b',[49]='n',[50]='m',
-    [51]=',',[52]='.',[53]='/',[57]=' ',
-};
-
 static void
-vinput_handle(const virtio_input_event_t *e)
+vinput_handle(vinput_dev_t *v, const virtio_input_event_t *e)
 {
     switch (e->type) {
     case EV_KEY:
-        if (e->code < 128u) {                     /* keyboard keycode */
-            if (e->value == 1u) {                 /* press only */
-                char c = s_evdev_ascii[e->code];
-                if (c)
-                    kbd_usb_inject((uint8_t)c);
-            }
+        if (e->code < 256u) {                     /* keyboard or media key */
+            if (e->value <= 2u)  /* release, press, autorepeat */
+                kbd_key_event(&v->keyboard, e->code, e->value != 0, kbd_usb_inject);
         } else {                                  /* mouse button (level) */
             uint8_t bit = e->code == BTN_LEFT   ? 0x1u :
                           e->code == BTN_RIGHT  ? 0x2u :
                           e->code == BTN_MIDDLE ? 0x4u : 0u;
             if (bit) {
-                if (e->value) s_buttons |= bit; else s_buttons &= (uint8_t)~bit;
-                s_pointer_dirty = 1;
+                if (e->value) v->buttons |= bit; else v->buttons &= (uint8_t)~bit;
+                v->pointer_dirty = 1;
             }
         }
         break;
     case EV_REL:
-        if (e->code == REL_X)          { s_dx    += (int32_t)e->value; s_pointer_dirty = 1; }
-        else if (e->code == REL_Y)     { s_dy    += (int32_t)e->value; s_pointer_dirty = 1; }
-        else if (e->code == REL_WHEEL) { s_wheel += (int32_t)e->value; s_pointer_dirty = 1; }
+        if (e->code == REL_X)          v->dx    += (int32_t)e->value;
+        else if (e->code == REL_Y)     v->dy    += (int32_t)e->value;
+        else if (e->code == REL_WHEEL) v->wheel += (int32_t)e->value;
+        else break;
+        v->pointer_dirty = 1;
         break;
     case EV_SYN:
-        if (s_pointer_dirty) {
-            mouse_inject_scroll(s_buttons, (int16_t)s_dx, (int16_t)s_dy,
-                                (int16_t)s_wheel);
-            s_dx = s_dy = s_wheel = 0;
-            s_pointer_dirty = 0;
+        if (e->code == SYN_REPORT && v->pointer_dirty) {
+            mouse_inject_scroll(v->buttons, (int16_t)v->dx, (int16_t)v->dy,
+                                (int16_t)v->wheel);
+            v->dx = v->dy = v->wheel = 0;
+            v->pointer_dirty = 0;
         }
         break;
     default:
@@ -138,7 +125,7 @@ virtio_input_poll(void)
                            n, e->type, e->code, e->value);
                     s_logged_first = 1;
                 }
-                vinput_handle(e);
+                vinput_handle(v, e);
             }
             if (id < VINPUT_SLOTS)
                 virtq_publish_single(&v->eventq, id, v->ev_pa[id],

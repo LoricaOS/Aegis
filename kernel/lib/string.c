@@ -59,9 +59,7 @@ kmemcmp(const void *a, const void *b, size_t n)
 
 /*
  * Standard C mem* symbols. GCC emits calls to these for struct assignments,
- * array initializers, and the like even in a freestanding kernel. They used to
- * be supplied by the Rust cap crate's bundled compiler_builtins (libcap.a); now
- * that the cap core is plain C (kernel/cap/cap.c), the kernel must provide them.
+ * array initializers, and the like even in a freestanding kernel.
  * They delegate to the kmem* bodies above, which -O2 keeps as real loops rather
  * than rewriting into a self-call. memmove carries the no-pattern attribute so
  * its own byte loops are never turned back into a memmove/memcpy call.

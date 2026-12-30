@@ -1,0 +1,157 @@
+// GB205 Tensor Core C[M,N] = A[M,K] x B[K,N]. Contiguous row-major
+// FP16 inputs, FP32 result. Launch ceil(N/16) * ceil(M/32) blocks.
+// Each of the four warps owns one 16x8 quadrant of the 32x16 tile.
+.version 8.7
+.target sm_120
+.address_size 64
+
+.visible .entry aegis_tensor(
+    .param .u64 lhs,
+    .param .u64 rhs,
+    .param .u64 dst,
+    .param .u32 m,
+    .param .u32 n,
+    .param .u32 k
+)
+.reqntid 128, 1, 1
+{
+    .reg .u64 %a, %b, %c, %pa, %qa, %pb, %qb, %offset;
+    .reg .u32 %m, %n, %k, %thread, %id, %across, %y, %x, %group, %pair;
+    .reg .u32 %r, %r8, %bc, %cc, %cc1, %tile, %t, %tmp;
+    .reg .pred %row0, %row8, %column, %good, %more;
+    .reg .b16 %a<8>, %b<4>;
+    .reg .b32 %ax<4>, %bx<2>;
+    .reg .f32 %d<4>;
+
+    ld.param.u64 %a, [lhs];
+    ld.param.u64 %b, [rhs];
+    ld.param.u64 %c, [dst];
+    ld.param.u32 %m, [m];
+    ld.param.u32 %n, [n];
+    ld.param.u32 %k, [k];
+    mov.u32 %id, %ctaid.x;
+    mov.u32 %thread, %tid.x;
+
+    // Map the block to a tile and its warp to an origin in that tile.
+    add.u32 %across, %n, 15;
+    shr.u32 %across, %across, 4;
+    div.u32 %y, %id, %across;
+    mul.lo.u32 %tmp, %y, %across;
+    sub.u32 %x, %id, %tmp;
+    shr.u32 %tmp, %thread, 6;
+    mad.lo.u32 %y, %y, 2, %tmp;
+    shl.b32 %y, %y, 4;
+    and.b32 %tmp, %thread, 32;
+    shr.u32 %tmp, %tmp, 2;
+    mad.lo.u32 %x, %x, 16, %tmp;
+
+    // PTX m16n8k16 fragments. A lane reads two rows of A, one column
+    // of B, and writes a pair of adjacent columns for each of its rows.
+    shr.u32 %group, %thread, 2;
+    and.b32 %group, %group, 7;
+    and.b32 %pair, %thread, 3;
+    shl.b32 %pair, %pair, 1;
+    add.u32 %r, %y, %group;
+    add.u32 %r8, %r, 8;
+    add.u32 %bc, %x, %group;
+    add.u32 %cc, %x, %pair;
+    add.u32 %cc1, %cc, 1;
+    setp.lt.u32 %row0, %r, %m;
+    setp.lt.u32 %row8, %r8, %m;
+    setp.lt.u32 %column, %bc, %n;
+
+    mov.f32 %d0, 0f00000000;
+    mov.f32 %d1, 0f00000000;
+    mov.f32 %d2, 0f00000000;
+    mov.f32 %d3, 0f00000000;
+    mov.u32 %tile, 0;
+    // All lanes execute every MMA. Mask individual halfword loads so
+    // odd strides and odd tails never require a padded or aligned pair.
+dot:
+    add.u32 %t, %tile, %pair;
+    mad.lo.u32 %tmp, %r, %k, %t;
+    mul.wide.u32 %offset, %tmp, 2;
+    add.u64 %pa, %a, %offset;
+    mul.wide.u32 %offset, %k, 16;
+    add.u64 %qa, %pa, %offset;
+
+    mad.lo.u32 %tmp, %t, %n, %bc;
+    mul.wide.u32 %offset, %tmp, 2;
+    add.u64 %pb, %b, %offset;
+    mul.wide.u32 %offset, %n, 2;
+    add.u64 %qb, %pb, %offset;
+
+    mov.b16 %a0, 0;
+    mov.b16 %a2, 0;
+    mov.b16 %b0, 0;
+    setp.lt.and.u32 %good, %t, %k, %row0;
+    @%good ld.global.b16 %a0, [%pa];
+    setp.lt.and.u32 %good, %t, %k, %row8;
+    @%good ld.global.b16 %a2, [%qa];
+    setp.lt.and.u32 %good, %t, %k, %column;
+    @%good ld.global.b16 %b0, [%pb];
+
+    add.u32 %t, %t, 1;
+    mov.b16 %a1, 0;
+    mov.b16 %a3, 0;
+    mov.b16 %b1, 0;
+    setp.lt.and.u32 %good, %t, %k, %row0;
+    @%good ld.global.b16 %a1, [%pa+2];
+    setp.lt.and.u32 %good, %t, %k, %row8;
+    @%good ld.global.b16 %a3, [%qa+2];
+    setp.lt.and.u32 %good, %t, %k, %column;
+    @%good ld.global.b16 %b1, [%qb];
+
+    add.u32 %t, %t, 7;
+    mul.wide.u32 %offset, %n, 16;
+    add.u64 %pb, %pb, %offset;
+    add.u64 %qb, %qb, %offset;
+    mov.b16 %a4, 0;
+    mov.b16 %a6, 0;
+    mov.b16 %b2, 0;
+    setp.lt.and.u32 %good, %t, %k, %row0;
+    @%good ld.global.b16 %a4, [%pa+16];
+    setp.lt.and.u32 %good, %t, %k, %row8;
+    @%good ld.global.b16 %a6, [%qa+16];
+    setp.lt.and.u32 %good, %t, %k, %column;
+    @%good ld.global.b16 %b2, [%pb];
+
+    add.u32 %t, %t, 1;
+    mov.b16 %a5, 0;
+    mov.b16 %a7, 0;
+    mov.b16 %b3, 0;
+    setp.lt.and.u32 %good, %t, %k, %row0;
+    @%good ld.global.b16 %a5, [%pa+18];
+    setp.lt.and.u32 %good, %t, %k, %row8;
+    @%good ld.global.b16 %a7, [%qa+18];
+    setp.lt.and.u32 %good, %t, %k, %column;
+    @%good ld.global.b16 %b3, [%qb];
+
+    mov.b32 %ax0, {%a0, %a1};
+    mov.b32 %ax1, {%a2, %a3};
+    mov.b32 %ax2, {%a4, %a5};
+    mov.b32 %ax3, {%a6, %a7};
+    mov.b32 %bx0, {%b0, %b1};
+    mov.b32 %bx1, {%b2, %b3};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%d0, %d1, %d2, %d3}, {%ax0, %ax1, %ax2, %ax3},
+        {%bx0, %bx1}, {%d0, %d1, %d2, %d3};
+    add.u32 %tile, %tile, 16;
+    setp.lt.u32 %more, %tile, %k;
+    @%more bra dot;
+
+    mad.lo.u32 %tmp, %r, %n, %cc;
+    mul.wide.u32 %offset, %tmp, 4;
+    add.u64 %pa, %c, %offset;
+    mul.wide.u32 %offset, %n, 32;
+    add.u64 %qa, %pa, %offset;
+    setp.lt.and.u32 %good, %cc, %n, %row0;
+    @%good st.global.f32 [%pa], %d0;
+    setp.lt.and.u32 %good, %cc1, %n, %row0;
+    @%good st.global.f32 [%pa+4], %d1;
+    setp.lt.and.u32 %good, %cc, %n, %row8;
+    @%good st.global.f32 [%qa], %d2;
+    setp.lt.and.u32 %good, %cc1, %n, %row8;
+    @%good st.global.f32 [%qa+4], %d3;
+    ret;
+}

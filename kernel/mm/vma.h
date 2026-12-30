@@ -17,6 +17,8 @@
 #define VMA_SHARED       8   /* MAP_SHARED mapping — phys pages owned by memfd */
 #define VMA_FILE         9   /* demand-paged MAP_PRIVATE file mapping (ext2) */
 #define VMA_SHARED_RO   10   /* MAP_SHARED from a read-only fd: no write upgrade */
+#define VMA_SHARED_ANON 11   /* eager, refcounted shared pages; no backing fd */
+#define VMA_FILE_COPY   12   /* eager private file copy, no fault-time backing */
 
 typedef struct {
     uint64_t base;
@@ -59,6 +61,11 @@ int vma_init(struct aegis_process *proc);
 vma_entry_t *vma_find(struct aegis_process *proc, uint64_t va);
 int vma_find_copy(struct aegis_process *proc, uint64_t va, vma_entry_t *out);
 
+/* Smallest page-aligned hole for len in [low, high). The caller holds
+ * vma_op_lock and still checks PTEs before reserving the candidate. */
+int vma_best_gap(struct aegis_process *proc, uint64_t low, uint64_t high,
+                 uint64_t len, uint64_t *base);
+
 /* vma_range_covered — 1 if [addr, addr+len) is fully spanned by VMAs (no hole).
  * Cheap (O(VMAs spanned) binary searches) — the uaccess fast path uses it to
  * validate a user buffer without a per-page windowed PTE walk. */
@@ -69,6 +76,11 @@ int vma_range_covered(struct aegis_process *proc, uint64_t addr, uint64_t len);
  * own table lock; this outer lock is for syscall/fault transactions. */
 irqflags_t vma_op_lock(struct aegis_process *proc);
 void vma_op_unlock(struct aegis_process *proc, irqflags_t flags);
+
+/* Per-address-space heap limit. Access under vma_op_lock, or when
+ * initializing an image that is not yet shared. */
+uint64_t vma_brk(struct aegis_process *proc);
+void vma_set_brk(struct aegis_process *proc, uint64_t limit);
 
 /* vma_insert — add a VMA entry sorted by base address.
  * Merges with adjacent entries if same prot+type.

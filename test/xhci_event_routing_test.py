@@ -1,22 +1,17 @@
 #!/usr/bin/env python3
 """Run the real xHCI ring readers with interleaved storage and ASIX completions."""
 from pathlib import Path
-import re
 import subprocess
 import tempfile
+
+from c_source import function
 
 root = Path(__file__).resolve().parents[1]
 source = (root / 'kernel/drivers/xhci.c').read_text()
 
 
 def functions(*names):
-    bodies = []
-    for name in names:
-        start = re.search(r'\n(?:static )?(?:inline )?\w+[ \n]' + name + r'\([^)]*\)\n\{', source)
-        assert start, name
-        end = source.index('\n}', start.end()) + 2
-        bodies.append(source[start.start():end])
-    return '\n'.join(bodies)
+    return ''.join(function(source, name) for name in names)
 
 
 def declarations(start, stop):
@@ -56,19 +51,26 @@ static void spin_unlock_irqrestore(spinlock_t *lock, irqflags_t old) {
     arch_irq_restore(old);
 }
 static void arch_wmb(void) {}
-static void xhci_relax(void) {}
+static unsigned polls, spins;
+static void xhci_relax(void) { assert(++spins < 8); }
 static uint64_t xhci_ticks_per_ms(void) { return 1; }
 static uint64_t s_cycles_per_ms = 1;
-static uint8_t s_last_cmd_cc, s_last_ctrl_cc;
+static volatile uint32_t s_poll_inflight;
+void tlb_poll_incoming(void) {
+    /* The other CPU owns the ring. Its hotplug shootdown arrives only
+     * after we start waiting, and it needs our ack before unlocking. */
+    assert(irq_disabled && s_poll_inflight);
+    if (++polls == 2) s_poll_inflight = 0;
+}
 volatile int g_in_isr_poll;
 '''
-harness += declarations('#define XHCI_MAX_SLOTS', '/* Extended capability IDs')
-harness += declarations('#define XHCI_MAX_PORTS', '/* Input Context entry size')
-harness += declarations('#define XHCI_OP_USBCMD_OFF', '/* ---')
-harness += declarations('#ifndef XHCI_MAX_HC', '/* ---')
-harness += declarations('typedef struct {\n    int      present;', '/* netdev RX-in-ISR')
-harness += declarations('typedef struct {\n    int       present,', '/* One synchronous bulk')
-harness += declarations('#define XHCI_PORTSC_RW1C_MASK', '/* Compute a "clean"')
+harness += declarations('#define XHCI_MAX_SLOTS', 'static volatile uint32_t s_poll_inflight')
+harness += declarations('#ifndef XHCI_MAX_HC', function(source, 'op_read32'))
+for device, stop in [('usb_eth_dev_t', 'extern volatile int g_in_isr_poll'),
+                     ('usb_msc_dev_t', '_Static_assert(XHCI_MSC_MAX')]:
+    start = source.rindex('typedef struct {', 0, source.index('} ' + device + ';'))
+    harness += source[start:source.index(stop, start)]
+harness += declarations('#define XHCI_PORTSC_RW1C_MASK', '\n') + '\n'
 harness += r'''
 static unsigned deliveries, link_resets;
 static int overlap_poll;
@@ -79,14 +81,18 @@ static uint64_t xhci_rdtsc(void) {
         overlap_poll = 0;
         xhci_poll();
         usb_eth_poll(&s_eth.nd);
-        assert(s_cur == s_msc.hc && deliveries == 0 && link_resets == 0);
+        assert(s_cur == s_msc[0].hc && deliveries == 0 && link_resets == 0);
     }
     return ++ticks;
 }
-static uint32_t op_read32(uint32_t offset) { (void)offset; return 0; }
+static uint32_t op_read32(uint32_t offset) { (void)offset; return XHCI_PORTSC_CCS; }
+static void op_write32(uint32_t offset, uint32_t val) { (void)offset; (void)val; }
 static void enumerate_port(uint32_t port) { (void)port; assert(0); }
-static void issue_disable_slot(uint8_t slot) { (void)slot; assert(0); }
-static void free_slot_pages(uint8_t slot) { (void)slot; assert(0); }
+int blkdev_online(blkdev_t *d) { (void)d; return 1; }
+void blkdev_disconnect(blkdev_t *d) { (void)d; }
+int blkdev_retire(blkdev_t *d) { (void)d; return 0; }
+static void remove_slot(uint8_t slot) { (void)slot; }
+static void msc_retire_disconnected(void) { }
 static void ax88179_link_reset(uint8_t slot, uint16_t flags) {
     assert(slot == s_eth.slot_id && flags == 0xA000);
     assert(s_cur == s_eth.hc);
@@ -107,11 +113,10 @@ void netdev_rx_deliver(netdev_t *dev, const void *frame, uint16_t len) {
 }
 '''
 harness += functions(
-    'update_erdp', 'le32', 'xhci_eth_record_completion', 'xhci_pop_event',
-    'poll_cmd_completion', 'issue_control_transfer', 'xhci_eth_submit_rx',
-    'xhci_eth_submit_int', 'xhci_eth_rx_complete', 'xhci_eth_drain_completions',
-    'usb_eth_send', 'usb_eth_poll', 'msc_bulk_one', 'msc_bbb', 'msc_rw',
-    'portsc_rmw_mask', 'xhci_poll',
+    'update_erdp', 'le32', 'xhci_eth_submit_rx', 'xhci_eth_submit_int',
+    'xhci_eth_rx_complete', 'dispatch_transfer', 'next_event',
+    'usb_eth_send', 'usb_eth_poll', 'msc_bulk_one', 'msc_bbb', 'msc_connected',
+    'msc_request', 'portsc_rmw_mask', 'poll_ports', 'xhci_poll',
 )
 harness += r'''
 #define ETH_SLOT 1u
@@ -135,21 +140,29 @@ int main(void) {
     static uint32_t mmio[2][32];
     static xhci_trb_t events[2][XHCI_EVT_RING_SIZE];
     static xhci_trb_t eth_rx_ring[64], eth_tx_ring[64], eth_int_ring[64];
-    static xhci_trb_t msc_in_ring[64], msc_out_ring[64], ctrl_ring[64];
-    static uint8_t tx[64], control[64], data[512] = { 0x42 };
-    static uint8_t rx[28] = { [18] = 16, [20] = 1, [22] = 16 };
+    static xhci_trb_t msc_in_ring[64], msc_out_ring[64];
+    static uint8_t tx[64], data[512] = { 0x42 };
+    /* One 14-byte Ethernet frame URB (AX88179 bulk-IN layout): 2-byte IPE
+     * front pad, 14-byte frame, pad to 16, one meta entry, rx_hdr last. */
+    static uint8_t rx[28];
     static uint8_t link[8] = { [2] = 1 };
-    static uint8_t cbw[77] = { [64] = 0x55, [65] = 0x53, [66] = 0x42, [67] = 0x53 };
+    static uint8_t cbw[77];
     const uint8_t frame[14] = {0};
     uint8_t block[512];
+
+    rx[2] = 0xAA;                                  /* frame byte 0 (after pad) */
+    rx[16] = 0; rx[17] = 0; rx[18] = 16; rx[19] = 0;   /* meta: pkt_len=16 */
+    rx[20] = 1; rx[21] = 0; rx[22] = 0x10; rx[23] = 0; /* rx_hdr: lo16=cnt=1, hi16=hdr_off=16 */
 
     for (unsigned hc = 0; hc < 2; hc++) {
         s_hc[hc].active = 1;
         s_hc[hc].bar0_va = (uint8_t *)mmio[hc];
         s_hc[hc].dboff = 64;
+        s_hc[hc].rtsoff = 0x20u;   /* update_erdp writes RTS+0x38 */
         s_hc[hc].evt_ring = events[hc];
         s_hc[hc].evt_ring_phys = 0x1000 * (hc + 1);
         s_hc[hc].evt_cycle = 1;
+        s_hc[hc].max_ports = 4;
     }
     s_hc_count = 2;
     s_hc[0].evt_dequeue = 62;
@@ -163,70 +176,71 @@ int main(void) {
         .out_ring = eth_tx_ring, .out_ring_phys = 0x3000, .tx_buf = tx, .out_cycle = 1,
         .link_up_intr = 1,
     };
-    s_msc = (usb_msc_dev_t){
-        .hc = &s_hc[0], .slot_id = MSC_SLOT, .configured = 1, .block_size = 512,
-        .bulk_in_dci = MSC_IN, .bulk_out_dci = MSC_OUT, .in_cycle = 1, .out_cycle = 1,
+    usb_msc_dev_t *m = &s_msc[0];
+    *m = (usb_msc_dev_t){
+        .hc = &s_hc[0], .slot_id = MSC_SLOT, .port_num = 1, .registered = 1,
+        .bulk_in_dci = MSC_IN, .bulk_out_dci = MSC_OUT,
+        .bulk_in_mps = 512, .bulk_out_mps = 512,
         .in_ring = msc_in_ring, .out_ring = msc_out_ring, .cbw = cbw, .data = data,
+        .in_ring_phys = 0x7000, .out_ring_phys = 0x6000,
+        .data_phys = 0x8000, .cbw_phys = 0x9000,
+        .in_cycle = 1, .out_cycle = 1,
     };
+    __builtin_memcpy(m->blk.name, "umsc0", 6);
+    m->blk.block_count = 8;
+    m->blk.block_size = 512;
+    m->blk.priv = m;
+
+    /* TX submit on the process path. */
     assert(usb_eth_send(&s_eth.nd, frame, sizeof(frame)) == 0);
 
+    /* v2's next_event dispatches EVERY transfer event it consumes to
+     * dispatch_transfer, so a synchronous MSC wait on this controller must
+     * route the interleaved Ethernet completions (RX re-arm, INT re-arm, TX
+     * done) instead of swallowing or misrouting them. Lay the events out on
+     * hc0's ring in consumption order: the two pre-wrap Ethernet events, the
+     * post-wrap Ethernet TX, then the three BOT completions (CBW out, data
+     * in, CSW in) whose params match msc_bulk_one's expected TRB addresses. */
     events[0][62] = transfer(ETH_SLOT, ETH_INT, 1, 0, 1, 0x4000);
     events[0][63] = transfer(ETH_SLOT, ETH_RX, 13, 4, 1, 0x5000);
-    events[0][0] = transfer(ETH_SLOT, ETH_TX, 1, 0, 0, s_eth.out_ring_phys);
-    events[0][1] = transfer(MSC_SLOT, MSC_OUT, 1, 0, 0, 0x6000);
-    events[0][2] = transfer(MSC_SLOT, MSC_IN, 1, 0, 0, 0x7000);
-    events[0][3] = transfer(MSC_SLOT, MSC_IN, 1, 0, 0, 0x7010);
-    events[1][0] = transfer(ETH_SLOT, ETH_RX, 13, 4, 1, 0x8000);
+    events[0][0]  = transfer(ETH_SLOT, ETH_TX, 1, 0, 0, s_eth.out_ring_phys);
+    events[0][1]  = transfer(MSC_SLOT, MSC_OUT, 1, 0, 0, m->out_ring_phys);          /* CBW */
+    events[0][2]  = transfer(MSC_SLOT, MSC_IN, 1, 0, 0, m->in_ring_phys);            /* data */
+    events[0][3]  = transfer(MSC_SLOT, MSC_IN, 1, 0, 0, m->in_ring_phys + 16);       /* CSW */
+    /* CSW must echo the CBW tag and dLSB and carry bCSWStatus=0 (v2's msc_bbb
+     * validates csw[4..7]==cbw[4..7], csw[8..11]==cbw[8..11], csw[12]==0). */
+    cbw[4] = 1; cbw[5] = cbw[6] = cbw[7] = 0;                    /* tag 1 */
+    cbw[64] = 0x55; cbw[65] = 0x53; cbw[66] = 0x42; cbw[67] = 0x53; /* "USBS" */
+    cbw[68] = 1; cbw[69] = cbw[70] = cbw[71] = 0;                /* echoed tag */
+    cbw[72] = cbw[73] = cbw[74] = cbw[75] = 0;                   /* dLSB 0 */
+    cbw[76] = 0;                                                  /* bCSWStatus */
 
     s_cur = &s_hc[1];
-    overlap_poll = 1;
-    assert(msc_rw(0, 1, 0, block) == 0);
-    assert(!irq_disabled && !overlap_poll && s_cur == &s_hc[0]);
+    s_poll_inflight = 1;
+    assert(msc_request(&m->blk, 0, 1, 0, block, 0) == 0);
+    assert(polls == 2 && !s_poll_inflight);
+    assert(!irq_disabled && s_cur == &s_hc[1]);
     assert(memcmp(block, data, sizeof(block)) == 0);
+    /* The synchronous wait consumed exactly the pre-filled run on hc0: the
+     * two pre-wrap Ethernet events, the TX completion, and the three BOT
+     * completions — and nothing on hc1. */
     assert(s_hc[0].evt_dequeue == 4 && s_hc[0].evt_cycle == 0);
-    assert(s_hc[1].evt_dequeue == 0 && mmio[1][16 + MSC_SLOT] == 0);
-    assert(mmio[0][0x38 / 4] == (0x1040 | 8));
+    assert(s_hc[1].evt_dequeue == 0 && s_hc[1].evt_cycle == 1);
     assert(s_eth.tx_done == 1 && !s_eth.tx_inflight);
-    assert(deliveries == 0 && s_eth.in_enq == 0 && s_eth.int_enq == 0);
-
-    xhci_poll();
+    /* RX and INT completions were consumed and routed to dispatch_transfer
+     * during the synchronous storage wait: the frame was delivered inline
+     * (g_in_isr_poll is set there) and both endpoints re-armed. */
     assert(deliveries == 1 && s_eth.in_enq == 1 && s_eth.last_rx_len == 24);
     assert(s_eth.int_enq == 1 && s_eth.int_count == 1 && s_eth.link_up);
     assert(eth_rx_ring[0].status == sizeof(rx) && eth_int_ring[0].status == sizeof(link));
+
+    /* A second poll is a no-op: the ring is drained and nothing re-arms. */
     xhci_poll();
     assert(deliveries == 1 && s_eth.int_count == 1);
 
+    /* First link-up triggers the AX88179 link reset via EP0. */
     usb_eth_poll(&s_eth.nd);
     assert(link_resets == 1);
-    assert(usb_eth_send(&s_eth.nd, frame, sizeof(frame)) == 0);
-    uint64_t late_tx = s_eth.tx_trb_phys;
-    ticks = s_eth.tx_deadline;
-    assert(usb_eth_send(&s_eth.nd, frame, sizeof(frame)) == 0);
-
-    assert(xhci_try_claim());
-    s_cur = &s_hc[0];
-    events[0][4] = transfer(ETH_SLOT, ETH_TX, 1, 0, 0, late_tx);
-    events[0][5] = transfer(ETH_SLOT, ETH_RX, 13, 4, 0, 0x5010);
-    events[0][6] = (xhci_trb_t){
-        .control = (XHCI_TRB_CMD_COMPLETION << 10) | (ETH_SLOT << 24),
-        .status = 1u << 24,
-    };
-    assert(poll_cmd_completion() == ETH_SLOT && s_last_cmd_cc == 1);
-    assert(s_eth.tx_done == 2 && s_eth.tx_inflight);
-    events[0][7] = transfer(ETH_SLOT, ETH_TX, 1, 0, 0, s_eth.tx_trb_phys);
-    events[0][8] = transfer(ETH_SLOT, ETH_INT, 1, 0, 0, 0x4010);
-    events[0][9] = transfer(MSC_SLOT, 1, 1, 0, 0, 0x8010);
-    events[0][10] = transfer(ETH_SLOT, 1, 13, 2, 0, 0x9000);
-    s_hc[0].xfer_ring[ETH_SLOT] = ctrl_ring;
-    s_hc[0].hid_buf[ETH_SLOT] = control;
-    assert(issue_control_transfer(ETH_SLOT, 8ull << 48, 1) == 6);
-    assert(s_last_ctrl_cc == 13 && s_hc[0].evt_dequeue == 11);
-    assert(s_eth.tx_done == 3 && !s_eth.tx_inflight);
-    xhci_release();
-
-    xhci_poll();
-    assert(deliveries == 2 && s_eth.in_enq == 2);
-    assert(s_eth.int_enq == 2 && s_eth.int_count == 2);
     return 0;
 }
 '''

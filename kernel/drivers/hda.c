@@ -1,9 +1,9 @@
 /* hda.c — Intel High Definition Audio (HDA) controller + codec driver
  *
- * Brings up an HDA controller, walks the first audio codec's widget graph to
- * find an output DAC and an output-capable pin, configures the path (format,
- * stream, amp unmute, pin output enable, EAPD), and plays a looping test tone
- * via a stream + Buffer Descriptor List (BDL) DMA.
+ * Walks HDA controllers and codecs in analog-first order, finds a connected
+ * path from a physical pin to its DAC, configures the path (format,
+ * stream, amp unmute, pin output enable, EAPD), and streams /dev/audio writes
+ * via Buffer Descriptor List (BDL) DMA.
  *
  * Codec commands use the Immediate Command Interface (ICOI/ICII/ICIS) — simpler
  * than the CORB/RIRB rings and sufficient for QEMU + many controllers. (Some
@@ -35,6 +35,7 @@
 #define HDA_GCAP     0x00u   /* u16: OSS[15:12] ISS[11:8] */
 #define HDA_GCTL     0x08u   /* u32: CRST bit0 */
 #define HDA_STATESTS 0x0Eu   /* u16: codec presence (SDIN bits) */
+#define HDA_SDIN_MASK 0x7FFFu
 #define HDA_INTCTL   0x20u
 #define HDA_ICOI     0x60u   /* immediate command output */
 #define HDA_ICII     0x64u   /* immediate response input */
@@ -66,6 +67,12 @@
 #define VERB_SET_AMP          (0x3u   << 16)  /* 4-bit;  16-bit payload */
 #define VERB_SET_EAPD         (0x70Cu << 8)
 #define VERB_SET_POWER        (0x705u << 8)
+#define VERB_GET_POWER        (0xF05u << 8)
+#define VERB_GET_CONV_STREAM  (0xF06u << 8)
+#define VERB_GET_PIN_CTL      (0xF07u << 8)
+#define VERB_GET_PIN_SENSE    (0xF09u << 8)
+#define VERB_SET_PIN_SENSE    (0x709u << 8)
+#define VERB_GET_EAPD         (0xF0Cu << 8)
 #define VERB_GET_CFG_DEFAULT  (0xF1Cu << 8)  /* pin default configuration */
 #define VERB_GET_CONN_ENTRY   (0xF02u << 8)  /* connection-list entry at index */
 #define VERB_SET_CONN_SELECT  (0x701u << 8)  /* select connection-list input */
@@ -74,6 +81,7 @@
 #define PARAM_FN_GROUP_TYPE   0x05u
 #define PARAM_AUDIO_WIDGET_CAP 0x09u
 #define PARAM_PIN_CAP         0x0Cu
+#define PARAM_IN_AMP_CAP      0x0Du
 #define PARAM_CONN_LIST_LEN   0x0Eu
 #define PARAM_OUT_AMP_CAP     0x12u
 /* Widget types (AUDIO_WIDGET_CAP >> 20 & 0xF). */
@@ -82,20 +90,32 @@
 #define WIDGET_SELECTOR       0x3u
 #define WIDGET_PIN            0x4u
 /* AUDIO_WIDGET_CAP bits. */
+#define WCAP_IN_AMP           (1u << 1)
 #define WCAP_OUT_AMP          (1u << 2)
+#define WCAP_AMP_OVERRIDE     (1u << 3)
 #define WCAP_CONN_LIST        (1u << 8)
+#define WCAP_DIGITAL          (1u << 9)
+#define WCAP_POWER            (1u << 10)
+#define PIN_CAP_TRIGGER       (1u << 1)
+#define PIN_CAP_PRESENCE      (1u << 2)
+#define PIN_CAP_OUT           (1u << 4)
+#define PIN_CAP_EAPD          (1u << 16)
+#define PIN_SENSE_PRESENT     (1u << 31)
 /* Config-default device type (cfg >> 20 & 0xF) and connectivity (cfg >> 30). */
 #define CFG_DEV_LINE_OUT      0x0u
 #define CFG_DEV_SPEAKER       0x1u
 #define CFG_DEV_HP_OUT        0x2u
 #define CFG_CONN_NONE         0x1u   /* connectivity field: no physical jack */
+#define CFG_CONN_FIXED        0x2u
+#define CFG_NO_PRESENCE       (1u << 8) /* board has no detect circuit */
 
 #define SD_LPIB      0x04u   /* u32: link position in buffer (bytes played) */
 
-#define HDA_POLL_BUDGET   2000000u
-#define MAX_AUDIO_PAGES   64u           /* 256 KB ring (~1.36 s) — streaming, not
-                                         * one-shot, so length is unbounded; small
-                                         * keeps Stop's drain-tail short. */
+/* A 256 KiB ring can lap the producer during a disk-heavy sign-in. Keep
+ * 2.73 s of headroom at 48 kHz, falling back to 256 KiB under pressure.
+ * Preserve the original start threshold for low-latency writers. */
+#define MAX_AUDIO_PAGES   128u
+#define HDA_PREBUFFER     (128u * 1024u)
 #define STREAM_TAG        1u
 
 typedef struct __attribute__((packed)) {
@@ -111,8 +131,21 @@ static uint32_t s_sd_base;             /* first output stream descriptor offset 
 
 /* ── Playback engine state ────────────────────────────────────────────────── */
 static int       s_ready;              /* codec path + DMA buffers ready */
-static uint8_t   s_dac, s_pin;
-static uint32_t  s_nsteps;             /* output amp max gain step */
+/* Probe the two paths once. Once running, the jack worker only switches
+ * pin outputs and gain. Both converters listen to the same DMA stream.
+ * Route changes and gain writes are serialized by s_cmd_lock. */
+typedef struct {
+    uint8_t pin, dac, control, volume_node, unity, can_mute;
+    const char *output;
+} hda_route_t;
+static hda_route_t s_route, s_standby;
+static uint8_t s_jack, s_trigger;
+static int s_percent = 100;
+
+static uint32_t  s_codec_id;
+static const pcie_device_t *s_controller;
+static spinlock_t s_cmd_lock;          /* one immediate command in flight */
+static void hda_delay_us(uint32_t us);
 static hda_bdl_entry_t *s_bdl;         /* BDL (kernel VA), phys-contiguous */
 static uint64_t  s_bdl_pa;
 static volatile uint8_t *s_buf;        /* PCM ring (contiguous VA, DMA-safe) */
@@ -125,11 +158,12 @@ static uint32_t  s_buf_bytes;          /* ring capacity */
  * the play position from LPIB, wakes blocked writers, and stops at end. */
 static spinlock_t s_lock;
 static waitq_t   s_space_wq;
-static uint64_t  s_wpos;               /* total bytes written by the producer */
-static uint64_t  s_ppos;               /* total bytes played (LPIB + wraps) */
-static uint64_t  s_final;              /* total to play; set at close (0 = open) */
+static uint64_t  s_wpos;               /* bytes written since the last drain */
+static uint64_t  s_ppos;               /* bytes played since the last drain */
+static uint64_t  s_played_base;        /* bytes drained earlier in this session */
 static uint32_t  s_last_lpib;          /* previous LPIB (wrap detection) */
-static uint64_t  s_wrap_base;          /* s_ppos = s_wrap_base + LPIB */
+static uint64_t  s_wrap_base;          /* bytes in complete DMA laps */
+static uint32_t  s_silenced;           /* bytes cleared past s_wpos after close */
 static int       s_streaming;          /* DMA running */
 static int       s_closed = 1;         /* 1 = between write sessions */
 static int       s_dead;               /* sink not draining (no working hw) */
@@ -155,94 +189,187 @@ map_dma(uint64_t pa, uint32_t n)
     return (volatile uint8_t *)kva_map_phys_pages(pa, n);
 }
 
+/* Both command and stream transitions run under an IRQ-saving lock. Bound
+ * a stuck register in real time, independent of the CPU's PAUSE latency. */
+static int
+wait_bits(uint32_t reg, uint16_t mask, uint16_t wanted)
+{
+    for (unsigned i = 0; i < 200; ++i) {
+        uint16_t v = m16(reg);
+        if (v == UINT16_MAX) return 0;
+        if ((v & mask) == wanted) return 1;
+        hda_delay_us(10);
+    }
+    return 0;
+}
+
 /* Send one codec verb via the immediate command interface; return the 32-bit
  * response (0xFFFFFFFF on timeout). cmd = (codec<<28)|(node<<20)|verb_payload. */
 static uint32_t
-codec_cmd(uint8_t node, uint32_t verb_payload)
+codec_cmd_locked(uint8_t node, uint32_t verb_payload)
 {
     uint32_t cmd = ((uint32_t)s_codec << 28) | ((uint32_t)node << 20) | verb_payload;
-    uint32_t b = 0;
-    while ((m16(HDA_ICIS) & ICIS_ICB) && ++b < HDA_POLL_BUDGET)
-        arch_pause();
+    if (!wait_bits(HDA_ICIS, ICIS_ICB, 0))
+        return UINT32_MAX;
+    if (m16(HDA_ICIS) & ICIS_IRV)
+        w16(HDA_ICIS, ICIS_IRV);      /* discard any previous late reply */
     w32(HDA_ICOI, cmd);
     w16(HDA_ICIS, ICIS_ICB);          /* set busy → send */
-    b = 0;
-    while (!(m16(HDA_ICIS) & ICIS_IRV) && ++b < HDA_POLL_BUDGET)
-        arch_pause();
-    if (b >= HDA_POLL_BUDGET)
-        return 0xFFFFFFFFu;
+    if (!wait_bits(HDA_ICIS, ICIS_ICB | ICIS_IRV, ICIS_IRV))
+        return UINT32_MAX;
     uint32_t resp = m32(HDA_ICII);
     w16(HDA_ICIS, ICIS_IRV);          /* clear result-valid */
     return resp;
 }
 
+/* A simultaneous /proc/hda read must not consume a volume change's reply. */
+static uint32_t
+codec_cmd(uint8_t node, uint32_t verb_payload)
+{
+    irqflags_t f = spin_lock_irqsave(&s_cmd_lock);
+    uint32_t result = codec_cmd_locked(node, verb_payload);
+    spin_unlock_irqrestore(&s_cmd_lock, f);
+    return result;
+}
+
 static uint32_t get_param(uint8_t node, uint8_t p)
 { return codec_cmd(node, VERB_GET_PARAM | p); }
 
-/* Unmute a node's OUTPUT amp at (near) max gain. */
-static void
-unmute_out(uint8_t node)
+/* An audio function group can still be in D3 after link reset. Wait for
+ * the actual state (bits 7:4), not just the requested state (bits 3:0).
+ * This runs at probe time before the scheduler starts. */
+static int
+power_on(uint8_t node)
 {
-    uint32_t amp = get_param(node, PARAM_OUT_AMP_CAP);
-    uint32_t steps = (amp >> 8) & 0x7Fu;
-    if (steps == 0) steps = 0x2Au;
-    /* set output(0x8000) | left(0x2000) | right(0x1000) | gain. */
-    codec_cmd(node, VERB_SET_AMP | 0xB000u | (steps & 0x7Fu));
+    if (codec_cmd(node, VERB_SET_POWER) == UINT32_MAX)
+        return 0;
+    for (unsigned tries = 0; tries < 1000; tries++) {
+        uint32_t state = codec_cmd(node, VERB_GET_POWER);
+        if (state == UINT32_MAX || (state & 0x100u))
+            return 0;
+        if (!(state & 0xf0u))
+            return 1;
+        hda_delay_us(100);
+    }
+    return 0;
 }
 
-/* Unmute a node's INPUT amp for connection index `idx`. */
-static void
-unmute_in(uint8_t node, uint8_t idx)
+/* Each amp has its own zero-dB step. A speaker pin often has only a
+ * mute switch (zero steps), even if the DAC has dozens of volume steps. */
+static int
+enable_amp(hda_route_t *route, uint8_t node, uint32_t cap, int output, unsigned index)
 {
-    /* set input(0x4000) | left(0x2000) | right(0x1000) | index | gain. */
-    codec_cmd(node, VERB_SET_AMP | 0x7000u | ((uint32_t)idx << 8) | 0x2Au);
+    if (!(cap & (output ? WCAP_OUT_AMP : WCAP_IN_AMP)))
+        return 1;
+    uint8_t source = (cap & WCAP_AMP_OVERRIDE) ? node : s_afg;
+    uint32_t amp = get_param(source, output ? PARAM_OUT_AMP_CAP : PARAM_IN_AMP_CAP);
+    if (amp == UINT32_MAX)
+        return 0;
+    unsigned steps = (amp >> 8) & 0x7f, unity = amp & 0x7f;
+    if (unity > steps) unity = steps;
+    uint32_t channels = output ? 0xb000u : 0x7000u | (index << 8);
+    if (codec_cmd(node, VERB_SET_AMP | channels | unity) == UINT32_MAX)
+        return 0;
+    if (output && (!route->volume_node || (!route->unity && unity))) {
+        route->volume_node = node;
+        route->unity = unity;
+        route->can_mute = amp >> 31;
+    }
+    return 1;
 }
 
-/* Read `node`'s connection list (short-form NIDs) into out[]; returns count. */
+/* Connection indices refer to the expanded list, including range entries.
+ * Each response holds four short entries or two long ones. */
 static int
 conn_list(uint8_t node, uint8_t *out, int max)
 {
     uint32_t cap = get_param(node, PARAM_AUDIO_WIDGET_CAP);
-    if (!(cap & WCAP_CONN_LIST))
+    if (cap == UINT32_MAX || !(cap & WCAP_CONN_LIST))
         return 0;
     uint32_t cl = get_param(node, PARAM_CONN_LIST_LEN);
-    int len = (int)(cl & 0x7Fu), n = 0;
-    for (int i = 0; i < len && n < max; i++) {
-        uint32_t r = codec_cmd(node, VERB_GET_CONN_ENTRY | (uint8_t)i);
-        out[n++] = (uint8_t)(r & 0xFFu);   /* NIDs fit in a byte on these codecs */
+    if (cl == UINT32_MAX)
+        return 0;
+    unsigned bits = (cl & 0x80) ? 16 : 8, range = 1u << (bits - 1);
+    unsigned len = cl & 0x7f, packed = 0;
+    int n = 0;
+    for (unsigned i = 0; i < len && n < max; ++i) {
+        if (i % (32 / bits) == 0) {
+            packed = codec_cmd(node, VERB_GET_CONN_ENTRY | i);
+            if (packed == UINT32_MAX) return 0;
+        }
+        unsigned id = packed & (range - 1);
+        if (!id || id > UINT8_MAX) return 0;
+        if (packed & range) {
+            if (!n || id <= out[n-1]) return 0;
+            for (unsigned k = out[n-1] + 1u; k < id && n < max; ++k)
+                out[n++] = k;
+        }
+        if (n < max) out[n++] = id;
+        packed >>= bits;
     }
     return n;
 }
 
-/* Walk from `node` (a pin/mixer/selector) to an output DAC, selecting the
- * branch and unmuting the amps along the path. Returns the DAC NID or -1. */
+/* A pin is usable only if a real connection leads to a matching DAC.
+ * A mixer uses input amp indices. A selector uses a connection index. */
 static int
-find_dac(uint8_t node, int depth)
+find_dac(hda_route_t *route, uint8_t node, unsigned depth, unsigned digital)
 {
-    uint32_t cap  = get_param(node, PARAM_AUDIO_WIDGET_CAP);
-    uint32_t type = (cap >> 20) & 0xFu;
-    if (type == WIDGET_DAC) {
-        codec_cmd(node, VERB_SET_POWER | 0x00u);
-        unmute_out(node);
-        return node;
-    }
-    if (depth >= 4)
+    uint32_t cap = get_param(node, PARAM_AUDIO_WIDGET_CAP);
+    unsigned type = (cap >> 20) & 0xf;
+    if (cap == UINT32_MAX || depth > 4 ||
+        (type != WIDGET_DAC && type != WIDGET_MIXER && type != WIDGET_SELECTOR &&
+         !(type == WIDGET_PIN && depth == 0)))
         return -1;
+    if ((cap & WCAP_POWER) && !power_on(node))
+        return -1;
+    if (type == WIDGET_DAC)
+        return (cap & WCAP_DIGITAL) == digital ? node : -1;
+
     uint8_t cl[16];
     int n = conn_list(node, cl, 16);
     for (int i = 0; i < n; i++) {
-        int d = find_dac(cl[i], depth + 1);
-        if (d >= 0) {
-            if (n > 1)
-                codec_cmd(node, VERB_SET_CONN_SELECT | (uint8_t)i);
-            if (cap & WCAP_OUT_AMP)
-                unmute_out(node);
-            unmute_in(node, (uint8_t)i);
-            codec_cmd(node, VERB_SET_POWER | 0x00u);
-            return d;
-        }
+        int dac = find_dac(route, cl[i], depth + 1, digital);
+        if (dac < 0)
+            continue;
+        if (type != WIDGET_MIXER && n > 1 &&
+            codec_cmd(node, VERB_SET_CONN_SELECT | (unsigned)i) == UINT32_MAX)
+            continue;
+        if (!enable_amp(route, node, cap, 0, type == WIDGET_MIXER ? (unsigned)i : 0))
+            continue;
+        if (type != WIDGET_PIN && !enable_amp(route, node, cap, 1, 0))
+            continue;
+        return dac;
     }
     return -1;
+}
+
+/* PAUSE latency varies by CPU. Use the calibrated TSC even before timer
+ * interrupts start. As for LAPIC startup, err long if calibration failed. */
+static void
+hda_delay_us(uint32_t us)
+{
+    uint64_t hz = arch_tsc_hz();
+    uint64_t cycles = (hz ? (hz + 999999u) / 1000000u : 10000u) * us;
+    uint64_t start = arch_get_cycles();
+    while (arch_get_cycles() - start < cycles)
+        arch_pause();
+}
+
+static int
+hda_set_crst(uint32_t state)
+{
+    w32(HDA_GCTL, (m32(HDA_GCTL) & ~GCTL_CRST) | state);
+    for (unsigned i = 0; i < 1000; i++) {
+        uint32_t ctl = m32(HDA_GCTL);
+        if (ctl == UINT32_MAX)
+            return 0;
+        if ((ctl & GCTL_CRST) == state)
+            return 1;
+        hda_delay_us(100);
+    }
+    printk("[HDA] reset timeout, requested CRST=%u\n", state);
+    return 0;
 }
 
 /* Bring up an HDA controller: enable PCI memory + bus-master, map BAR0 into
@@ -251,77 +378,190 @@ find_dac(uint8_t node, int depth)
 static uint16_t
 controller_up(const pcie_device_t *d)
 {
+    s_mmio = NULL;
+    if (!d->bar[0] || (d->bar[0] & 0xFFFu))
+        return 0;
+    const unsigned enable = (1u << 1) | (1u << 2);
     uint32_t cmd = pcie_read32(d->bus, d->dev, d->fn, 0x04);
-    pcie_write32(d->bus, d->dev, d->fn, 0x04, cmd | (1u << 1) | (1u << 2));
+    if (cmd == UINT32_MAX)
+        return 0;
+    /* The upper half is PCI status, with write-one-to-clear flags. */
+    pcie_write32(d->bus, d->dev, d->fn, 0x04, (cmd & 0xFFFFu) | enable);
+    cmd = pcie_read32(d->bus, d->dev, d->fn, 0x04);
+    if (cmd == UINT32_MAX || (cmd & enable) != enable)
+        return 0;
 
-    s_mmio = map_mmio(d->bar[0] & ~0xFFFULL, 4);
+    if (d->vendor_id == 0x1022 && d->device_id == 0x15E3) {
+        /* Ryzen's analog HDA uses the AMD southbridge snoop control at
+         * PCI byte 0x42. Both PCM and BDL pages are write-back cached. */
+        const uint32_t mask = 7u << 16, snoop = 2u << 16;
+        uint32_t misc = pcie_read32(d->bus, d->dev, d->fn, 0x40);
+        if (misc == UINT32_MAX)
+            return 0;
+        if ((misc & mask) != snoop) {
+            pcie_write32(d->bus, d->dev, d->fn, 0x40, (misc & ~mask) | snoop);
+            misc = pcie_read32(d->bus, d->dev, d->fn, 0x40);
+            if ((misc & mask) != snoop)
+                printk("[HDA] AMD DMA snoop setting did not latch\n");
+        }
+    }
+
+    s_mmio = map_mmio(d->bar[0], 4);
     if (!s_mmio)
         return 0;
 
-    w32(HDA_GCTL, m32(HDA_GCTL) & ~GCTL_CRST);
-    uint32_t b = 0;
-    while ((m32(HDA_GCTL) & GCTL_CRST) && ++b < HDA_POLL_BUDGET) arch_pause();
-    w32(HDA_GCTL, m32(HDA_GCTL) | GCTL_CRST);
-    b = 0;
-    while (!(m32(HDA_GCTL) & GCTL_CRST) && ++b < HDA_POLL_BUDGET) arch_pause();
-    for (b = 0; b < 200000u; b++) arch_pause();   /* codec presence ~521 µs */
+    if (m32(HDA_GCTL) & GCTL_CRST)
+        w16(HDA_STATESTS, HDA_SDIN_MASK);   /* discard firmware's sticky events */
+    if (!hda_set_crst(0))
+        return 0;
+    hda_delay_us(100);                /* codec PLL settle while reset is asserted */
+    if (!hda_set_crst(GCTL_CRST))
+        return 0;
+    hda_delay_us(1000);               /* allow all 25 frames for SDIN discovery */
 
     uint16_t gcap = m16(HDA_GCAP);
+    if (gcap == UINT16_MAX || !(gcap >> 12))
+        return 0;                     /* no dedicated output stream */
     s_sd_base = 0x80u + ((gcap >> 8) & 0xFu) * 0x20u;
-    return m16(HDA_STATESTS);
+    uint16_t st = m16(HDA_STATESTS);
+    return st == UINT16_MAX ? 0 : st & HDA_SDIN_MASK;
 }
 
-/* Scan the current codec (s_codec) for an output pin matching `want`:
- *   2 = analog speaker, 1 = any analog output (speaker/line-out/HP),
- *   0 = any output (last resort, e.g. HDMI-only). On success sets s_afg and
- * returns the DAC NID via *dac_out and the pin NID via *pin_out, or -1.
- *
- * This is what makes real machines work: AMD Renoir (the ThinkPad X13) has a
- * separate HDMI/DP audio codec (all-digital pins) AND the analog ALC257. Want
- * levels skip the digital codec and find the codec with the actual speaker. */
 static int
-codec_find_out(int want, int *pin_out, int *dac_out)
+configure_pin(hda_route_t *route, uint8_t pin, uint32_t cap, uint32_t pincap, unsigned device)
+{
+    hda_route_t next = { .pin = pin, .control = 0x40 };
+    int dac = find_dac(&next, pin, 0, cap & WCAP_DIGITAL);
+    if (dac < 0)
+        return 0;
+    uint32_t dac_cap = get_param(dac, PARAM_AUDIO_WIDGET_CAP);
+    if (dac_cap == UINT32_MAX ||
+        codec_cmd(dac, VERB_SET_CONV_FMT | 0x0011u) == UINT32_MAX ||
+        codec_cmd(dac, VERB_SET_CONV_STREAM | (STREAM_TAG << 4)) == UINT32_MAX ||
+        (codec_cmd(dac, VERB_GET_CONV_STREAM) & 0xffu) != (STREAM_TAG << 4) ||
+        !enable_amp(&next, dac, dac_cap, 1, 0))
+        return 0;
+
+    if (device == CFG_DEV_HP_OUT && (pincap & (1u << 3)))
+        next.control |= 0x80;               /* headphone drive */
+    if (!enable_amp(&next, pin, cap, 1, 0))
+        return 0;
+    if (pincap & PIN_CAP_EAPD) {
+        /* Enable the external speaker amplifier without changing BTL or
+         * channel swap. A pin with no EAPD capability needs no such verb. */
+        uint32_t old = codec_cmd(pin, VERB_GET_EAPD);
+        if (old == UINT32_MAX ||
+            codec_cmd(pin, VERB_SET_EAPD | (old & 7u) | 2u) == UINT32_MAX)
+            return 0;
+        uint32_t readback = codec_cmd(pin, VERB_GET_EAPD);
+        if (readback == UINT32_MAX || !(readback & 2u))
+            return 0;
+    }
+    /* Leave the alternate output disabled, even if firmware enabled it. */
+    unsigned ctl = route == &s_standby ? 0 : next.control;
+    if (codec_cmd(pin, VERB_SET_PIN_CTL | ctl) == UINT32_MAX)
+        return 0;
+    uint32_t readback = codec_cmd(pin, VERB_GET_PIN_CTL);
+    if (readback == UINT32_MAX || (readback & 0x40u) != (ctl & 0x40u))
+        return 0;
+    next.dac = dac;
+    next.output = (cap & WCAP_DIGITAL) ? "digital" :
+                  device == CFG_DEV_SPEAKER ? "speaker" :
+                  device == CFG_DEV_HP_OUT ? "headphones" : "line";
+    *route = next;
+    return 1;
+}
+
+/* A timed-out response has the presence bit set. Report unknown separately
+ * so a bad read cannot route audio to either device. */
+static int
+jack_sense(uint8_t pin, int trigger)
+{
+    if (trigger && codec_cmd(pin, VERB_SET_PIN_SENSE) == UINT32_MAX)
+        return -1;
+    uint32_t sense = codec_cmd(pin, VERB_GET_PIN_SENSE);
+    return sense == UINT32_MAX ? -1 : !!(sense & PIN_SENSE_PRESENT);
+}
+
+static int
+analog_pin(hda_route_t *route, uint8_t pin, unsigned device)
+{
+    uint32_t cap = get_param(pin, PARAM_AUDIO_WIDGET_CAP);
+    uint32_t pc = get_param(pin, PARAM_PIN_CAP);
+    return cap != UINT32_MAX && pc != UINT32_MAX &&
+           configure_pin(route, pin, cap, pc, device);
+}
+
+/* Renoir can enumerate the GPU's HDMI codec ahead of the analog controller.
+ * Try plugged headphones and speakers first, other analog outputs next,
+ * then digital. A speaker often precedes the jack in the widget list. */
+static int
+codec_find_out(int want)
 {
     uint32_t sub = get_param(0, PARAM_SUBNODE_COUNT);
-    /* Node start+count come from the codec's SUBNODE_COUNT response. Use int
-     * loop bounds: a malicious/broken codec with start+count > 255 would wrap a
-     * uint8_t counter at 256 so the condition never fails → infinite verb loop
-     * (boot hang). */
-    unsigned fgs = (sub >> 16) & 0xFFu, fgc = sub & 0xFFu;
-    for (unsigned fg = fgs; fg < fgs + fgc; fg++) {
-        if ((get_param((int)fg, PARAM_FN_GROUP_TYPE) & 0xFFu) != 1u)
+    unsigned first = (sub >> 16) & 0xff, end = first + (sub & 0xff);
+    if (!first || end > 256) return 0;
+    for (unsigned fg = first; fg < end; fg++) {
+        if ((get_param(fg, PARAM_FN_GROUP_TYPE) & 0xff) != 1 || !power_on(fg))
             continue;
-        uint32_t wsub = get_param((int)fg, PARAM_SUBNODE_COUNT);
-        unsigned ws = (wsub >> 16) & 0xFFu, wc = wsub & 0xFFu;
-        int pin = -1, any_dac = -1;
-        for (unsigned w = ws; w < ws + wc; w++) {
-            uint32_t cap  = get_param(w, PARAM_AUDIO_WIDGET_CAP);
-            uint32_t type = (cap >> 20) & 0xFu;
-            if (type == WIDGET_DAC) { if (any_dac < 0) any_dac = w; continue; }
-            if (type != WIDGET_PIN) continue;
-            if (!(get_param(w, PARAM_PIN_CAP) & (1u << 4)))   /* output-capable? */
+        s_afg = fg;
+        uint32_t widgets = get_param(fg, PARAM_SUBNODE_COUNT);
+        unsigned start = (widgets >> 16) & 0xff, limit = start + (widgets & 0xff);
+        if (!start || limit > 256) continue;
+        uint8_t speakers[256], jack = 0, trigger = 0;
+        unsigned count = 0;
+        for (unsigned w = start; w < limit; w++) {
+            uint32_t cap = get_param(w, PARAM_AUDIO_WIDGET_CAP);
+            if (((cap >> 20) & 0xf) != WIDGET_PIN)
                 continue;
-            int digital = (cap & (1u << 9)) != 0;             /* HDMI/DP pin */
+            uint32_t pc = get_param(w, PARAM_PIN_CAP);
+            if (pc == UINT32_MAX || !(pc & PIN_CAP_OUT))
+                continue;
             uint32_t cfg = codec_cmd(w, VERB_GET_CFG_DEFAULT);
-            uint32_t dev = (cfg >> 20) & 0xFu, conn = (cfg >> 30) & 0x3u;
-            int match = 0;
-            if (want == 2)
-                match = (dev == CFG_DEV_SPEAKER && conn != CFG_CONN_NONE && !digital);
-            else if (want == 1)
-                match = (!digital && (dev == CFG_DEV_SPEAKER ||
-                         dev == CFG_DEV_LINE_OUT || dev == CFG_DEV_HP_OUT));
-            else
-                match = 1;
-            if (match && pin < 0)
-                pin = w;
+            if (cfg == UINT32_MAX || (cfg >> 30) == CFG_CONN_NONE)
+                continue;
+            unsigned dev = (cfg >> 20) & 0xf;
+            if (want == 2 && !(cap & WCAP_DIGITAL)) {
+                if (dev == CFG_DEV_SPEAKER)
+                    speakers[count++] = w;
+                else if (dev == CFG_DEV_HP_OUT && !s_route.output &&
+                         (pc & PIN_CAP_PRESENCE) && !(cfg & CFG_NO_PRESENCE) &&
+                         (cfg >> 30) != CFG_CONN_FIXED &&
+                         (!(cap & WCAP_POWER) || power_on(w))) {
+                    int present = jack_sense(w, pc & PIN_CAP_TRIGGER);
+                    if ((present > 0 && configure_pin(&s_route, w, cap, pc, dev)) ||
+                        (present == 0 && !jack)) {
+                        jack = w;
+                        trigger = !!(pc & PIN_CAP_TRIGGER);
+                    }
+                }
+                continue;
+            }
+            int rank = (cap & WCAP_DIGITAL) ? 0 :
+                       (dev == CFG_DEV_LINE_OUT || dev == CFG_DEV_HP_OUT) ? 1 : -1;
+            if (rank == want && configure_pin(&s_route, w, cap, pc, dev))
+                return 1;
         }
-        if (pin >= 0) {
-            int dac = find_dac((uint8_t)pin, 0);
-            if (dac < 0) dac = any_dac;
-            if (dac >= 0) {
-                s_afg = fg;
-                *pin_out = pin;
-                *dac_out = dac;
+        if (s_route.output) {
+            /* A firmware-enabled speaker can share the headphone DAC. */
+            for (unsigned i = 0; i < count; i++) {
+                if (!s_jack && analog_pin(&s_standby, speakers[i], CFG_DEV_SPEAKER)) {
+                    s_jack = jack;
+                    s_trigger = trigger;
+                    continue;
+                }
+                uint32_t ctl = codec_cmd(speakers[i], VERB_GET_PIN_CTL);
+                if (ctl != UINT32_MAX && (ctl & 0x40u))
+                    codec_cmd(speakers[i], VERB_SET_PIN_CTL | (ctl & 0x3fu));
+            }
+            return 1;
+        }
+        for (unsigned i = 0; i < count; i++) {
+            if (analog_pin(&s_route, speakers[i], CFG_DEV_SPEAKER)) {
+                if (jack && analog_pin(&s_standby, jack, CFG_DEV_HP_OUT)) {
+                    s_jack = jack;
+                    s_trigger = trigger;
+                }
                 return 1;
             }
         }
@@ -334,58 +574,31 @@ hda_init(void)
 {
     int ndev = pcie_device_count();
     const pcie_device_t *devs = pcie_get_devices();
-
-    /* Find a controller + codec with a real analog output. Prefer a speaker
-     * pin (want=2); fall back to any analog output (want=1); last resort any
-     * output (want=0, e.g. an HDMI-only machine). */
-    int pin = -1, dac = -1, found = 0;
-    int is_speaker = 0;
-    for (int want = 2; want >= 0 && !found; want--) {
-        for (int i = 0; i < ndev && !found; i++) {
+    for (int want = 2; want >= 0 && !s_route.output; want--) {
+        for (int i = 0; i < ndev && !s_route.output; i++) {
             const pcie_device_t *d = &devs[i];
             if (d->class_code != 0x04 || d->subclass != 0x03)
                 continue;
             uint16_t st = controller_up(d);
-            if (st == 0)
-                continue;
-            for (int slot = 0; slot < 15 && !found; slot++) {
-                if (!(st & (1u << slot)))
-                    continue;
-                s_codec = (uint8_t)slot;
-                if (codec_find_out(want, &pin, &dac)) {
-                    found = 1;
-                    is_speaker = (want == 2);
+            for (unsigned slot = 0; slot < 15; slot++) {
+                if (!(st & (1u << slot))) continue;
+                s_codec = slot;
+                if (codec_find_out(want)) {
+                    s_controller = d;
+                    s_codec_id = get_param(0, 0);
+                    break;
                 }
+            }
+            if (!s_route.output && s_mmio) {
+                kva_unmap_keep_frames((void *)s_mmio, 4);
+                s_mmio = NULL;
             }
         }
     }
-    if (!found)
+    if (!s_route.output)
         return;
-
     printk("[HDA] route: codec %u pin n%u (%s) <- DAC n%u\n",
-           (unsigned)s_codec, (unsigned)pin,
-           is_speaker ? "speaker" : "output", (unsigned)dac);
-
-    /* ── Configure the DAC → pin path ─────────────────────────────────────── */
-    codec_cmd((uint8_t)dac, VERB_SET_POWER | 0x00u);
-    codec_cmd((uint8_t)pin, VERB_SET_POWER | 0x00u);
-    /* DAC: 48 kHz, 16-bit, stereo; assign stream tag + channel 0. */
-    codec_cmd((uint8_t)dac, VERB_SET_CONV_FMT | 0x0011u);
-    codec_cmd((uint8_t)dac, VERB_SET_CONV_STREAM | (STREAM_TAG << 4) | 0u);
-    unmute_out((uint8_t)dac);
-
-    uint32_t amp_cap = get_param((uint8_t)dac, PARAM_OUT_AMP_CAP);
-    uint32_t nsteps = (amp_cap >> 8) & 0x7Fu;
-    if (nsteps == 0) nsteps = 0x2Au;
-    /* Pin: output-enable, unmute its amp, EAPD on (external speaker-amp power —
-     * a classic bare-metal-only silence cause; QEMU ignores it). */
-    codec_cmd((uint8_t)pin, VERB_SET_PIN_CTL | 0x40u);     /* OUT enable */
-    unmute_out((uint8_t)pin);
-    codec_cmd((uint8_t)pin, VERB_SET_EAPD | 0x02u);        /* EAPD enable */
-
-    s_dac = (uint8_t)dac;
-    s_pin = (uint8_t)pin;
-    s_nsteps = nsteps;
+           (unsigned)s_codec, (unsigned)s_route.pin, s_route.output, (unsigned)s_route.dac);
 
     /* ── Allocate the playback DMA buffers (filled later by /dev/audio) ──────
      * The PCM buffer is DMA-safe (<4GB) scattered pages with contiguous VA, so
@@ -415,7 +628,7 @@ hda_init(void)
     waitq_init(&s_space_wq);
     s_ready = 1;
     printk("[HDA] OK: codec %u DAC node %u pin node %u, /dev/audio %u KB ready\n",
-           s_codec, (unsigned)dac, (unsigned)pin, s_buf_bytes / 1024u);
+           s_codec, (unsigned)s_route.dac, (unsigned)s_route.pin, s_buf_bytes / 1024u);
 }
 
 /* ── Playback engine ──────────────────────────────────────────────────────── */
@@ -445,7 +658,21 @@ hda_update_ppos(void)
         s_wrap_base += s_buf_bytes;        /* LPIB wrapped past the ring end */
     s_last_lpib = lpib;
     uint64_t p = s_wrap_base + lpib;
-    if (p > s_ppos) s_ppos = p;
+    /* A tick may arrive after DMA passed the last submitted byte. */
+    if (p > s_ppos) s_ppos = p < s_wpos ? p : s_wpos;
+}
+
+/* Once drained, stop the cyclic DMA even if the writer is only pausing.
+ * A refill starts at descriptor zero, preserving the session clock. */
+static int
+hda_pause_if_drained_locked(void)
+{
+    if (!s_streaming || s_ppos != s_wpos)
+        return 0;
+    hda_stop();
+    s_played_base += s_ppos;
+    s_wpos = s_ppos = 0;
+    return 1;
 }
 
 /* Free space the producer may write without overwriting unplayed audio.
@@ -470,20 +697,25 @@ hda_write_ready(void)
 
 /* Program the BDL over the WHOLE ring and run the stream continuously. LPIB is
  * the read pointer; the producer fills ahead of it. Caller holds s_lock. */
-static void
+static int
 hda_start_stream(void)
 {
+    uint32_t sd = s_sd_base;
+    if (!wait_bits(sd + SD_CTL, SDCTL_RUN, 0))
+        goto fail;
+    w32(sd + SD_CTL, m32(sd + SD_CTL) | SDCTL_SRST);
+    if (!wait_bits(sd + SD_CTL, SDCTL_SRST, SDCTL_SRST))
+        goto fail;
+    w32(sd + SD_CTL, m32(sd + SD_CTL) & ~SDCTL_SRST);
+    if (!wait_bits(sd + SD_CTL, SDCTL_SRST, 0))
+        goto fail;
+
     uint32_t pages = s_buf_bytes / 4096u;
     for (uint32_t i = 0; i < pages; i++) {
         s_bdl[i].addr = kva_page_phys((void *)(s_buf + i * 4096u));
         s_bdl[i].len  = 4096u;
         s_bdl[i].ioc  = 0u;
     }
-    uint32_t sd = s_sd_base, b;
-    w32(sd + SD_CTL, m32(sd + SD_CTL) | SDCTL_SRST);
-    for (b = 0; !(m32(sd + SD_CTL) & SDCTL_SRST) && ++b < HDA_POLL_BUDGET; ) arch_pause();
-    w32(sd + SD_CTL, m32(sd + SD_CTL) & ~SDCTL_SRST);
-    for (b = 0; (m32(sd + SD_CTL) & SDCTL_SRST) && ++b < HDA_POLL_BUDGET; ) arch_pause();
 
     w32(sd + SD_BDPL, (uint32_t)s_bdl_pa);
     w32(sd + SD_BDPU, (uint32_t)(s_bdl_pa >> 32));
@@ -499,8 +731,16 @@ hda_start_stream(void)
     s_last_lpib = 0;
     s_wrap_base = 0;
     s_ppos = 0;
-    s_streaming = 1;
     w32(sd + SD_CTL, m32(sd + SD_CTL) | SDCTL_RUN);
+    if (!wait_bits(sd + SD_CTL, SDCTL_RUN, SDCTL_RUN))
+        goto fail;
+    s_streaming = 1;
+    return 1;
+
+fail:
+    hda_stop();
+    s_dead = 1;
+    return 0;
 }
 
 /* Append PCM (48 kHz/16-bit/stereo) to the streaming ring. Blocks when the ring
@@ -511,14 +751,16 @@ hda_start_stream(void)
 int
 hda_audio_write(const void *buf, uint32_t len)
 {
-    if (!s_ready || len == 0)
-        return (int)len;
+    if (len == 0)
+        return 0;
+    if (!s_ready)
+        return -ENODEV;
 
     irqflags_t f = spin_lock_irqsave(&s_lock);
     if (s_closed) {                        /* first write of a new session */
         hda_stop();
         s_wpos = 0; s_ppos = 0; s_wrap_base = 0; s_last_lpib = 0;
-        s_final = 0; s_closed = 0; s_dead = 0;
+        s_played_base = 0; s_closed = 0; s_dead = 0;
     }
     spin_unlock_irqrestore(&s_lock, f);
 
@@ -532,7 +774,6 @@ hda_audio_write(const void *buf, uint32_t len)
         }
         uint64_t free = hda_free_locked();
         if (free == 0) {
-            if (!s_streaming) hda_start_stream();   /* nothing draining yet */
             spin_unlock_irqrestore(&s_lock, f);
             int rc;
             uint64_t deadline = arch_get_ticks() + 300;   /* 3 s anti-hang */
@@ -553,6 +794,7 @@ hda_audio_write(const void *buf, uint32_t len)
             }
             continue;
         }
+        int drained = hda_pause_if_drained_locked();
         uint32_t woff = (uint32_t)(s_wpos % s_buf_bytes);
         uint32_t cont = s_buf_bytes - woff;       /* contiguous to ring end */
         uint32_t n = len - done;
@@ -561,34 +803,50 @@ hda_audio_write(const void *buf, uint32_t len)
         __builtin_memcpy((void *)(s_buf + woff), src + done, n);
         s_wpos += n;
         done += n;
-        /* Start draining once half the ring is buffered (latency margin). */
-        if (!s_streaming && s_wpos >= s_buf_bytes / 2u)
-            hda_start_stream();
+        if (!s_streaming && (s_wpos >= HDA_PREBUFFER || s_wpos >= s_buf_bytes / 2u) &&
+            !hda_start_stream()) {
+            spin_unlock_irqrestore(&s_lock, f);
+            waitq_wake_all(&s_space_wq);
+            return -EIO;
+        }
         spin_unlock_irqrestore(&s_lock, f);
+        if (drained)
+            waitq_wake_all(&s_space_wq);  /* may have stopped before the tick */
     }
     return (int)len;
 }
 
-/* End of a write session: the producer is done. Mark the final byte count and
- * let the DMA drain the buffered tail; hda_poll() stops it at the end. Does NOT
- * block (the player process can exit while the tail plays out). */
+/* DMA may run past the last sample until the next tick. Pad with silence
+ * only in free space: on a full ring the write offset is the next sample to
+ * play. Polls finish the padding as DMA drains. Caller holds s_lock. */
+static void
+hda_silence_tail_locked(uint64_t free)
+{
+    uint32_t target = free < 8192u ? (uint32_t)free : 8192u;
+    if (s_silenced >= target) return;
+    uint32_t off = (uint32_t)((s_wpos + s_silenced) % s_buf_bytes);
+    uint32_t n = target - s_silenced;
+    uint32_t first = s_buf_bytes - off;
+    if (first > n) first = n;
+    __builtin_memset((void *)(s_buf + off), 0, first);
+    if (n > first)
+        __builtin_memset((void *)s_buf, 0, n - first);
+    s_silenced = target;
+}
+
+/* Let DMA drain the buffered tail without blocking the exiting player.
+ * hda_poll() stops it at the end. */
 void
 hda_audio_close(void)
 {
     if (!s_ready) return;
     irqflags_t f = spin_lock_irqsave(&s_lock);
     if (!s_closed) {
-        s_final = s_wpos;
-        if (!s_streaming && s_wpos >= 4)
+        s_silenced = 0;
+        if (s_wpos)
+            hda_silence_tail_locked(hda_free_locked());
+        if (!s_dead && !s_streaming && s_wpos >= 4)
             hda_start_stream();            /* short clip never hit the prebuffer */
-        /* Silence the immediate tail so the ≤1-tick overshoot past s_final
-         * plays as silence, not stale ring data. */
-        if (s_buf_bytes) {
-            uint32_t foff = (uint32_t)(s_final % s_buf_bytes);
-            uint32_t z = s_buf_bytes - foff;
-            if (z > 8192u) z = 8192u;
-            __builtin_memset((void *)(s_buf + foff), 0, z);
-        }
         s_closed = 1;
     }
     spin_unlock_irqrestore(&s_lock, f);
@@ -596,17 +854,18 @@ hda_audio_close(void)
 
 /* Stop playback immediately and discard the buffered tail (Tunes' Stop button).
  * Unlike close (which drains), this halts the DMA now and resets the session. */
-void
+int
 hda_audio_stop(void)
 {
-    if (!s_ready) return;
+    if (!s_ready) return -ENODEV;
     irqflags_t f = spin_lock_irqsave(&s_lock);
     hda_stop();
     s_closed = 1;
-    s_final = 0;
+    s_played_base = 0;
     s_wpos = s_ppos = 0;
     spin_unlock_irqrestore(&s_lock, f);
     waitq_wake_all(&s_space_wq);     /* free any writer blocked on the ring */
+    return 0;
 }
 
 /* Milliseconds of audio actually played on the current stream (LPIB-derived,
@@ -620,7 +879,7 @@ hda_play_position_ms(void)
     if (!s_ready) return 0;
     irqflags_t f = spin_lock_irqsave(&s_lock);
     hda_update_ppos();
-    uint64_t bytes = s_ppos;
+    uint64_t bytes = s_played_base + s_ppos;
     spin_unlock_irqrestore(&s_lock, f);
     return bytes / 192u;
 }
@@ -632,9 +891,10 @@ hda_poll(void)
 {
     if (!s_ready || !s_streaming) return;
     irqflags_t f = spin_lock_irqsave(&s_lock);
-    hda_update_ppos();
-    if (s_final != 0 && s_ppos >= s_final)
-        hda_stop();
+    uint64_t free = hda_free_locked();
+    hda_pause_if_drained_locked();
+    if (s_closed && s_streaming)
+        hda_silence_tail_locked(free);
     spin_unlock_irqrestore(&s_lock, f);
     waitq_wake_all(&s_space_wq);
 }
@@ -664,6 +924,7 @@ static char *d_hex(char *p, uint32_t v)
 int
 hda_dump(char *buf, int bufsz)
 {
+    if (bufsz < 96) return 0;
     char *p = buf, *end = buf + bufsz - 96;   /* leave margin per line */
     if (!s_mmio || !s_ready) {
         p = d_str(p, "no HDA codec\n");
@@ -671,11 +932,41 @@ hda_dump(char *buf, int bufsz)
         return (int)(p - buf);
     }
     p = d_str(p, "codec "); p = d_dec(p, s_codec);
-    p = d_str(p, " afg ");  p = d_dec(p, s_afg); *p++ = '\n';
+    p = d_str(p, " afg ");  p = d_dec(p, s_afg);
+    p = d_str(p, " id=0x"); p = d_hex(p, s_codec_id);
+    p = d_str(p, " pci="); p = d_hex(p, s_controller->vendor_id);
+    *p++ = ':'; p = d_hex(p, s_controller->device_id); *p++ = '\n';
+
+    /* Keep the complete playback summary within 'head -n 3 /proc/hda'.
+     * Read back the hardware so a lost route is visible after boot. */
+    if (p < end) {
+        irqflags_t flags = spin_lock_irqsave(&s_cmd_lock);
+        hda_route_t route = s_route;
+        uint32_t ctl = codec_cmd_locked(route.pin, VERB_GET_PIN_CTL);
+        spin_unlock_irqrestore(&s_cmd_lock, flags);
+        p = d_str(p, route.output);
+        p = d_str(p, " n"); p = d_dec(p, route.pin);
+        p = d_str(p, " <- DAC n"); p = d_dec(p, route.dac);
+        p = d_str(p, " pin=0x"); p = d_hex(p, ctl);
+        if (get_param(route.pin, PARAM_PIN_CAP) & PIN_CAP_EAPD) {
+            p = d_str(p, " eapd=0x"); p = d_hex(p, codec_cmd(route.pin, VERB_GET_EAPD));
+        }
+        p = d_str(p, " stream=0x"); p = d_hex(p, codec_cmd(route.dac, VERB_GET_CONV_STREAM));
+        *p++ = '\n';
+    }
+    if (p < end) {
+        irqflags_t flags = spin_lock_irqsave(&s_lock);
+        p = d_str(p, s_dead ? "stalled" : s_streaming ? "playing" : "idle");
+        p = d_str(p, " played_ms="); p = d_dec(p, (s_played_base + s_ppos) / 192u);
+        p = d_str(p, " lpib="); p = d_dec(p, m32(s_sd_base + SD_LPIB));
+        p = d_str(p, " status=0x"); p = d_hex(p, m8(s_sd_base + SD_STS));
+        spin_unlock_irqrestore(&s_lock, flags);
+        *p++ = '\n';
+    }
 
     uint32_t wsub = get_param(s_afg, PARAM_SUBNODE_COUNT);
-    uint8_t ws = (uint8_t)(wsub >> 16), wc = (uint8_t)wsub;
-    for (uint8_t w = ws; w < ws + wc && p < end; w++) {
+    unsigned ws = (wsub >> 16) & 0xff, wc = wsub & 0xff;
+    for (unsigned w = ws; w < ws + wc && w < 256 && p < end; w++) {
         uint32_t cap = get_param(w, PARAM_AUDIO_WIDGET_CAP);
         uint32_t type = (cap >> 20) & 0xFu;
         p = d_str(p, "n"); p = d_dec(p, w); p = d_str(p, " ");
@@ -702,15 +993,96 @@ hda_dump(char *buf, int bufsz)
     return (int)(p - buf);
 }
 
-/* Set the output volume (0..100%) by scaling the DAC + pin output amp gain. */
-void
+/* Attenuate once. Writing the DAC gain to a mute-only speaker pin leaves
+ * some codecs silent, and applying the same attenuation twice compounds it. */
+static int
+gain_locked(const hda_route_t *route, int pct)
+{
+    if (!route->volume_node) return 0;
+    unsigned gain = (route->unity * (unsigned)pct) / 100u;
+    if (!pct && route->can_mute) gain = 0x80;
+    return codec_cmd_locked(route->volume_node, VERB_SET_AMP | 0xb000u | gain) != UINT32_MAX;
+}
+
+int
 hda_set_volume(int pct)
 {
-    if (!s_ready) return;
+    if (!s_ready) return -ENODEV;
     if (pct < 0) pct = 0;
     if (pct > 100) pct = 100;
-    uint32_t gain = (s_nsteps * (uint32_t)pct) / 100u;
-    /* 0xB000 = set output amp, left+right; low 7 bits = gain (bit7=mute). */
-    codec_cmd(s_dac, VERB_SET_AMP | 0xB000u | (gain & 0x7Fu));
-    codec_cmd(s_pin, VERB_SET_AMP | 0xB000u | (gain & 0x7Fu));
+    irqflags_t f = spin_lock_irqsave(&s_cmd_lock);
+    int ok = gain_locked(&s_route, pct);
+    if (ok) s_percent = pct;
+    spin_unlock_irqrestore(&s_cmd_lock, f);
+    return ok ? 0 : -EIO;
+}
+
+static int
+pin_output_locked(uint8_t pin, uint8_t ctl)
+{
+    if (codec_cmd_locked(pin, VERB_SET_PIN_CTL | ctl) == UINT32_MAX)
+        return 0;
+    uint32_t actual = codec_cmd_locked(pin, VERB_GET_PIN_CTL);
+    return actual != UINT32_MAX && (actual & 0x40u) == (ctl & 0x40u);
+}
+
+/* Single writer. Require two consecutive samples, including on unplug.
+ * A timeout or bouncing contact must not turn speakers on. No stream
+ * descriptor, DMA position or pending audio is touched during a switch. */
+static void
+jack_update(void)
+{
+    static int pending;
+    int present = jack_sense(s_jack, s_trigger);
+    if (present < 0 || present == (s_route.pin == s_jack)) {
+        pending = 0;
+        return;
+    }
+    if (!pending) {
+        pending = 1;
+        return;
+    }
+    pending = 0;
+    irqflags_t f = spin_lock_irqsave(&s_cmd_lock);
+    /* On codecs with separate amps, restore gain before enabling output. */
+    if (s_route.volume_node != s_standby.volume_node &&
+        (s_standby.volume_node ? !gain_locked(&s_standby, s_percent) : s_percent < 100))
+        goto done;
+    if (!pin_output_locked(s_route.pin, 0) ||
+        !pin_output_locked(s_standby.pin, s_standby.control)) {
+        /* Even an unanswered write may have reached the pin. */
+        if (pin_output_locked(s_standby.pin, 0))
+            pin_output_locked(s_route.pin, s_route.control);
+        goto done;
+    }
+    hda_route_t old = s_route;
+    s_route = s_standby;
+    s_standby = old;
+done:
+    spin_unlock_irqrestore(&s_cmd_lock, f);
+}
+
+/* Codec verbs can time out. Keep them out of hda_poll's timer interrupt.
+ * Only a system with a wired sense circuit and two usable routes needs
+ * this task. The timed wait is independent of PCM writes and wakeups. */
+static void
+jack_worker(void)
+{
+    waitq_t timer = WAITQ_INIT;
+    for (;;) {
+        arch_disable_irq();
+        uint64_t deadline = arch_get_ticks() + 10;  /* 100 ms */
+        int rc;
+        wait_event_timeout(&timer, 0, deadline, rc);
+        arch_enable_irq();
+        if (rc == BLOCK_ETIMEDOUT)
+            jack_update();
+    }
+}
+
+void
+hda_start_jack_monitor(void)
+{
+    if (s_ready && s_jack && !sched_spawn(jack_worker))
+        printk("[HDA] cannot start jack detection, keeping boot output\n");
 }

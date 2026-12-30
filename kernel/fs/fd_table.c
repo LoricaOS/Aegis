@@ -7,9 +7,8 @@
 /* Size-agnostic backing-page count for one fd table. fd_table_t embeds
  * PROC_MAX_FDS vfs_file_t inline, so a PROC_MAX_FDS bump grows it past one
  * page; compute ceil(sizeof(fd_table_t) / PAGE_SIZE) so a future capacity
- * change (limits.h, AEGIS_PROC_MAX_FDS) needs NO edit here. At 64 fds:
- * sizeof(fd_table_t) = 64*56 + metadata = 3592 B → 1 page, identical to the
- * old hard-coded kva_alloc_pages(1). Both alloc and free use this count. */
+ * change (limits.h, AEGIS_PROC_MAX_FDS) needs NO edit here. Both alloc and
+ * free use this count. */
 #define FD_TABLE_PAGES \
     ((sizeof(fd_table_t) + AEGIS_PAGE_SIZE - 1) / AEGIS_PAGE_SIZE)
 
@@ -20,6 +19,7 @@ fd_table_alloc(void)
     if (!t) return (fd_table_t *)0;
     uint32_t i;
     for (i = 0; i < PROC_MAX_FDS; i++) {
+        t->opening[i] = 0;
         t->fds[i].ops    = (const vfs_ops_t *)0;
         t->fds[i].kflags = 0;   /* kva pages aren't guaranteed zeroed; keep the
                                  * "free slot ⇒ kflags==0" invariant from birth */
@@ -43,9 +43,9 @@ fd_table_assert_live(fd_table_t *t, const char *who)
 {
     if (t->magic == FD_TABLE_MAGIC)
         return;
-    printk("[FDTABLE] FAIL: %s on a %s table at %p (magic=0x%x refcount=%u)\n",
+    printk("[FDTABLE] FAIL: %s on a %s table at 0x%lx (magic=0x%x refcount=%u)\n",
            who, t->magic == FD_TABLE_POISON ? "FREED" : "corrupt",
-           (void *)t, t->magic, t->refcount);
+           (unsigned long)(uintptr_t)t, t->magic, t->refcount);
     panic_halt("[FDTABLE] FAIL: fd table use-after-free");
 }
 
@@ -89,12 +89,8 @@ fd_table_copy(fd_table_t *src)
 {
     if (!src) return (fd_table_t *)0;
     fd_table_assert_live(src, "copy");
-    fd_table_t *dst = (fd_table_t *)kva_alloc_pages(FD_TABLE_PAGES);
+    fd_table_t *dst = fd_table_alloc();
     if (!dst) return (fd_table_t *)0;
-    {
-        spinlock_t init = SPINLOCK_INIT;
-        dst->lock = init;
-    }
     /* Both passes under the SOURCE table's lock. Snapshotting and then
      * ref-taking in two unserialised passes let a concurrent close free an
      * object between them, after which the dup pass touched freed memory.
@@ -109,9 +105,18 @@ fd_table_copy(fd_table_t *src)
             dst->fds[i].ops->dup(dst->fds[i].priv);
     }
     spin_unlock_irqrestore(&src->lock, fl);
-    dst->refcount = 1;
-    dst->magic    = FD_TABLE_MAGIC;
     return dst;
+}
+
+int
+fd_table_install(fd_table_t *t, const vfs_file_t *file)
+{
+    irqflags_t fl = spin_lock_irqsave(&t->lock);
+    int fd = fd_first_free_locked(t, 0);
+    if (fd >= 0)
+        t->fds[fd] = *file;
+    spin_unlock_irqrestore(&t->lock, fl);
+    return fd;
 }
 
 int

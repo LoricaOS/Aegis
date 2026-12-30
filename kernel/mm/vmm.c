@@ -1,14 +1,5 @@
-/*
- * kernel/mm/vmm.c — x86-64 virtual memory manager.
- *
- * Arch isolation note (2026-04-12): This file hardcodes the x86-64
- * 4-level paging layout (PML4/PDPT/PD/PT, higher-half base
- * 0xFFFFFFFF80000000, pml4[511]/pdpt_hi[510]) and is x86-64 only.
- * It is NOT built by kernel/arch/arm64/Makefile — the ARM64 port has
- * its own VMM at kernel/arch/arm64/vmm_arm64.c that mirrors the same
- * public interface (vmm.h). Keep the public signatures in vmm.h
- * arch-neutral; anything x86-specific stays inside this file.
- */
+/* x86-64 implementation of vmm.h using four-level paging.
+ * arm64 implements the same interface in kernel/arch/arm64/vmm.c. */
 #ifndef __x86_64__
 #error "kernel/mm/vmm.c is x86-64 only; arm64 uses kernel/arch/arm64/vmm_arm64.c"
 #endif
@@ -30,17 +21,12 @@
  * (AEGIS_PAGE_SIZE), reached transitively via pmm.h above. */
 #define VMM_PAGE_SIZE   AEGIS_PAGE_SIZE
 #define VMM_PAGE_MASK   (~(VMM_PAGE_SIZE - 1))
-/* PTE_ADDR removed — use ARCH_PTE_ADDR from arch_vmm.h instead. */
 
-/* Physical address of the active PML4 table. */
+/* Physical address of the master kernel PML4. */
 static uint64_t s_pml4_phys;
 
-/* Mapped-window allocator (Phase 6).
- * A single virtual address whose PTE is permanently allocated in BSS.
- * vmm_window_map(phys) installs phys into the PTE and flushes TLB.
- * vmm_window_unmap() clears the PTE and flushes TLB.
- * The window is non-reentrant: never hold it across any call that may
- * itself call vmm_window_map (e.g. alloc_table). */
+/* The boot layout reserves pd_hi[4] for the old mapping window.
+ * Frame access now uses the permanent direct map at ARCH_PHYSMAP_BASE. */
 #define VMM_WINDOW_VA (ARCH_KERNEL_VIRT_BASE + 0x800000UL)
 
 /* s_window_pt must be 4KB-aligned: pd_hi[4] stores its physical address as a
@@ -48,11 +34,7 @@ static uint64_t s_pml4_phys;
  * the PDE, causing the CPU to interpret it as a huge-page entry with reserved
  * bits set — producing a #PF RSVD fault on first window access. */
 static uint64_t           s_window_pt[512] __attribute__((aligned(4096))); /* BSS — PT for window range */
-static volatile uint64_t *s_window_pte;     /* → s_window_pt[0], set at init   *
-                                             * volatile: prevents the compiler  *
-                                             * from caching the PTE value; each *
-                                             * write must reach memory before   *
-                                             * the __asm__ volatile invlpg.     */
+static volatile uint64_t *s_window_pte;     /* → s_window_pt[0], set at init */
 static volatile uint64_t *s_window_pte2;    /* → s_window_pt[1], second window slot */
 
 /*
@@ -66,39 +48,13 @@ static volatile uint64_t *s_window_pte2;    /* → s_window_pt[1], second window
  * while holding pmm_lock or kva_lock — doing so risks deadlock with a
  * concurrent mapping operation.
  *
- * This ordering is documented globally in .claude/CLAUDE.md §"Lock
- * Ordering (Canonical)".  Match it here because vmm.c is the most common
- * place where the relationship gets reversed by accident.
- *
  * (Audit item M3 — 2026-03-29.)
  */
 static spinlock_t vmm_window_lock = SPINLOCK_INIT;
 
-/*
- * vmm_window_map — map an arbitrary physical page into the window slot.
- * Returns a pointer to VMM_WINDOW_VA, now backed by phys.
- *
- * Write ordering: the write to *s_window_pte must reach memory before the
- * invlpg asm barrier. volatile on s_window_pte ensures the compiler does not
- * hoist the write. arch_vmm_invlpg is __asm__ volatile, which also acts as
- * a compiler barrier — so the write-then-invlpg ordering is guaranteed.
- *
- * Do NOT call this while a previous vmm_window_map result is still in use
- * unless you are intentionally overwriting the mapping (walk-overwrite pattern).
- */
-/*
- * Physmap-backed window: vmm_init installs a full direct map of usable RAM at
- * ARCH_PHYSMAP_BASE, so every physical frame is permanently reachable at
- * (phys + ARCH_PHYSMAP_BASE). These keep the map/use/unmap idiom their many
- * callers use, but are now pure address arithmetic — no PTE store, no invlpg,
- * no single shared slot. map and map2 therefore return DISTINCT addresses and
- * never conflict, and unmap is a no-op. This is the whole point of the physmap:
- * the old per-access window did a PTE write + invlpg thousands of times per
- * fork (page-table walk + page copy). The legacy VMM_WINDOW_VA slot at pd_hi[4]
- * is left mapped-to-empty and unused. Callers still hold vmm_window_lock; with
- * no shared slot it now serializes nothing but page-table structural changes,
- * which is harmless (a later pass can drop it from the read-only paths).
- */
+/* Both window helpers use the direct map, so callers can access two frames
+ * concurrently without changing PTEs. vmm_window_lock still serializes
+ * page-table updates. */
 void *
 vmm_window_map(uint64_t phys)
 {
@@ -123,14 +79,7 @@ vmm_window_unmap2(void)
     /* no-op: the physmap is permanent */
 }
 
-/*
- * alloc_table — allocate a page-table page from the PMM and zero it.
- * Uses vmm_window_map/unmap to zero the page without the identity map.
- * Panics if the PMM is exhausted.
- *
- * Requires the window allocator to be active (s_window_pte != NULL).
- * vmm_init uses alloc_table_early() instead for the five bootstrap tables.
- */
+/* Allocate a zeroed page table through the direct map. Return 0 on OOM. */
 static uint64_t
 alloc_table(void)
 {
@@ -161,7 +110,7 @@ early_pv(uint64_t phys)
 /*
  * alloc_table_early — allocate and zero a page-table page via early_pv.
  * Valid only during vmm_init(), before arch_vmm_load_pml4() switches
- * to the new PML4 and before the window allocator is wired up.
+ * to the new PML4 with the direct map.
  * After vmm_init() returns, call alloc_table() instead.
  */
 static uint64_t
@@ -182,11 +131,6 @@ alloc_table_early(void)
 /*
  * ensure_table_phys — if parent_table[idx] has no present child, allocate one.
  * Returns the physical address of the (possibly newly created) child table.
- *
- * Takes parent_phys (physical address) rather than a pointer, so it can
- * safely call alloc_table (which uses the window) without a stale-pointer
- * hazard: parent is unmapped before alloc_table is called, then re-mapped
- * to install the new child entry.
  *
  * extra_flags: 0 for kernel tables, VMM_FLAG_USER for user-accessible tables.
  * CRITICAL for user tables: ALL intermediate entries in a user walk must have
@@ -215,9 +159,7 @@ void
 vmm_init(void)
 {
     lockrank_register(&vmm_window_lock, LOCK_RANK_VMM); /* debug lock-order check */
-    /* Allocate the five initial page tables using the identity-map-based
-     * early allocator.  The window allocator is not yet active here.
-     * All five PMM pages are below 4MB so the identity cast is safe. */
+    /* Use the boot mappings until the new direct map is active. */
     uint64_t pml4_phys    = alloc_table_early();
     uint64_t pdpt_lo_phys = alloc_table_early();
     uint64_t pd_lo_phys   = alloc_table_early();
@@ -234,7 +176,6 @@ vmm_init(void)
 
     /* Identity map: VA [0..1GB) → PA [0..1GB) via PML4[0].
      * PML4[0] → pdpt_lo[0] → pd_lo with 512 × 2MB huge pages.
-     * Covers all physical RAM that GRUB modules or PMM pages may occupy.
      * Torn down by vmm_teardown_identity() at end of boot. */
     pml4[0]    = pdpt_lo_phys | arch_pte_from_flags(VMM_FLAG_PRESENT | VMM_FLAG_WRITABLE);
     pdpt_lo[0] = pd_lo_phys   | arch_pte_from_flags(VMM_FLAG_PRESENT | VMM_FLAG_WRITABLE);
@@ -280,7 +221,6 @@ vmm_init(void)
     }
 
     /* Install the mapped-window PT into pd_hi[4].
-     * pd_hi is a local pointer (identity-cast of pd_hi_phys) in scope here.
      * pd_hi[0..3] are the four 2MB kernel huge pages — an 8MB kernel-image window
      * (matches boot.asm's early map; raised from 6MB so the BSS-heavy limits fit).
      * pd_hi[4] covers 0xFFFFFFFF80800000 (VMM_WINDOW_VA); kva now starts at pd_hi[5]
@@ -420,12 +360,6 @@ unmap_page_inner(uint64_t virt)
     uint64_t pd_idx   = (virt >> 21) & 0x1FF;
     uint64_t pt_idx   = (virt >> 12) & 0x1FF;
 
-    /* Walk-overwrite pattern: each vmm_window_map call overwrites the PTE
-     * from the previous level without an intervening unmap. Only one
-     * vmm_window_unmap call at the very end. This halves the invlpg count
-     * (4 maps + 1 unmap = 5 vs. 4 maps + 4 unmaps = 8) and eliminates the
-     * window between unmap and remap where a stale TLB entry could yield
-     * a silent wrong read if any interleaved code runs between them. */
     uint64_t *pml4  = vmm_window_map(s_pml4_phys);
     uint64_t  pml4e = pml4[pml4_idx];
     if (!(pml4e & VMM_FLAG_PRESENT)) {
@@ -435,7 +369,7 @@ unmap_page_inner(uint64_t virt)
         panic_halt("[VMM] FAIL: vmm_unmap_page not mapped (pml4)");
     }
 
-    uint64_t *pdpt  = vmm_window_map(ARCH_PTE_ADDR(pml4e));  /* overwrites PTE */
+    uint64_t *pdpt  = vmm_window_map(ARCH_PTE_ADDR(pml4e));
     uint64_t  pdpte = pdpt[pdpt_idx];
     if (!(pdpte & VMM_FLAG_PRESENT)) {
         vmm_window_unmap();
@@ -444,7 +378,7 @@ unmap_page_inner(uint64_t virt)
         panic_halt("[VMM] FAIL: vmm_unmap_page not mapped (pdpt)");
     }
 
-    uint64_t *pd  = vmm_window_map(ARCH_PTE_ADDR(pdpte));    /* overwrites PTE */
+    uint64_t *pd  = vmm_window_map(ARCH_PTE_ADDR(pdpte));
     uint64_t  pde = pd[pd_idx];
     if (!(pde & VMM_FLAG_PRESENT)) {
         vmm_window_unmap();
@@ -459,7 +393,7 @@ unmap_page_inner(uint64_t virt)
         panic_halt("[VMM] FAIL: vmm_unmap_page called on huge-page-backed address");
     }
 
-    uint64_t *pt  = vmm_window_map(ARCH_PTE_ADDR(pde));      /* overwrites PTE */
+    uint64_t *pt  = vmm_window_map(ARCH_PTE_ADDR(pde));
     uint64_t  pte = pt[pt_idx];
     if (!(pte & VMM_FLAG_PRESENT)) {
         vmm_window_unmap();
@@ -508,8 +442,6 @@ vmm_phys_of(uint64_t virt)
     uint64_t pd_idx   = (virt >> 21) & 0x1FF;
     uint64_t pt_idx   = (virt >> 12) & 0x1FF;
 
-    /* Walk-overwrite pattern: overwrite window PTE at each level without
-     * an intervening unmap. Single vmm_window_unmap at the end. */
     uint64_t *pml4  = vmm_window_map(s_pml4_phys);
     uint64_t  pml4e = pml4[pml4_idx];
     if (!(pml4e & VMM_FLAG_PRESENT)) {
@@ -588,10 +520,7 @@ vmm_create_user_pml4(void)
     /* Copy kernel high entries [256..511] from master PML4.
      * This makes the kernel higher-half accessible in every user process's
      * address space, so syscall handlers can execute after SYSCALL without
-     * a CR3 switch.
-     * Two window map/unmap pairs: first to read from master, then to write
-     * to new PML4.  A local array holds the 256 entries between the two
-     * maps to avoid holding the window across a second map call. */
+     * a CR3 switch. */
     uint64_t tmp[256];
     uint64_t *master = vmm_window_map(s_pml4_phys);
     int i;
@@ -676,6 +605,13 @@ int
 vmm_try_map_user_page(uint64_t pml4_phys, uint64_t virt,
                       uint64_t phys, uint64_t flags)
 {
+    return vmm_try_install_user_pte(pml4_phys, virt, phys, flags | VMM_FLAG_PRESENT);
+}
+
+int
+vmm_try_install_user_pte(uint64_t pml4_phys, uint64_t virt,
+                         uint64_t phys, uint64_t flags)
+{
     if ((virt & ~VMM_PAGE_MASK) || (phys & ~VMM_PAGE_MASK)) {
         printk("[VMM] FAIL: vmm_try_map_user_page misaligned\n");
         panic_halt("[VMM] FAIL: vmm_try_map_user_page misaligned");
@@ -696,9 +632,9 @@ vmm_try_map_user_page(uint64_t pml4_phys, uint64_t virt,
     if (pt_phys == 0)   { spin_unlock_irqrestore(&vmm_window_lock, fl); return -1; }
 
     uint64_t *pt = vmm_window_map(pt_phys);
-    int already = (pt[pt_idx] & VMM_FLAG_PRESENT) ? 1 : 0;
+    int already = (pt[pt_idx] & VMM_FLAG_PRESENT) || ARCH_PTE_ADDR(pt[pt_idx]);
     if (!already)
-        pt[pt_idx] = phys | arch_pte_from_flags(flags | VMM_FLAG_PRESENT);
+        pt[pt_idx] = phys | arch_pte_from_flags(flags);
     vmm_window_unmap();
 
     spin_unlock_irqrestore(&vmm_window_lock, fl);
@@ -769,8 +705,6 @@ vmm_free_user_pml4(uint64_t pml4_phys)
                 if (pde & PTE_PS) continue; /* 2MB page — unexpected, skip */
                 uint64_t pt_phys = ARCH_PTE_ADDR(pde);
 
-                /* Hold window open across all 512 PT entries.
-                 * pmm_free_page does not use vmm_window_map. */
                 uint64_t *pt = vmm_window_map(pt_phys);
                 for (l = 0; l < 512; l++) {
                     uint64_t pte = pt[l];
@@ -792,15 +726,8 @@ vmm_free_user_pml4(uint64_t pml4_phys)
     pmm_free_page(pml4_phys);
     spin_unlock_irqrestore(&vmm_window_lock, fl);
 
-    /* SMP: every page-table + leaf frame above was returned to the PMM and will
-     * be reused.  Other CPUs may still hold stale TLB entries or cached
-     * paging-structure walk nodes for this dead address space; once a freed
-     * frame is reallocated, such a CPU would access it through the stale
-     * translation → wrong-physical-frame corruption.  Flush all CPUs (CR3
-     * reload) so no stale node survives.  Called after dropping vmm_window_lock
-     * (shootdown deadlock rule); single-CPU degrades to a local flush.
-     * Targeted at only cores still running this (dying) CR3 — the owner already
-     * switched away, so this is normally a lone local reload, not a broadcast. */
+    /* Drop cached translations for the retired address space without
+     * tying up the shared page-table window during the shootdown. */
     tlb_flush_cr3(pml4_phys);
 
     /* T1 diagnostic: per-teardown PMM ref/unref scoreboard (off unless the
@@ -840,11 +767,7 @@ vmm_write_phys_bytes(uint64_t phys, uint32_t off, const void *src, uint32_t len)
     spin_unlock_irqrestore(&vmm_window_lock, fl);
 }
 
-/* vmm_copy_from_phys — copy `len` bytes from offset `off` within the physical
- * page `phys` into `dst`.  Brackets the window map/copy/unmap under
- * vmm_window_lock so callers outside vmm.c (which cannot take the static lock)
- * use the single shared window VA safely.  off+len must stay within one page
- * (<= 4096).  Used by memfd reads. */
+/* Copy from one physical frame. The caller must keep off + len <= 4096. */
 void
 vmm_copy_from_phys(void *dst, uint64_t phys, uint32_t off, uint32_t len)
 {
@@ -885,9 +808,7 @@ vmm_phys_of_user_nolock(uint64_t pml4_phys, uint64_t virt)
     uint64_t  pte = pt[pt_idx];
     vmm_window_unmap();
 
-    /* Return phys for PRESENT pages. PROT_NONE pages (phys without PRESENT)
-     * are not found here — munmap leaks them. Acceptable: PROT_NONE guard
-     * pages are rare and small. */
+    /* PROT_NONE keeps its frame. Use the raw lookup to recover it on unmap. */
     return (pte & VMM_FLAG_PRESENT) ? ARCH_PTE_ADDR(pte) : 0;
 }
 
@@ -903,14 +824,8 @@ vmm_phys_of_user(uint64_t pml4_phys, uint64_t virt)
 /* vmm_user_range_mapped — return 1 if every page of [addr, addr+len) is
  * mapped (present leaf PTE) in pml4_phys, else 0.
  *
- * Backs user_ptr_valid's mapped-check: copy_from_user/copy_to_user have no
- * fault fixup table, so a kernel-mode #PF on an unmapped-but-in-range user
- * pointer panics the kernel.  Walking here closes that hole.  The check is
- * race-free against munmap today: syscalls run single-core with IF=0
- * (IA32_SFMASK clears IF on SYSCALL entry), so no other task can unmap
- * between this walk and the copy.  Revisit if SMP scheduling lands.
- *
- * Caller must have range-checked addr/len (no overflow) first. */
+ * Caller must check addr + len for overflow first. The lock protects only
+ * this walk. A CLONE_VM sibling can change mappings as soon as it returns. */
 int
 vmm_user_range_mapped(uint64_t pml4_phys, uint64_t addr, uint64_t len)
 {
@@ -1113,12 +1028,7 @@ vmm_set_user_prot(uint64_t pml4_phys, uint64_t virt, uint64_t flags)
     return 0;
 }
 
-/* vmm_copy_user_pages — full copy of all user-half (PML4 entries 0-255) pages
- * from src_pml4 to dst_pml4.
- * For each present user leaf PTE in src_pml4: allocates a new frame via pmm,
- * copies contents via the two-window-slot mechanism, maps into dst_pml4.
- * Returns 0 on success, -1 on OOM.
- * Called by sys_fork to create the child address space. */
+/* Eager fork copies private frames, preserves shared RAM and skips MMIO. */
 int
 vmm_copy_user_pages(uint64_t src_pml4, uint64_t dst_pml4)
 {
@@ -1197,7 +1107,6 @@ vmm_copy_user_pages(uint64_t src_pml4, uint64_t dst_pml4)
                         return -1;
                     }
 
-                    /* Copy via two window slots: slot 1 = src, slot 2 = dst */
                     void *src_va = vmm_window_map(src_phys);
                     void *dst_va = vmm_window_map2(dst_phys);
                     __builtin_memcpy(dst_va, src_va, 4096);
@@ -1235,22 +1144,11 @@ vmm_copy_user_pages(uint64_t src_pml4, uint64_t dst_pml4)
     return 0;
 }
 
-/* vmm_cow_user_pages — share user-half pages between src_pml4 and dst_pml4
- * using copy-on-write semantics (P1 audit activation).
- *
- * For each present user leaf PTE in src_pml4:
- *   - Writable pages: clear W bit and set COW bit in src PTE (parent now
- *     can't write without taking a fault); clone the PTE into dst with
- *     the same flags; pmm_ref_page the phys frame; arch_vmm_invlpg the
- *     parent VA so its TLB entry picks up the new RO mapping.
- *   - Read-only pages: share directly with no flag changes; pmm_ref_page
- *     the frame. No invlpg needed since the mapping didn't change.
- *   - MMIO pages (WC/UC-): skip — framebuffer and device memory are not
- *     refcounted, and the child has no use for them.
- *
- * Returns 0 on success. On OOM during PT allocation, the partial state
- * is rolled back by the caller via vmm_free_user_pml4 on dst_pml4.
- */
+/* Default fork write-protects private writable mappings in both tables.
+ * Shared RAM keeps its permissions. Only PMM-owned mappings take a ref.
+ * On success we flush locally and the caller flushes all CPUs. On failure
+ * we flush all CPUs here, since the parent may already have COW entries
+ * when the caller discards the partial child address space. */
 int
 vmm_cow_user_pages(uint64_t src_pml4, uint64_t dst_pml4)
 {
@@ -1294,7 +1192,6 @@ vmm_cow_user_pages(uint64_t src_pml4, uint64_t dst_pml4)
                     uint64_t phys = pte & ~0x8000000000000FFFULL;
                     uint64_t flags = pte & 0x8000000000000FFFULL;
 
-                    /* Reconstruct VA for the invlpg below. */
                     uint64_t va = (pml4i << 39) | (pdpti << 30) |
                                   (pdi   << 21) | (pti   << 12);
 
@@ -1351,18 +1248,8 @@ vmm_cow_user_pages(uint64_t src_pml4, uint64_t dst_pml4)
     return 0;
 }
 
-/* vmm_cow_fault_handle — resolve a copy-on-write page fault.
- *
- * Called from the page fault handler when a write faults on a present,
- * user, RO page in the current process. Walks the current PML4 to find
- * the leaf PTE, verifies VMM_FLAG_COW is set, allocates a fresh frame,
- * copies the old contents, and updates the PTE to point at the new
- * frame with W set and COW cleared.
- *
- * Returns 0 if the fault was handled (caller should iretq back to
- * retry the instruction), -1 if the page is not COW (caller should
- * deliver SIGSEGV as usual), or -2 on OOM (caller should SIGBUS).
- */
+/* Restore write access in place for a sole owner. If another mapping
+ * still needs the old frame, copy it before letting the writer resume. */
 int
 vmm_cow_fault_handle(uint64_t pml4_phys, uint64_t fault_va)
 {
@@ -1405,14 +1292,8 @@ vmm_cow_fault_handle(uint64_t pml4_phys, uint64_t fault_va)
     uint64_t pte = pgtbl[pti];
     vmm_window_unmap();
 
-    /* Spurious stale-TLB write fault (SMP): in a shared address space
-     * (CLONE_VM siblings on >1 CPU), one thread may have already broken
-     * this COW page — the PTE is now present, user, WRITABLE — while a
-     * sibling on another CPU still holds a stale read-only TLB entry and
-     * faults on its write. The page is genuinely writable now, so this is
-     * not a violation: just invalidate the stale local entry and resume.
-     * (The breaking thread only did a local invlpg; this is where the
-     * other CPUs reconcile.) */
+    /* A CLONE_VM sibling may already have resolved the fault while this CPU
+     * still held a read-only translation. Invalidate locally and retry. */
     if ((pte & VMM_FLAG_PRESENT) && (pte & VMM_FLAG_USER) &&
         (pte & VMM_FLAG_WRITABLE)) {
         arch_vmm_invlpg(fault_va);
@@ -1531,14 +1412,8 @@ vmm_write_user_u64(uint64_t pml4_phys, uint64_t va, uint64_t val)
     return vmm_write_user_bytes(pml4_phys, va, &val, sizeof(val));
 }
 
-/* vmm_free_user_pages — free only leaf physical frames in user half.
- * Does NOT free PT/PD/PDPT pages and does NOT free the PML4 itself.
- * Intended for sys_execve: the process keeps its PML4 and page-table
- * structure, discards only the old data/text frames, then loads new ones.
- *
- * The inner PT loop holds the window open across all 512 slots.  This is
- * safe because pmm_free_page does not call vmm_window_map; the non-
- * reentrancy guarantee holds for single-CPU operation (Phase 15 scope). */
+/* Exec reuses the page-table structure. Clear the old image's leaves
+ * and release only the frame references the process owns. */
 void
 vmm_free_user_pages(uint64_t pml4_phys)
 {
@@ -1568,8 +1443,6 @@ vmm_free_user_pages(uint64_t pml4_phys)
                 if (pde & PTE_PS) continue; /* 2MB page — unexpected, skip */
 
                 uint64_t pt_phys = ARCH_PTE_ADDR(pde);
-                /* Hold window open across all PT slots: pmm_free_page does
-                 * not call vmm_window_map so the mapping remains valid. */
                 uint64_t *pt = vmm_window_map(pt_phys);
                 for (pti = 0; pti < 512; pti++) {
                     uint64_t pte = pt[pti];
@@ -1587,8 +1460,7 @@ vmm_free_user_pages(uint64_t pml4_phys)
                 }
                 vmm_window_unmap();
 
-                /* Yield to interrupts periodically so other tasks
-                 * can run during large page teardowns (execve). */
+                /* Let other CPUs acquire the lock during a large teardown. */
                 if (++batch >= 32) {
                     batch = 0;
                     spin_unlock_irqrestore(&vmm_window_lock, fl);
@@ -1604,7 +1476,7 @@ vmm_free_user_pages(uint64_t pml4_phys)
      * thread group to one thread first, so in practice nobody else is in this
      * address space — but that is an invariant enforced elsewhere, and this
      * function frees physical memory, so it invalidates unconditionally.
-     * AFTER the unlock: tlb_flush_all_cpus IPI-waits for every other CPU to
-     * ack, and a CPU spinning for vmm_window_lock with IF=0 could not (tlb.c). */
+     * AFTER the unlock: keep the page-table window available while
+     * tlb_flush_all_cpus waits for every other CPU to acknowledge. */
     tlb_flush_all_cpus();
 }

@@ -5,12 +5,14 @@
 #include "signal.h"
 #include "vfs.h"
 #include "vmm.h"
-#include "pmm.h"   /* pmm_free_page — kernel-stack guard page */
 #include "kva.h"
 #include "tty.h"
 #include "printk.h"
 #include "trace.h"
 #include "arch.h"
+#ifndef __aarch64__
+#include "idt.h"  /* cpu_state_t restored by isr_post_dispatch */
+#endif
 #include "futex.h"
 #include "vma.h"
 #include "tlb.h"   /* tlb_flush_all_cpus — COW write-protect SMP shootdown */
@@ -42,14 +44,16 @@ sys_sched_yield(void)
  * mutate the chain concurrently on SMP. */
 extern spinlock_t sched_lock;
 
-/* s_fork_count — live user-process count, capped at MAX_PROCESSES.
+/* s_fork_count — occupied user-task slots, capped at MAX_PROCESSES.
  * Incremented by fork/clone (here) and spawn (proc_inc_fork_count),
- * decremented on reap in sys_waitpid.  Plain int updates would lose
+ * decremented when a process or thread is reaped. Plain int updates would lose
  * counts under SMP, so all accesses use __atomic builtins (RELAXED:
  * pure resource counter, no ordering conveyed).  The check-then-inc in
  * fork/clone is not a single atomic op, so concurrent forks at the limit
  * can overshoot by at most (#CPUs - 1) — accepted, like Linux. */
 static uint32_t s_fork_count = 1;  /* starts at 1 for init */
+
+static int reap_group_zombies(uint32_t tgid);
 
 uint32_t proc_fork_count(void)
 {
@@ -150,32 +154,15 @@ init_child_authority(aegis_process_t *child, const aegis_process_t *parent,
  * sys_exit — syscall 60
  *
  * arg1 = exit code (stored in proc->exit_status, returned by waitpid)
- * Calls sched_exit() which never returns.
+ * Calls sched_exit_task() which never returns.
  */
 uint64_t
 sys_exit(uint64_t arg1)
 {
+    int init_exit = 0;
     if (sched_current()->is_user) {
         aegis_process_t *proc = current_proc();
         proc->exit_status = arg1 & 0xFF;
-
-        /* Thread (non-leader) exit: decrement the leader's thread_count so any
-         * consumer of the count sees an accurate live-thread total. The counter
-         * is only incremented in sys_clone on CLONE_THREAD creation; without a
-         * matching decrement here every thread exit silently inflates it for the
-         * leader's lifetime. Advisory only (the waitpid leader-reap guard scans
-         * task state directly, not this counter), so the unlocked read/modify is
-         * acceptable. */
-        if (proc->tgid != proc->pid) {
-            /* Find AND decrement inside one critical section: the leader PCB
-             * has no refcount, so a pointer that outlives sched_lock can be
-             * freed by the reaper before we write through it. */
-            irqflags_t lfl = spin_lock_irqsave(&sched_lock);
-            aegis_process_t *leader = proc_find_by_pid_locked(proc->tgid);
-            if (leader && leader->thread_count > 0)
-                leader->thread_count--;
-            spin_unlock_irqrestore(&sched_lock, lfl);
-        }
 
         /* clear_child_tid: write 0 and futex wake (for pthread_join) */
         if (sched_current()->clear_child_tid) {
@@ -196,16 +183,9 @@ sys_exit(uint64_t arg1)
             }
         }
 
-        if (proc->pid == 1) {
-            printk("[INIT] PID 1 exited with status %u — halting\n",
-                   (uint32_t)(arg1 & 0xFF));
-            arch_request_shutdown();
-        }
-
-        /* Child ownership belongs to the whole thread group. sched_exit
-         * reparents only when its final live member exits (including signals). */
+        init_exit = proc->pid == 1;
     }
-    sched_exit();
+    sched_exit_task(init_exit);
     __builtin_unreachable();
 }
 
@@ -269,19 +249,9 @@ thread_group_teardown(void)
         aegis_task_t *t = cur->next;
         while (t != cur) {
             if (t->is_user && ((aegis_process_t *)t)->tgid == my_tgid) {
-                aegis_process_t *tp = (aegis_process_t *)t;
                 if (t->state != TASK_ZOMBIE) {
                     live = 1;
-                    /* RMW-atomic: another CPU may be setting bits too. */
-                    (void)__atomic_or_fetch(&tp->pending_signals,
-                                            1ULL << SIGKILL, __ATOMIC_RELAXED);
-                    /* Closes the check→block window the same way
-                     * signal_send_pid does: a sibling between its condition
-                     * check and sched_block() records the wake instead of
-                     * sleeping through it. */
-                    t->wake_pending = 1;
-                    if (t->state == TASK_BLOCKED || t->state == TASK_STOPPED)
-                        sched_wake_locked(t);
+                    signal_enqueue_locked(t, SIGKILL);
                 } else if (__atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE) >= 0) {
                     live = 1;   /* zombie, but still on its own kernel stack */
                 }
@@ -292,8 +262,10 @@ thread_group_teardown(void)
 
         if (!live)
             return;
-        /* Give the marked siblings CPU time to run their own exit paths. They
-         * are RUNNING now, so this terminates. */
+        /* The syscall can still have interrupts masked, and a yield can
+         * pick this same task again. A sibling releasing its kernel stack
+         * on another CPU may need our TLB acknowledgment to finish. */
+        tlb_poll_incoming();
         sched_yield_to_next();
     }
 }
@@ -301,6 +273,7 @@ thread_group_teardown(void)
 /* ── exit_group ────────────────────────────────────────────────────────── */
 uint64_t sys_exit_group(uint64_t arg1)
 {
+    int init_exit = 0;
     aegis_task_t *cur = sched_current();
     if (cur->is_user) {
         aegis_process_t *proc = (aegis_process_t *)cur;
@@ -322,16 +295,54 @@ uint64_t sys_exit_group(uint64_t arg1)
             }
         }
 
-        if (proc->pid == 1 || proc->tgid == 1) {
-            printk("[INIT] PID 1 exited with status %u — halting\n",
-                   (uint32_t)(arg1 & 0xFF));
-            arch_request_shutdown();
-        }
-
-        /* Common sched_exit handles final-thread reparenting. */
+        init_exit = proc->pid == 1 || proc->tgid == 1;
     }
-    sched_exit();
+    sched_exit_task(init_exit);
     __builtin_unreachable();
+}
+
+/* Resume a fork/clone child at the caller's syscall return, with a zero
+ * return value and the caller-selected user stack. This frame is separate
+ * from the fresh ELF entry path, which has no saved user registers. */
+static void
+build_child_frame(aegis_process_t *child, uint8_t *kstack,
+                  const syscall_frame_t *frame, uint64_t user_sp,
+                  uint64_t u_rdi, uint64_t u_rsi, uint64_t u_rdx)
+{
+    uint8_t *top = kstack + AEGIS_STACK_SIZE;
+#ifdef __aarch64__
+    (void)u_rdi; (void)u_rsi; (void)u_rdx;
+    /* fork_child_return restores the same SAVE_ALL frame as vectors.S. */
+    syscall_frame_t *saved = (syscall_frame_t *)(top - sizeof(*saved));
+    *saved = *frame;
+    saved->regs[0] = 0;
+    saved->user_sp = user_sp;
+    uint64_t *sp = (uint64_t *)saved - 12;
+    __builtin_memset(sp, 0, 12 * sizeof(*sp));
+    sp[1] = (uintptr_t)fork_child_return;  /* ctx_switch x30 */
+#else
+    /* SYSCALL leaves RIP in rcx and RFLAGS in r11. rdi/rsi/rdx arrive
+     * separately from the frame. musl vfork keeps its return PC in rdx. */
+    cpu_state_t *saved = (cpu_state_t *)(top - sizeof(*saved));
+    *saved = (cpu_state_t){
+        .r15 = frame->r15, .r14 = frame->r14, .r13 = frame->r13, .r12 = frame->r12,
+        .r11 = frame->rflags, .r10 = frame->r10, .r9 = frame->r9, .r8 = frame->r8,
+        .rbp = frame->rbp, .rdi = u_rdi, .rsi = u_rsi, .rdx = u_rdx,
+        .rcx = frame->rip, .rbx = frame->rbx, .rax = 0,
+        .vector = 0, .error_code = 0,
+        .rip = frame->rip, .cs = ARCH_USER_CS, .rflags = frame->rflags,
+        .rsp = user_sp, .ss = ARCH_USER_DS,
+    };
+    uint64_t *sp = (uint64_t *)saved;
+    *--sp = child->pml4_phys;  /* isr_post_dispatch pops CR3 first */
+    *--sp = (uintptr_t)isr_post_dispatch;
+    sp -= 6;  /* ctx_switch restores r15, r14, r13, r12, rbp, rbx */
+    __builtin_memset(sp, 0, 6 * sizeof(*sp));
+#endif
+    child->task.sp               = (uintptr_t)sp;
+    child->task.stack_base       = kstack;
+    child->task.kernel_stack_top = (uintptr_t)top;
+    child->task.stack_pages      = AEGIS_STACK_PAGES;
 }
 
 /*
@@ -391,9 +402,6 @@ sys_clone(syscall_frame_t *frame, uint64_t flags, uint64_t child_stack,
     if (!parent_task || !parent_task->is_user)
         return SYS_ERR(EPERM);
     aegis_process_t *parent = (aegis_process_t *)parent_task;
-#ifdef __aarch64__
-    (void)u_rdi; (void)u_rsi; (void)u_rdx;  /* arm64 copies frame->regs[] below */
-#endif
 
     /* THREAD_CREATE gates concurrent shared-address-space threads. A vfork
      * child is a separate process with no inherited authority, just like fork.
@@ -405,7 +413,10 @@ sys_clone(syscall_frame_t *frame, uint64_t flags, uint64_t child_stack,
                   CAP_KIND_THREAD_CREATE, CAP_RIGHTS_READ) != 0)
         return SYS_ERR(ENOCAP);
 
-    /* Process limit. */
+    /* Threads join via clear_child_tid and a futex. Reclaim completed
+     * siblings before testing the limit so a long-lived process can reuse
+     * its slots. A thread still switching out can wait for the next pass. */
+    reap_group_zombies(parent->tgid);
     if (__atomic_load_n(&s_fork_count, __ATOMIC_RELAXED) >= MAX_PROCESSES)
         return (uint64_t)(int64_t)-11;  /* -EAGAIN */
 
@@ -421,15 +432,13 @@ sys_clone(syscall_frame_t *frame, uint64_t flags, uint64_t child_stack,
     }
 
     /* 1. Allocate child PCB. */
+    uint32_t pid = proc_alloc_pid();
+    if (!pid)
+        return SYS_ERR(ENOSPC);
     aegis_process_t *child = kva_alloc_pages(2);
     if (!child)
         return SYS_ERR(ENOMEM);  /* -ENOMEM */
-    /* kva_alloc_pages does NOT zero. Every field below is assigned explicitly,
-     * but several never were — clear_child_tid, altstack_sp/size,
-     * sleep_deadline, and thread_count on the CLONE_THREAD path — so the child
-     * inherited whatever the recycled page held. sys_spawn and proc_spawn
-     * already memset; fork/clone did not. One memset kills the whole class
-     * (and any field added later that someone forgets to assign). */
+    /* Recycled pages may retain timer, alternate-stack and join state. */
     __builtin_memset(child, 0, sizeof(*child));
 
     /* 2. Share address space — same PML4, no page copy. */
@@ -452,7 +461,6 @@ sys_clone(syscall_frame_t *frame, uint64_t flags, uint64_t child_stack,
     init_child_authority(child, parent, (cl & CLONE_THREAD) != 0);
 
     /* 5. Scalar fields. */
-    child->brk       = parent->brk;
     child->brk_base  = parent->brk_base;
     child->mmap_base = parent->mmap_base;
     __builtin_memcpy(child->mmap_free, parent->mmap_free,
@@ -466,7 +474,7 @@ sys_clone(syscall_frame_t *frame, uint64_t flags, uint64_t child_stack,
     vma_share(child, parent);
     __builtin_memcpy(child->exe_path, parent->exe_path, sizeof(parent->exe_path));
     __builtin_memcpy(child->cwd, parent->cwd, sizeof(parent->cwd));
-    child->pid       = proc_alloc_pid();
+    child->pid       = pid;
     /* Threads have their process's parent; new processes belong to the
      * creator's group, not to the particular thread that called clone. */
     child->ppid      = (cl & CLONE_THREAD) ? parent->ppid : parent->tgid;
@@ -476,14 +484,8 @@ sys_clone(syscall_frame_t *frame, uint64_t flags, uint64_t child_stack,
     child->sid       = parent->sid;
     child->umask     = parent->umask;
 
-    /* Thread-group membership. */
-    if (cl & CLONE_THREAD) {
-        child->tgid         = parent->tgid;
-        parent->thread_count++;
-    } else {
-        child->tgid         = child->pid;
-        child->thread_count = 1;
-    }
+    /* Live membership is tracked by the task list under sched_lock. */
+    child->tgid = (cl & CLONE_THREAD) ? parent->tgid : child->pid;
 
     /* Signal state: inherit mask and dispositions; clear pending. */
     child->signal_mask     = parent->signal_mask;
@@ -511,7 +513,6 @@ sys_clone(syscall_frame_t *frame, uint64_t flags, uint64_t child_stack,
     child->task.waiting_for = 0;
     child->task.is_user     = 1;
     child->task.tid         = child->pid;
-    child->task.stack_pages = 4;
     proc_trace_log("fork", child->pid, child->ppid, child->exe_path);
 
     /* FPU/SSE inheritance: the live registers hold the parent's user state
@@ -523,114 +524,15 @@ sys_clone(syscall_frame_t *frame, uint64_t flags, uint64_t child_stack,
     fpu_state_save_live(&child->task);
 
     /* 6. Allocate child kernel stack (4 pages / 16 KB). */
-    /* 4 usable pages + one unmapped guard page below them (audit M10),
-     * mirroring sched.c's kernel-task stacks. kva_alloc_pages returns
-     * contiguous mapped pages, so without the guard a kernel-stack overflow
-     * silently scribbles over the adjacent kva allocation (another PCB or
-     * stack) instead of taking a clean fault. stack_pages stays 4 — it counts
-     * usable pages, so the teardown path is unchanged and the guard VA is
-     * abandoned, exactly as sched.c does. */
-    uint8_t *kstack = kva_alloc_pages(4 + 1);
-    if (kstack) {
-        uint64_t guard_phys = kva_page_phys(kstack);
-        vmm_unmap_page((uint64_t)(uintptr_t)kstack);
-        pmm_free_page(guard_phys);
-        kstack += 4096UL;
-    }
+    uint8_t *kstack = kva_alloc_stack(AEGIS_STACK_PAGES);
     if (!kstack) {
-        /* Security: undo all allocations made before this point.
-         * fd_table was ref'd or copied at step 3, vma_share
-         * incremented the parent's vma_refcount at step 5, and
-         * thread_count was bumped at step 12. Leaking any of
-         * these corrupts the parent's bookkeeping permanently. */
-        if (cl & CLONE_THREAD)
-            parent->thread_count--;
         vma_free(child);
         fd_table_unref(child->fd_table);
         kva_free_pages(child, 2);
         return SYS_ERR(ENOMEM);  /* -ENOMEM */
     }
 
-    /* 7. Build child initial kernel stack frame.
-     *
-     * Identical layout to sys_fork — a fake isr_common_stub + ctx_switch
-     * frame so the child's first scheduling returns through isr_post_dispatch
-     * → iretq to user space.  Only difference: when child_stack != 0, use
-     * child_stack instead of frame->user_rsp for the iretq RSP slot. */
-    uint64_t *sp = (uint64_t *)(kstack + 4 * 4096);
-
-#ifdef __aarch64__
-    extern void fork_child_return(void);
-
-    /* Build SAVE_ALL_EL0 frame (34 slots) for the trampoline to restore */
-    sp -= 34;
-    for (int fi = 0; fi < 34; fi++) sp[fi] = 0;
-    for (int fi = 0; fi < 31; fi++) sp[fi] = frame->regs[fi];
-    sp[0]  = 0;              /* x0 = 0 (clone returns 0 in child) */
-    sp[31] = user_rsp;       /* sp_el0 */
-    sp[32] = frame->elr;     /* elr_el1 (return to user) */
-    sp[33] = frame->spsr;    /* spsr_el1 */
-
-    /* ctx_switch callee-save frame: 12 slots */
-    *--sp = 0;                          /* x20 */
-    *--sp = 0;                          /* x19 */
-    *--sp = 0;                          /* x22 */
-    *--sp = 0;                          /* x21 */
-    *--sp = 0;                          /* x24 */
-    *--sp = 0;                          /* x23 */
-    *--sp = 0;                          /* x26 */
-    *--sp = 0;                          /* x25 */
-    *--sp = 0;                          /* x28 */
-    *--sp = 0;                          /* x27 */
-    *--sp = (uint64_t)(uintptr_t)fork_child_return; /* x30 (lr) */
-    *--sp = 0;                          /* x29 (fp) */
-#else
-    /* x86-64: build ISR + ctx_switch frame for isr_post_dispatch path. */
-
-    /* CPU ring-3 interrupt frame (ss = highest address) */
-    *--sp = ARCH_USER_DS;            /* ss = user data selector              */
-    *--sp = user_rsp;               /* user RSP (child stack or parent's)   */
-    *--sp = frame->rflags;          /* RFLAGS                               */
-    *--sp = ARCH_USER_CS;            /* cs = user code selector              */
-    *--sp = frame->rip;             /* RIP = resume point after clone()     */
-
-    /* ISR stub: ISR_NOERR pushes error_code(0) then vector(0) */
-    *--sp = 0;                      /* error_code                           */
-    *--sp = 0;                      /* vector                               */
-
-    /* GPRs: isr_common_stub pushes rax first (high) → r15 last (low). */
-    *--sp = 0;                      /* rax = 0  (clone returns 0 in child)  */
-    *--sp = frame->rbx;                 /* rbx (callee-saved: inherit parent) */
-    *--sp = frame->rip;             /* rcx = return RIP (SYSCALL semantics) */
-    *--sp = u_rdx;                  /* rdx (musl vfork keeps the ret addr here) */
-    *--sp = u_rsi;                  /* rsi                                  */
-    *--sp = u_rdi;                  /* rdi                                  */
-    *--sp = frame->rbp;                 /* rbp (callee-saved: inherit parent) */
-    *--sp = frame->r8;              /* r8                                   */
-    *--sp = frame->r9;              /* r9                                   */
-    *--sp = frame->r10;             /* r10                                  */
-    *--sp = frame->rflags;          /* r11 = RFLAGS (SYSCALL semantics)     */
-    *--sp = frame->r12;                 /* r12 (callee-saved: inherit parent) */
-    *--sp = frame->r13;                 /* r13 (callee-saved: inherit parent) */
-    *--sp = frame->r14;                 /* r14 (callee-saved: inherit parent) */
-    *--sp = frame->r15;                 /* r15 (callee-saved: inherit parent) */
-
-    /* CR3 slot: restored by isr_post_dispatch before iretq */
-    *--sp = (uint64_t)child->pml4_phys;
-
-    /* ctx_switch callee-save frame: ret addr + r15-r12/rbp/rbx */
-    *--sp = (uint64_t)(uintptr_t)isr_post_dispatch; /* ret addr            */
-    *--sp = 0;  /* rbx                                                      */
-    *--sp = 0;  /* rbp                                                      */
-    *--sp = 0;  /* r12                                                      */
-    *--sp = 0;  /* r13                                                      */
-    *--sp = 0;  /* r14                                                      */
-    *--sp = 0;  /* r15  <- child->task.sp points here                       */
-#endif
-
-    child->task.sp               = (uint64_t)(uintptr_t)sp;
-    child->task.stack_base       = kstack;
-    child->task.kernel_stack_top = (uint64_t)(uintptr_t)(kstack + 4 * 4096);
+    build_child_frame(child, kstack, frame, user_rsp, u_rdi, u_rsi, u_rdx);
 
     /* Update TSS RSP0 for parent (it remains current) */
     arch_set_kernel_stack(parent_task->kernel_stack_top);
@@ -644,8 +546,7 @@ sys_clone(syscall_frame_t *frame, uint64_t flags, uint64_t child_stack,
         ((cl & CLONE_CHILD_SETTID) &&
          (!user_ptr_valid(ctid, sizeof(tid_val)) ||
           copy_to_user((void *)(uintptr_t)ctid, &tid_val, sizeof(tid_val))))) {
-        if (cl & CLONE_THREAD) parent->thread_count--;
-        kva_free_pages(kstack, 4);
+        kva_free_stack(kstack, AEGIS_STACK_PAGES);
         vma_free(child);
         fd_table_unref(child->fd_table);
         kva_free_pages(child, 2);
@@ -672,10 +573,8 @@ sys_clone(syscall_frame_t *frame, uint64_t flags, uint64_t child_stack,
          * only wakes a parent already TASK_BLOCKED.  With the old unlocked check
          * + sched_block(), the child could zombify on another CPU between our
          * recheck and the block → wake skipped → vfork parent hung forever.
-         * (The exec-success path wakes us via sched_wake(), which sets
-         * wake_pending unconditionally, so sched_block_locked's wake_pending
-         * guard already covers it; vfork_parent is pointer-atomic — re-read each
-         * iteration.) */
+         * The exec-success path clears vfork_parent and wakes us under
+         * this same lock, finishing its use of parent_task before we return. */
         for (;;) {
             irqflags_t vfl = spin_lock_irqsave(&sched_lock);
             aegis_process_t *vp_child = proc_find_by_pid_locked(child_pid);
@@ -718,45 +617,25 @@ sys_vfork(syscall_frame_t *frame, uint64_t u_rdi, uint64_t u_rsi, uint64_t u_rdx
                      u_rdi, u_rsi, u_rdx);
 }
 
-/*
- * sys_fork — syscall 57
- *
- * Duplicates the calling process.  Returns child PID in the parent,
- * 0 in the child (via the fork_child_return SYSRET path).
- *
- * Steps:
- *   1. Allocate child PCB via kva.
- *   2. Copy parent fd table, authority constraints, and scalar fields.
- *   3. Create a new PML4 and deep-copy all user pages.
- *   4. Allocate a kernel stack for the child.
- *   5. Build the initial kernel stack frame so ctx_switch resumes at
- *      fork_child_return, which issues SYSRET back to user space with rax=0.
- *   6. Add child to the run queue.
- *   7. Return child PID to the parent.
- */
-uint64_t
-sys_fork(syscall_frame_t *frame, uint64_t u_rdi, uint64_t u_rsi, uint64_t u_rdx)
+/* sys_fork and scoped fork share allocation and publication. The child
+ * resumes with zero via build_child_frame, the parent gets the new PID. */
+static uint64_t
+fork_process(syscall_frame_t *frame, uint64_t u_rdi, uint64_t u_rsi, uint64_t u_rdx,
+             uint32_t new_scope)
 {
-    /* u_rdi/u_rsi/u_rdx are the caller's rdi/rsi/rdx at syscall entry (the x86
-     * syscall_frame_t does not save them — they arrive as arg1/arg2/arg3). The
-     * child must inherit them: musl's vfork() asm stashes the return address in
-     * rdx across the syscall, so a zeroed rdx crashes the vfork child. */
     aegis_task_t    *parent_task = sched_current();
     if (!parent_task || !parent_task->is_user) return SYS_ERR(EPERM);
     aegis_process_t *parent      = (aegis_process_t *)parent_task;
-#ifdef __aarch64__
-    (void)u_rdi; (void)u_rsi; (void)u_rdx;  /* arm64 copies frame->regs[] below */
-#endif
 
     /* S10: Prevent fork bombs — cap total process count. */
     if (__atomic_load_n(&s_fork_count, __ATOMIC_RELAXED) >= MAX_PROCESSES)
         return (uint64_t)(int64_t)-11;  /* -EAGAIN */
 
-    /* Per-parent child cap (root-cause fix for the availability chain's freeze
-     * leg): the global cap alone let one zero-cap process fill every table slot
-     * with its own fork-and-abandon zombies. Bound each parent to
-     * AEGIS_MAX_CHILDREN_PER_PROC so a system-wide freeze takes several
-     * coordinated processes, not one. Fail closed with EAGAIN. */
+    /* Per-parent child cap (root-cause fix for the fork-freeze): the global cap
+     * alone let one zero-cap process fill every table slot with its own
+     * fork-and-abandon zombies. Bound each parent to AEGIS_MAX_CHILDREN_PER_PROC
+     * so a system-wide freeze takes several coordinated processes, not one.
+     * Fail closed with EAGAIN. */
     {
         irqflags_t cfl = spin_lock_irqsave(&sched_lock);
         uint32_t nkids = proc_child_count(parent);
@@ -766,6 +645,9 @@ sys_fork(syscall_frame_t *frame, uint64_t u_rdi, uint64_t u_rsi, uint64_t u_rdx)
     }
 
     /* 1. Allocate child PCB */
+    uint32_t pid = proc_alloc_pid();
+    if (!pid)
+        return SYS_ERR(ENOSPC);
     aegis_process_t *child = kva_alloc_pages(2);
     if (!child)
         return SYS_ERR(ENOMEM);   /* -ENOMEM */
@@ -783,7 +665,6 @@ sys_fork(syscall_frame_t *frame, uint64_t u_rdi, uint64_t u_rsi, uint64_t u_rdx)
     init_child_authority(child, parent, 0);
 
     child->vfork_parent    = (void *)0;  /* a forked child owns its own pml4 */
-    child->brk             = parent->brk;
     child->brk_base        = parent->brk_base;
     child->mmap_base       = parent->mmap_base;
     __builtin_memcpy(child->mmap_free, parent->mmap_free,
@@ -812,10 +693,10 @@ sys_fork(syscall_frame_t *frame, uint64_t u_rdi, uint64_t u_rsi, uint64_t u_rdx)
     child->task.fs_base    = parent_task->fs_base;
 #endif
     __builtin_memcpy(child->cwd, parent->cwd, sizeof(parent->cwd));
-    child->pid             = proc_alloc_pid();
+    child->pid             = pid;
     child->tgid            = child->pid;
-    child->thread_count    = 1;
     child->ppid            = parent->tgid;
+    child->login_scope     = new_scope;
     child->pgid            = parent->pgid;
     child->sid             = parent->sid;
     child->uid             = parent->uid;
@@ -833,7 +714,6 @@ sys_fork(syscall_frame_t *frame, uint64_t u_rdi, uint64_t u_rsi, uint64_t u_rdx)
     child->task.waiting_for = 0;
     child->task.is_user    = 1;
     child->task.tid        = child->pid;   /* use pid as tid */
-    child->task.stack_pages = 4;  /* 4 pages / 16 KB — see proc.c KSTACK_NPAGES */
 
     /* FPU/SSE inheritance (POSIX fork semantics): the live registers hold
      * the parent's user state — the -mno-sse kernel hasn't touched them
@@ -866,28 +746,10 @@ sys_fork(syscall_frame_t *frame, uint64_t u_rdi, uint64_t u_rsi, uint64_t u_rdx)
         return SYS_ERR(ENOMEM);           /* -ENOMEM */
     }
 
-    /* 4. Duplicate the parent's user pages into the child PML4.
-     *
-     * Two strategies (selected by the `cow_fork` kernel cmdline flag):
-     *
-     *   COW (g_cow_fork): vmm_cow_user_pages marks every writable parent
-     *   page read-only + VMM_FLAG_COW and shares the frame with the child
-     *   (refcount++). The first write by either side faults and breaks the
-     *   share — reuse-in-place if the frame is by then singly-owned (the
-     *   common fork+exec case: the child execs immediately, dropping its
-     *   refs), otherwise copy. fork() latency drops dramatically: no per-
-     *   page 4 KB memcpy, only PTE flips.
-     *
-     *   Eager (default): vmm_copy_user_pages memcpy's every present page up
-     *   front. Kept as the fallback / A-side for measurement.
-     *
-     * COW was historically disabled because vmm_cow_fault_handle always
-     * copied (no reuse-in-place), making the parent's post-fork writes more
-     * expensive than the eager copy. The reuse-in-place fast path (added
-     * alongside this) removes that cost. (Audit item P1.)
-     *
-     * perfbench_mm: bracket the duplication with rdtsc and report the cycle
-     * cost + page count so the eager vs COW win is measurable on serial. */
+    /* 4. Fork uses COW by default. Write-protect private writable pages
+     * in both mappings until a writer needs its own copy. If the other
+     * process has already dropped its reference (e.g. on exec), the writer
+     * can reuse the frame. `nocow` copies private pages up front. */
     uint64_t dup_t0 = g_perfbench_mm ? arch_get_cycles() : 0;
     int dup_rc = g_cow_fork
         ? vmm_cow_user_pages(parent->pml4_phys, child->pml4_phys)
@@ -908,47 +770,14 @@ sys_fork(syscall_frame_t *frame, uint64_t u_rdi, uint64_t u_rsi, uint64_t u_rdx)
         return SYS_ERR(ENOMEM);           /* -ENOMEM */
     }
 
-    /* COW SMP correctness: vmm_cow_user_pages write-protected the parent's
-     * pages with a LOCAL invlpg only. If the parent has sibling CLONE_VM
-     * threads running on other CPUs, they hold stale WRITABLE TLB entries for
-     * the now-COW pages and could write through them without faulting —
-     * corrupting the frame the child now shares. Flush every CPU once (full
-     * CR3 reload) so no stale writable translation survives. Single-threaded
-     * fork (the overwhelming common case) skips this: the parent runs on this
-     * CPU only, where the local invlpg already took effect. Done here with no
-     * lock held (shootdown rule). Eager copy never write-protects, so it is
-     * unaffected. */
-    /* Shoot down unconditionally when COW is on, rather than gating on
-     * parent->thread_count > 1. Two things were wrong with the gate: the field
-     * was uninitialised on the CLONE_THREAD path (read garbage), and even when
-     * correct only the GROUP LEADER accumulates the count — so a fork from a
-     * worker thread read 1 and skipped the flush while its siblings still held
-     * writable TLB entries for pages this fork just marked copy-on-write. A
-     * missed shootdown there means a sibling writes through a stale writable
-     * entry and silently diverges from the COW copy. The flush is a broadcast
-     * IPI on a path that already walks the whole address space; correctness
-     * first, and it can be narrowed later off the CLONE_VM sharer count
-     * (vma_hdr_t.rc) if fork latency ever matters. */
+    /* Flush all CPUs after every successful COW walk, outside the page-table
+     * lock. A CLONE_VM sibling could otherwise write through a stale writable
+     * translation, including when the caller is itself a worker. */
     if (g_cow_fork)
         tlb_flush_all_cpus();
 
-    /* 5. Allocate child kernel stack (4 pages / 16 KB — same as proc_spawn).
-     * pipe_write_fn's 4060-byte staging buffer requires at least 4 pages;
-     * see proc.c KSTACK_NPAGES comment for the full budget analysis. */
-    /* 4 usable pages + one unmapped guard page below them (audit M10),
-     * mirroring sched.c's kernel-task stacks. kva_alloc_pages returns
-     * contiguous mapped pages, so without the guard a kernel-stack overflow
-     * silently scribbles over the adjacent kva allocation (another PCB or
-     * stack) instead of taking a clean fault. stack_pages stays 4 — it counts
-     * usable pages, so the teardown path is unchanged and the guard VA is
-     * abandoned, exactly as sched.c does. */
-    uint8_t *kstack = kva_alloc_pages(4 + 1);
-    if (kstack) {
-        uint64_t guard_phys = kva_page_phys(kstack);
-        vmm_unmap_page((uint64_t)(uintptr_t)kstack);
-        pmm_free_page(guard_phys);
-        kstack += 4096UL;
-    }
+    /* 5. Allocate the child's guarded kernel stack. */
+    uint8_t *kstack = kva_alloc_stack(AEGIS_STACK_PAGES);
     if (!kstack) {
         vmm_free_user_pml4(child->pml4_phys);
         /* Release the copied fd_table through its refcount/close path, not a
@@ -960,117 +789,7 @@ sys_fork(syscall_frame_t *frame, uint64_t u_rdi, uint64_t u_rsi, uint64_t u_rdx)
         return SYS_ERR(ENOMEM);           /* -ENOMEM */
     }
 
-    /* 6. Build child initial kernel stack frame.
-     *
-     * We build a complete fake isr_common_stub post-dispatch frame so the
-     * child's first scheduling is identical to every subsequent one: ctx_switch
-     * pops callee-saves, rets to isr_post_dispatch, pops GPRs from the
-     * cpu_state_t, restores CR3 (child's PML4), and iretqs to user space.
-     * This avoids the SYSRET path entirely, eliminating the stale-frame
-     * register corruption that caused r12=0 / ss=0x18 crashes.
-     *
-     * Stack layout (low→high, child->task.sp = lowest address):
-     *
-     *   -- ctx_switch callee-save frame (7 slots) --
-     *   [r15=0][r14=0][r13=0][r12=0][rbp=0][rbx=0]
-     *   [isr_post_dispatch]      <- ret addr; ctx_switch rets here
-     *
-     *   -- fake isr_common_stub frame --
-     *   [CR3 = child->pml4_phys] <- isr_post_dispatch pops → restores PML4
-     *   [r15=0][r14=0][r13=0][r12=0][r11=rflags][r10][r9][r8]
-     *   [rbp=0][rdi=0][rsi=0][rdx=0][rcx=rip][rbx=0][rax=0]  <- fork ret 0
-     *   [vector=0][error_code=0]
-     *   [rip][cs=ARCH_USER_CS][rflags][user_rsp][ss=ARCH_USER_DS]  <- CPU ring-3 frame
-     *
-     * isr_post_dispatch: pop CR3 → mov cr3 → pop r15..rax → add rsp,16 → iretq
-     */
-    uint64_t *sp = (uint64_t *)(kstack + 4 * 4096);
-
-#ifdef __aarch64__
-    /* ARM64 fork child frame: ctx_switch callee-saves + a trampoline that
-     * restores the EL0 exception frame and ERETs to user space.
-     * Build a ctx_switch frame that returns to fork_child_return
-     * (implemented in proc_enter.S) which sets x0=0 and ERETs. */
-    extern void fork_child_return(void);
-
-    /* Build SAVE_ALL_EL0 frame (34 slots) for the trampoline to restore */
-    sp -= 34;
-    for (int fi = 0; fi < 34; fi++) sp[fi] = 0;
-    /* Copy parent's saved regs into child frame */
-    for (int fi = 0; fi < 31; fi++) sp[fi] = frame->regs[fi];
-    sp[0]  = 0;              /* x0 = 0 (fork returns 0 in child) */
-    sp[31] = frame->user_sp; /* sp_el0 */
-    sp[32] = frame->elr;     /* elr_el1 (return to user) */
-    sp[33] = frame->spsr;    /* spsr_el1 */
-
-    /* ctx_switch callee-save frame: 12 slots (matching ctx_switch.S) */
-    /* lr (x30) = fork_child_return, rest zeroed */
-    *--sp = 0;                          /* x20 */
-    *--sp = 0;                          /* x19 */
-    *--sp = 0;                          /* x22 */
-    *--sp = 0;                          /* x21 */
-    *--sp = 0;                          /* x24 */
-    *--sp = 0;                          /* x23 */
-    *--sp = 0;                          /* x26 */
-    *--sp = 0;                          /* x25 */
-    *--sp = 0;                          /* x28 */
-    *--sp = 0;                          /* x27 */
-    *--sp = (uint64_t)(uintptr_t)fork_child_return; /* x30 (lr) */
-    *--sp = 0;                          /* x29 (fp) */
-#else
-    /* x86-64: build ISR + ctx_switch frame for isr_post_dispatch path. */
-
-    /* CPU ring-3 interrupt frame (ss = highest address) */
-    *--sp = ARCH_USER_DS;            /* ss = user data selector              */
-    *--sp = frame->user_rsp;        /* user RSP                             */
-    *--sp = frame->rflags;          /* RFLAGS                               */
-    *--sp = ARCH_USER_CS;            /* cs = user code selector              */
-    *--sp = frame->rip;             /* RIP = resume point after fork()      */
-
-    /* ISR stub: ISR_NOERR pushes error_code(0) then vector(0) */
-    *--sp = 0;                      /* error_code                           */
-    *--sp = 0;                      /* vector                               */
-
-    /* GPRs: isr_common_stub pushes rax first (high) → r15 last (low). */
-    *--sp = 0;                      /* rax = 0  (fork returns 0 in child)   */
-    *--sp = frame->rbx;                 /* rbx (callee-saved: inherit parent) */
-    *--sp = frame->rip;             /* rcx = return RIP (SYSCALL semantics) */
-    /* Caller-saved rdx/rsi/rdi: inherit the parent's values rather than zero
-     * them. A C fork() caller treats these as scratch, so zeroing was harmless
-     * there — but musl's hand-written vfork() asm stashes the RETURN ADDRESS in
-     * rdx across the syscall (`pop %rdx; syscall; push %rdx; ret`). Zeroing rdx
-     * made the vfork child `ret` to 0 (RIP=0x0 → SIGSEGV), which broke every
-     * program that vfork+execs (gcc spawning cc1/as). Faithfully copying the
-     * parent's register state — as the arm64 path already does — fixes it. */
-    *--sp = u_rdx;                  /* rdx (musl vfork keeps the ret addr here) */
-    *--sp = u_rsi;                  /* rsi                                  */
-    *--sp = u_rdi;                  /* rdi                                  */
-    *--sp = frame->rbp;                 /* rbp (callee-saved: inherit parent) */
-    *--sp = frame->r8;              /* r8                                   */
-    *--sp = frame->r9;              /* r9                                   */
-    *--sp = frame->r10;             /* r10                                  */
-    *--sp = frame->rflags;          /* r11 = RFLAGS (SYSCALL semantics)     */
-    *--sp = frame->r12;                 /* r12 (callee-saved: inherit parent) */
-    *--sp = frame->r13;                 /* r13 (callee-saved: inherit parent) */
-    *--sp = frame->r14;                 /* r14 (callee-saved: inherit parent) */
-    *--sp = frame->r15;                 /* r15 (callee-saved: inherit parent) */
-
-    /* CR3 slot: restored by isr_post_dispatch before iretq */
-    *--sp = (uint64_t)child->pml4_phys;
-
-    /* ctx_switch callee-save frame: ret addr + r15-r12/rbp/rbx */
-    *--sp = (uint64_t)(uintptr_t)isr_post_dispatch; /* ret addr            */
-    *--sp = 0;  /* rbx                                                      */
-    *--sp = 0;  /* rbp                                                      */
-    *--sp = 0;  /* r12                                                      */
-    *--sp = 0;  /* r13                                                      */
-    *--sp = 0;  /* r14                                                      */
-    *--sp = 0;  /* r15  <- child->task.sp points here                       */
-#endif
-
-    child->task.sp               = (uint64_t)(uintptr_t)sp;
-    child->task.stack_base       = kstack;
-    child->task.kernel_stack_top = (uint64_t)(uintptr_t)(kstack + 4 * 4096);
+    build_child_frame(child, kstack, frame, FRAME_SP(frame), u_rdi, u_rsi, u_rdx);
 
     /* Update TSS RSP0 for parent (it remains current) */
     arch_set_kernel_stack(parent_task->kernel_stack_top);
@@ -1085,66 +804,107 @@ sys_fork(syscall_frame_t *frame, uint64_t u_rdi, uint64_t u_rsi, uint64_t u_rdx)
     return (uint64_t)child_pid;
 }
 
-/*
- * reap_group_zombies — free the thread zombies a reaped group leader leaves.
- *
- * A thread is waitable by nobody: waitpid reports process leaders only.
- * Left alone the siblings sit in the task list for the rest of the
- * boot, each holding a PCB, a kernel stack, a vma reference and one of the
- * MAX_PROCESSES slots — a Go program with four worker threads burned four slots
- * per run, and about sixty runs made clone() return EAGAIN permanently.
- *
- * Only ever called once the leader itself has been reaped, which sys_waitpid
- * does only when its leader_not_reapable scan found every sibling already
- * TASK_ZOMBIE under the same sched_lock hold as the unlink. A zombie never
- * becomes runnable again, and a group whose members are all zombies cannot
- * clone, so that set is complete and cannot grow after the lock is dropped.
- *
- * One sibling per iteration, unlinked under the lock and freed outside it: the
- * frees are far too slow for a sched_lock critical section (the same reason the
- * leader's are hoisted out of it), and collecting the whole set first would
- * need unbounded storage on a kernel stack.
- *
- * The PML4 is deliberately NOT freed here. Siblings share the leader's, and the
- * leader's own reap already released it exactly once; freeing it per sibling
- * would free every user frame in the address space two, three, four times over.
- */
-static void
+uint64_t
+sys_fork(syscall_frame_t *frame, uint64_t u_rdi, uint64_t u_rsi, uint64_t u_rdx)
+{
+    return fork_process(frame, u_rdi, u_rsi, u_rdx, 0);
+}
+
+/* A scoped fork avoids a window in which an already-runnable child
+ * could create untagged descendants. No attach, detach, arbitrary signal,
+ * or target PID interface. Scope IDs never repeat during this boot. */
+uint64_t
+sys_login_scope(syscall_frame_t *frame, uint64_t op, uint64_t generation)
+{
+    static uint32_t last_scope;
+    aegis_task_t *cur = sched_current();
+    if (!cur || !cur->is_user) return SYS_ERR(EPERM);
+    aegis_process_t *caller = current_proc();
+    if (op == AEGIS_SCOPE_MEMBER)
+        return generation ? SYS_ERR(EINVAL) : (caller->login_scope != 0);
+
+    irqflags_t fl = spin_lock_irqsave(&sched_lock);
+    if (caller->pid != 1 || caller->tgid != 1 || caller->login_scope ||
+        cap_check(caller->caps, CAP_TABLE_SIZE, CAP_KIND_PROC_READ, CAP_RIGHTS_WRITE)) {
+        spin_unlock_irqrestore(&sched_lock, fl);
+        return SYS_ERR(EPERM);
+    }
+    if (op == AEGIS_SCOPE_FORK && !generation) {
+        /* Keep the packed success value positive even through libc's
+         * signed syscall wrapper. Failed forks consume their generation. */
+        if (last_scope == INT32_MAX) {
+            spin_unlock_irqrestore(&sched_lock, fl);
+            return SYS_ERR(ENOSPC);
+        }
+        uint32_t id = ++last_scope;
+        spin_unlock_irqrestore(&sched_lock, fl);
+        uint64_t pid = fork_process(frame, op, 0, 0, id);
+        if (sc_is_err(pid)) return pid;
+        return ((uint64_t)id << 32) | pid;
+    }
+    if ((op != AEGIS_SCOPE_TERM && op != AEGIS_SCOPE_KILL) ||
+        !generation || generation > last_scope) {
+        spin_unlock_irqrestore(&sched_lock, fl);
+        return SYS_ERR(EINVAL);
+    }
+
+    /* Keep counting through adoption and zombie publication. Only the
+     * ordinary wait/reap paths unlink tasks. Never sleep, free a PCB, or
+     * force a task to ZOMBIE here: each must unwind its own kernel waits. */
+    uint32_t count = 0;
+    for (aegis_task_t *t = cur->next; t != cur; t = t->next) {
+        if (!t->is_user) continue;
+        aegis_process_t *p = (aegis_process_t *)t;
+        if (p->login_scope != generation) continue;
+        count++;
+        if (t->state == TASK_ZOMBIE) continue;
+        if (op == AEGIS_SCOPE_TERM && p->login_stop) continue;
+        uint32_t sig = op == AEGIS_SCOPE_TERM ? SIGTERM : SIGKILL;
+        __atomic_store_n(&p->login_stop, sig, __ATOMIC_RELEASE);
+        signal_enqueue_locked(t, sig);
+    }
+    spin_unlock_irqrestore(&sched_lock, fl);
+    return count;
+}
+
+/* Only process leaders are waitable and own the shared PML4. Collect
+ * non-leaders in one locked pass, then free their private resources and
+ * drop their VMA references outside sched_lock. Return nonzero if a zombie
+ * still occupies its kernel stack. Only the final waitpid needs to retry. */
+static int
 reap_group_zombies(uint32_t tgid)
 {
-    for (;;) {
-        irqflags_t fl = spin_lock_irqsave(&sched_lock);
-        aegis_process_t *sib = (aegis_process_t *)0;
-        aegis_task_t *t = sched_current()->next;
-        while (t != sched_current()) {
-            if (t->is_user && t->state == TASK_ZOMBIE) {
-                aegis_process_t *p = (aegis_process_t *)t;
-                if (p->tgid == tgid && p->pid != tgid) {
-                    aegis_task_t *prev = t;
-                    while (prev->next != t) prev = prev->next;
-                    prev->next = t->next;
-                    sib = p;
-                    break;
-                }
-            }
-            t = t->next;
+    aegis_task_t *dead = NULL;
+    int busy = 0;
+    irqflags_t fl = spin_lock_irqsave(&sched_lock);
+    aegis_task_t *cur = sched_current();
+    aegis_task_t *prev = cur;
+    while (prev->next != cur) {
+        aegis_task_t *t = prev->next;
+        aegis_process_t *p = (aegis_process_t *)t;
+        if (!t->is_user || t->state != TASK_ZOMBIE ||
+            p->tgid != tgid || p->pid == tgid) {
+            prev = t;
+            continue;
         }
-        /* Only decrement for a sibling we actually unlinked — this is the same
-         * single-decrement-site discipline the leader's reap keeps. */
-        if (sib && __atomic_load_n(&s_fork_count, __ATOMIC_RELAXED) > 0)
+        /* sched_exit publishes ZOMBIE before ctx_switch leaves this stack.
+         * Keep it visible to thread_group_teardown until the switch finishes. */
+        if (__atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE) >= 0) {
+            busy = 1;
+            prev = t;
+            continue;
+        }
+        prev->next = t->next;
+        t->next = dead;
+        dead = t;
+        if (__atomic_load_n(&s_fork_count, __ATOMIC_RELAXED) > 0)
             __atomic_fetch_sub(&s_fork_count, 1, __ATOMIC_RELAXED);
-        spin_unlock_irqrestore(&sched_lock, fl);
-        if (!sib)
-            return;
+    }
+    spin_unlock_irqrestore(&sched_lock, fl);
 
-        /* Same invariant the leader's reap spins on: a task publishes ZOMBIE in
-         * sched_exit while still running on its own kernel stack, and does not
-         * leave it until the final ctx_switch, which is where on_cpu = -1 is
-         * published. thread_group_teardown already waited for this, but it did
-         * so on behalf of a different CPU — re-establish it before we free the
-         * stack out from under anything. */
-        while (__atomic_load_n(&sib->task.on_cpu, __ATOMIC_ACQUIRE) >= 0)
-            arch_pause();
+    while (dead) {
+        aegis_process_t *sib = (aegis_process_t *)dead;
+        dead = dead->next;
 
         /* sched_exit released the fd table before the task ever reached ZOMBIE;
          * the leader's reap pins the same invariant with this warning, and it
@@ -1155,10 +915,11 @@ reap_group_zombies(uint32_t tgid)
             fd_table_unref(sib->fd_table);
             sib->fd_table = (fd_table_t *)0;
         }
-        kva_free_pages(sib->task.stack_base, sib->task.stack_pages);
+        kva_free_stack(sib->task.stack_base, sib->task.stack_pages);
         vma_free(sib);
         kva_free_pages(sib, 2);
     }
+    return busy;
 }
 
 /*
@@ -1182,18 +943,11 @@ sys_waitpid(uint64_t pid_arg, uint64_t wstatus_ptr, uint64_t options)
     aegis_process_t *caller = current_proc();
     int32_t          pid    = (int32_t)(uint32_t)pid_arg;
 
-    /* Validate the status pointer HERE, outside sched_lock.
-     *
-     * user_ptr_valid is not the cheap range check its name suggests: it falls
-     * through to mm_populate_fault, which takes the PMM lock and, for a lazy
-     * VMA_FILE mapping (the default), performs a FULL ext2 READ through the
-     * block layer. Doing that inside the sched_lock critical section — which
-     * every other CPU spins on with interrupts off — turns a waitpid on an
-     * untouched page into a multi-millisecond global stall, plus a lock-order
-     * inversion (sched_lock above the fs and block layers). Calling it here
-     * also pre-faults the page, so the checks that remain under the lock are
-     * pure range tests against a present mapping. */
-    if (wstatus_ptr && !user_ptr_valid(wstatus_ptr, 4))
+    if (options & ~(uint64_t)(WNOHANG | WUNTRACED))
+        return SYS_ERR(EINVAL);
+    /* Check before consuming a child event. The actual copy can still
+     * fault after unlocking, so also check its result below. */
+    if (wstatus_ptr && !user_ptr_writable(wstatus_ptr, 4))
         return SYS_ERR(EFAULT);
 
 retry:;
@@ -1234,7 +988,7 @@ retry:;
                 uint32_t stop_signum = child->stop_signum;
                 /* Validate before consuming the stop event so EFAULT
                  * leaves it re-reportable (same behavior as before). */
-                if (wstatus_ptr && !user_ptr_valid(wstatus_ptr, 4)) {
+                if (wstatus_ptr && !user_ptr_writable(wstatus_ptr, 4)) {
                     spin_unlock_irqrestore(&sched_lock, fl);
                     return SYS_ERR(EFAULT);
                 }
@@ -1245,8 +999,9 @@ retry:;
                 if (wstatus_ptr) {
                     /* WIFSTOPPED encoding: (signum << 8) | 0x7f */
                     uint32_t wstatus_val = (stop_signum << 8) | 0x7fU;
-                    copy_to_user((void *)(uintptr_t)wstatus_ptr,
-                                 &wstatus_val, 4);
+                    if (copy_to_user((void *)(uintptr_t)wstatus_ptr,
+                                     &wstatus_val, 4) != 0)
+                        return SYS_ERR(EFAULT);
                 }
                 return (uint64_t)child_pid;
             }
@@ -1258,11 +1013,8 @@ retry:;
              * still run is a kernel-page UAF the instant the sibling next
              * touches user memory. Reachable when the leader pthread_exit()s
              * (plain sys_exit, not exit_group) and the parent waitpid()s it
-             * while worker threads run on. We scan the task list directly
-             * rather than trust thread_count: sys_exit_group zombifies siblings
-             * without a per-thread decrement, so the counter can be stale; the
-             * state scan handles plain exit, exit_group and mixed teardown
-             * uniformly. Already under sched_lock, so the scan is race-free.
+             * while worker threads run on. The locked task list covers plain exit,
+             * exit_group and mixed teardown uniformly.
              * Skipping leaves the zombie leader queued for a later waitpid
              * retry once the last live sibling becomes zombie. */
             int leader_not_reapable = 0;
@@ -1296,7 +1048,7 @@ retry:;
 
                 /* Validate before unlinking so EFAULT leaves the zombie
                  * reapable (same behavior as before). */
-                if (wstatus_ptr && !user_ptr_valid(wstatus_ptr, 4)) {
+                if (wstatus_ptr && !user_ptr_writable(wstatus_ptr, 4)) {
                     spin_unlock_irqrestore(&sched_lock, fl);
                     return SYS_ERR(EFAULT);
                 }
@@ -1316,9 +1068,8 @@ retry:;
                  * monotonic counter before 1.0.7: after 63 forks since
                  * boot, fork/spawn returned EAGAIN forever (unreachable
                  * until the 1.0.6 exec fix allowed >11 execs per boot).
-                 * This is the only decrement site and it runs under
-                 * sched_lock, so the >0 guard cannot race another
-                 * decrementer; increments are atomic (RELAXED). */
+                 * Both decrement sites run under sched_lock so the >0
+                 * guard cannot race another decrementer. */
                 if (__atomic_load_n(&s_fork_count, __ATOMIC_RELAXED) > 0)
                     __atomic_fetch_sub(&s_fork_count, 1, __ATOMIC_RELAXED);
 
@@ -1326,10 +1077,10 @@ retry:;
                  * the page-table teardown (vmm_free_user_pml4 walks and
                  * frees every user frame under vmm_window_lock) is far
                  * too slow for a sched_lock critical section — it would
-                 * stall scheduling on every CPU.  Keeping frees outside
-                 * also honours the tlb.c rule that nothing reachable from
-                 * here may IPI-wait while holding a lock other CPUs spin
-                 * on with interrupts off. */
+                 * stall scheduling on every CPU. Keep this critical
+                 * section independent of remote TLB acknowledgments,
+                 * including the kernel-wide flush for the stack and
+                 * process descriptor. */
                 uint8_t *stack_base  = child->task.stack_base;
                 uint64_t stack_pages = child->task.stack_pages;
                 uint64_t pml4_phys   = child->pml4_phys;
@@ -1354,9 +1105,8 @@ retry:;
 
                 /* Write exit status to user if requested (validated
                  * above, before the unlink). */
-                if (wstatus_ptr)
-                    copy_to_user((void *)(uintptr_t)wstatus_ptr,
-                                 &wstatus_val, 4);
+                int copy_failed = wstatus_ptr &&
+                    copy_to_user((void *)(uintptr_t)wstatus_ptr, &wstatus_val, 4) != 0;
 
                 /* SMP: wait until the dying task has actually left its kernel
                  * stack before freeing it.  A task becomes TASK_ZOMBIE in
@@ -1369,15 +1119,17 @@ retry:;
                  * the freed frame returns to the PMM, gets reused (as a page
                  * table or another stack), and the child's next ret/write
                  * through its recycled stack sprays kernel memory → the SMP
-                 * concurrent-startup wrong-physical-frame corruption.  Spin
-                 * (with IF restored — sched_lock dropped above) until on_cpu
-                 * reads -1; the dying task runs independently on its CPU and
-                 * will reach ctx_switch, so this terminates.  Single-core /
+                 * concurrent-startup wrong-physical-frame corruption. Dropping
+                 * sched_lock restores the caller's flags, which can still
+                 * mask IPIs. Service shootdowns until the switch completes,
+                 * including in the sibling wait below. Single-core /
                  * same-CPU (woken_parent direct switch) already has on_cpu == -1
                  * by the time we get here, so the loop is a no-op there. */
                 while (__atomic_load_n(&child->task.on_cpu,
-                                      __ATOMIC_ACQUIRE) >= 0)
+                                      __ATOMIC_ACQUIRE) >= 0) {
+                    tlb_poll_incoming();
                     arch_pause();
+                }
 
                 /* Free zombie resources.
                  *
@@ -1401,19 +1153,21 @@ retry:;
                     fd_table_unref(child->fd_table);
                     child->fd_table = (fd_table_t *)0;
                 }
-                kva_free_pages(stack_base, stack_pages);
+                kva_free_stack(stack_base, stack_pages);
                 if (free_pml4)
                     vmm_free_user_pml4(pml4_phys);
                 vma_free(child);
                 kva_free_pages(child, 2);
 
-                /* The leader is gone, so its thread zombies are now unreachable
-                 * by any waitpid at all — free them here or they hold their
-                 * slots until reboot. */
+                /* Every sibling was already a zombie at leader unlink. Wait
+                 * for any last context switch and drain the group completely. */
                 if (was_leader)
-                    reap_group_zombies(child_pid);
+                    while (reap_group_zombies(child_pid)) {
+                        tlb_poll_incoming();
+                        arch_pause();
+                    }
 
-                return (uint64_t)child_pid;
+                return copy_failed ? SYS_ERR(EFAULT) : (uint64_t)child_pid;
             }
         }
         t = t->next;
@@ -1430,6 +1184,13 @@ retry:;
         sched_current()->waiting_for = 0;
         spin_unlock_irqrestore(&sched_lock, fl);
         return 0;
+    }
+    /* Don't sleep again with a fatal signal queued. In particular, a
+     * parent and its children may all be cancelled in the same sweep. */
+    if (signal_fatal_pending()) {
+        sched_current()->waiting_for = 0;
+        spin_unlock_irqrestore(&sched_lock, fl);
+        return SYS_ERR(EINTR);
     }
 
     /* Block until a child changes state, then retry.  We BLOCK WITHOUT DROPPING

@@ -1,5 +1,6 @@
 #include "elf.h"
-#include "fs_ops.h"   /* g_rootfs — elf_interp_trusted */
+#include "fs_ops.h"
+#include "../include/aegis_errno.h"
 #include "arch.h"     /* USER_ADDR_MAX */
 #include "vmm.h"
 #include "kva.h"
@@ -55,50 +56,113 @@ typedef struct {
 #define EM_CURRENT EM_X86_64
 #endif
 
-/* elf_interp_trusted — gate a PT_INTERP interpreter BEFORE loading it.
- *
- * The interpreter's entry point becomes the process's actual RIP, and it runs
- * inside a process that already holds whatever caps the MAIN binary's path
- * policy granted. It used to be opened and loaded with no permission check of
- * any kind — not even the X_OK the main binary gets — and the cap policy is
- * applied only to the main binary's path, never the interpreter's. So a
- * policy-privileged binary B (executable but not writable by the attacker)
- * whose PT_INTERP named a path the attacker CAN write let them run their own
- * ELF with B's capabilities: the classic setuid-interpreter attack. Latent in
- * a default install only because the shipped /lib/ld-musl* is root-owned.
- *
- * Require: resolvable on the root fs, executable by the caller, root-owned,
- * and not group/world-writable. If the main image receives policy authority,
- * require the interpreter to be in the same inode-backed protected set; uid 0
- * ownership alone is cosmetic and does not make owner-writable code immutable.
- *
- * Returns 1 if the interpreter may be loaded, 0 to refuse. */
-int
-elf_interp_trusted(const char *interp, uint16_t uid, uint16_t gid,
+/* elf_interp_trusted — a PT_INTERP image runs first with the main
+ * executable's authority. Check the owner and mode of the opened inode.
+ * The VFS sets PROTECTED under the same filesystem lock as path resolution,
+ * so the protection check also describes the file we are about to read. */
+static int
+elf_interp_trusted(const ext2_inode_t *inode, uint32_t kflags,
                    int require_protected)
 {
-    uint32_t ino;
-    ext2_inode_t in;
+    return inode->i_uid == 0 && !(inode->i_mode & 0022) &&
+           (!require_protected || (kflags & VFS_KF_PROTECTED));
+}
 
-    if (!interp || !g_rootfs || !g_rootfs->open || !g_rootfs->read_inode)
-        return 0;
-    if (require_protected &&
-        (!g_rootfs->path_under_protected ||
-         !g_rootfs->path_under_protected(interp)))
-        return 0;
-    if (g_rootfs->open(interp, &ino) != 0)
-        return 0;                     /* not on the root fs — refuse, as exec
-                                       * already does for backends with no
-                                       * executable bit to consult */
-    if (!g_rootfs->check_perm || g_rootfs->check_perm(ino, uid, gid, 1) != 0)
-        return 0;                     /* not executable by the caller */
-    if (g_rootfs->read_inode(ino, &in) != 0)
-        return 0;
-    if (in.i_uid != 0)
-        return 0;                     /* must be root-owned */
-    if (in.i_mode & 0022)
-        return 0;                     /* group- or world-writable */
-    return 1;
+int
+elf_read_image(const char *path, uint16_t uid, uint16_t gid,
+               enum elf_image_kind kind, void **buf, uint64_t *pages)
+{
+    vfs_file_t file;
+    int rc = vfs_open(path, VFS_O_RDONLY, 0, &file);
+    if (rc != 0)
+        return rc;
+
+    /* Resolve X_OK against the open file, including on shebang reloads.
+     * A device, pseudo-file or non-root mount has no rootfs inode and
+     * must never reach ->read. Preserve ENOENT for absent paths above. */
+    rc = -ENOEXEC;
+    if (file.kflags & VFS_KF_NOEXEC)
+        goto close;
+    rc = -EACCES;
+    uint32_t ino = g_rootfs->ino_of(file.ops, file.priv);
+    ext2_inode_t inode;
+    if (!ino || g_rootfs->check_perm(ino, uid, gid, 1) != 0 ||
+        g_rootfs->read_inode(ino, &inode) != 0 ||
+        (inode.i_mode & S_IFMT) != S_IFREG)
+        goto close;
+    if (kind != ELF_PROGRAM &&
+        !elf_interp_trusted(&inode, file.kflags, kind == ELF_PROTECTED_INTERPRETER)) {
+        printk("[ELF] refused untrusted PT_INTERP: %s\n", path);
+        goto close;
+    }
+
+    rc = -ENOEXEC;
+    if (!file.ops->read || !file.size || file.size > INT32_MAX)
+        goto close;
+    uint64_t n = (file.size + AEGIS_PAGE_SIZE - 1) / AEGIS_PAGE_SIZE;
+    void *data = kva_alloc_pages(n);
+    if (!data) {
+        rc = -ENOMEM;
+        goto close;
+    }
+    rc = file.ops->read(file.priv, data, 0, file.size);
+    if (rc < 0 || (uint64_t)rc != file.size) {
+        kva_free_pages(data, n);
+        rc = -EIO;
+        goto close;
+    }
+    *buf = data;
+    *pages = n;
+close:
+    if (file.ops->close) file.ops->close(file.priv);
+    return rc;
+}
+
+int
+elf_load_interp(struct aegis_process *proc, const char *path,
+                uint16_t uid, uint16_t gid, int require_protected,
+                uint64_t *entry)
+{
+    void *buf;
+    uint64_t pages;
+    int size = elf_read_image(path, uid, gid,
+        require_protected ? ELF_PROTECTED_INTERPRETER : ELF_INTERPRETER,
+        &buf, &pages);
+    if (size < 0)
+        return size;
+    elf_load_result_t interp;
+    int rc = elf_load(proc, proc->pml4_phys, buf, (size_t)size, INTERP_BASE, &interp);
+    kva_free_pages(buf, pages);
+    if (rc != 0)
+        return -ENOEXEC;
+    *entry = interp.entry;
+    return 0;
+}
+
+void
+elf_build_auxv(elf_auxv_t *auxv, const elf_load_result_t *image,
+               uint64_t random_va, int secure)
+{
+    uint64_t *w = auxv->words;
+    size_t n = 0;
+    w[n++] = 3;  w[n++] = image->phdr_va;       /* AT_PHDR */
+    w[n++] = 5;  w[n++] = image->phdr_count;    /* AT_PHNUM */
+    w[n++] = 6;  w[n++] = AEGIS_PAGE_SIZE;      /* AT_PAGESZ */
+    w[n++] = 9;  w[n++] = image->entry;         /* AT_ENTRY (main executable) */
+    w[n++] = 25; w[n++] = random_va;            /* AT_RANDOM */
+    /* Static musl also needs the stride to find PT_TLS at startup. */
+    w[n++] = 4;  w[n++] = sizeof(Elf64_Phdr);   /* AT_PHENT */
+    if (image->interp[0]) {
+        w[n++] = 7; w[n++] = INTERP_BASE;        /* AT_BASE */
+    }
+    auxv->secure_index = 0;
+    if (secure != ELF_AUXV_NO_SECURE) {
+        w[n++] = 23;                            /* AT_SECURE */
+        auxv->secure_index = n;
+        w[n++] = secure;
+    }
+    w[n++] = 0; w[n++] = 0;                     /* AT_NULL */
+    auxv->nwords = n;
 }
 
 int

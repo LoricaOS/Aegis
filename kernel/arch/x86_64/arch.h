@@ -142,6 +142,12 @@ int arch_get_module2(uint64_t *phys_out, uint64_t *size_out);
  * firmware on the desktop/graphical ISOs). Returns 1 if found, 0 if not. */
 int arch_get_module3(uint64_t *phys_out, uint64_t *size_out);
 
+#ifdef CONFIG_NVIDIA_FIRMWARE
+/* Boot-only Limine firmware bundle. Both outputs are zero when absent.
+ * The NVIDIA driver releases the reserved pages after consuming the data. */
+void arch_get_module4(uint64_t *phys_out, uint64_t *size_out);
+#endif
+
 /* arch_get_cmdline — return kernel command line from multiboot2 tag.
  * Returns pointer to static buffer (empty string if no cmdline tag). */
 const char *arch_get_cmdline(void);
@@ -217,6 +223,9 @@ struct aegis_task_t;
  * again with that task as the incoming argument. */
 void ctx_switch(struct aegis_task_t *outgoing, struct aegis_task_t *incoming);
 
+/* Best-effort wakeup for a remote idle CPU. May be called under sched_lock. */
+void arch_wake_idle_cpu(unsigned cpu);
+
 /* Number of callee-saved register slots pushed by ctx_switch.
  * x86-64: rbx, rbp, r12-r15 (6) + return address (1) = 7 slots.
  * sched_spawn must build a matching frame. */
@@ -252,14 +261,9 @@ uint64_t arch_tsc_hz(void);
  * temp-name entropy depend on this being fine-grained. */
 uint64_t arch_clock_mono_ns(void);
 
-/* arch_clock_gettime — returns {seconds, nanoseconds} since Unix epoch.
- * seconds = epoch_offset + ticks/100, nanoseconds = (ticks%100)*10000000.
- * epoch_offset is set by arch_clock_settime (NTP daemon). */
+/* Wall time since Unix epoch. Setting it leaves the monotonic clock alone. */
 void arch_clock_gettime(uint64_t *sec, uint64_t *nsec);
-
-/* arch_clock_settime — set wall clock epoch offset from current ticks.
- * Called by sys_clock_settime after NTP sync. */
-void arch_clock_settime(uint64_t sec);
+void arch_clock_settime(uint64_t sec, uint64_t nsec);
 
 /* Request a clean shutdown. Sets a flag checked by pit_handler on the next
  * timer tick; actual arch_debug_exit is deferred to ISR context (IF=0) to
@@ -328,8 +332,14 @@ void arch_smep_init(void);
  * Clears CR0.EM, sets CR0.MP, sets CR4.OSFXSR + CR4.OSXMMEXCPT.
  * Must be called before sched_start() so that user processes can execute
  * SSE instructions without triggering #UD (exception 6).
- * The kernel itself is compiled -mno-sse and never touches XMM registers. */
+ * Kernel C is compiled with -mno-sse. */
 void arch_sse_init(void);
+/* Apply the shared user register format before entering the scheduler. */
+void arch_xstate_activate(void);
+
+/* One AES-256 block using the existing encryption round keys. Only on
+ * CPUs with has_aesni, with interrupts masked and resident kernel buffers. */
+void x86_aes256_block(uint8_t *data, const uint8_t *round_keys, int encrypt);
 
 /* Set to 1 by arch_smap_init() after successfully enabling CR4.SMAP.
  * Checked by arch_stac/arch_clac to avoid #UD on CPUs without SMAP. */

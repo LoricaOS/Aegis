@@ -86,19 +86,20 @@ freelist_insert(uint64_t va, uint64_t n)
     s_nfree = (int)fl.count;
 }
 
-/* Undo a partially mapped allocation and return its whole reserved VA range.
- * No allocator locks nest: VMM/PMM work finishes before taking kva_lock. */
+/* Rollback and normal teardown both release the whole reservation. Only
+ * the mapped prefix of the usable range owns frames; never look up the
+ * guard PTE. Publish one free extent, after the ranged shootdown. */
 static void
-rollback_alloc(uint64_t base, uint64_t reserved, uint64_t mapped)
+release_pages(uint64_t base, uint64_t reserved, uint64_t first, uint64_t mapped)
 {
     for (uint64_t i = 0; i < mapped; i++) {
-        uint64_t va = base + i * 4096UL;
+        uint64_t va = first + i * 4096UL;
         uint64_t phys = vmm_phys_of(va);
         vmm_unmap_page_noshoot(va);
         pmm_free_page(phys);
     }
     if (mapped)
-        tlb_shootdown_kernel(base, base + mapped * 4096UL);
+        tlb_shootdown_kernel(first, first + mapped * 4096UL);
     irqflags_t fl = spin_lock_irqsave(&kva_lock);
     freelist_insert(base, reserved);
     spin_unlock_irqrestore(&kva_lock, fl);
@@ -116,39 +117,48 @@ rollback_mapping(uint64_t base, uint64_t reserved, uint64_t mapped)
     spin_unlock_irqrestore(&kva_lock, fl);
 }
 
-void *
-kva_alloc_pages(uint64_t n)
+static void *
+alloc_pages(uint64_t n, uint64_t guard)
 {
-    if (n == 0) return NULL;
+    if (!n || n > UINT64_MAX - guard) return NULL;
+    uint64_t reserved = n + guard;
 
     /* Try freelist first (under kva_lock), fall back to bump. */
     irqflags_t fl = spin_lock_irqsave(&kva_lock);
-    uint64_t base = freelist_alloc(n);
+    uint64_t base = freelist_alloc(reserved);
     if (!base) {
-        if (n > (UINT64_MAX - s_kva_next) / 4096UL) {
+        if (reserved > (UINT64_MAX - s_kva_next) / 4096UL) {
             spin_unlock_irqrestore(&kva_lock, fl);
             return NULL;
         }
         base = s_kva_next;
-        s_kva_next += n * 4096UL;
+        s_kva_next += reserved * 4096UL;
     }
     spin_unlock_irqrestore(&kva_lock, fl);
 
-    uint64_t i;
-    for (i = 0; i < n; i++) {
+    uint64_t first = base + guard * 4096UL;
+    for (uint64_t i = 0; i < n; i++) {
         uint64_t phys = pmm_alloc_page();
-        if (!phys) {
-            rollback_alloc(base, n, i);
-            return NULL;
-        }
-        if (vmm_try_map_page(base + i * 4096UL, phys,
-                             VMM_FLAG_WRITABLE) < 0) {
-            pmm_free_page(phys);
-            rollback_alloc(base, n, i);
+        if (!phys || vmm_try_map_page(first + i * 4096UL, phys,
+                                      VMM_FLAG_WRITABLE) < 0) {
+            if (phys) pmm_free_page(phys);
+            release_pages(base, reserved, first, i);
             return NULL;
         }
     }
-    return (void *)base;
+    return (void *)first;
+}
+
+void *
+kva_alloc_pages(uint64_t n)
+{
+    return alloc_pages(n, 0);
+}
+
+void *
+kva_alloc_stack(uint64_t n)
+{
+    return alloc_pages(n, 1);
 }
 
 /* Shared body for the two <4GB DMA-pool allocators. map_flags selects the
@@ -195,12 +205,12 @@ kva_alloc_pages_low_flags(uint64_t n, uint64_t map_flags)
              * freelist insert takes kva_lock. They must NOT nest, so the
              * freelist_insert runs AFTER the loop with no other lock held —
              * identical to the kva_free_pages discipline below. */
-            rollback_alloc(base, n, i);
+            release_pages(base, n, base, i);
             return NULL;
         }
         if (vmm_try_map_page(base + i * 4096UL, phys, map_flags) < 0) {
             pmm_free_page(phys);
-            rollback_alloc(base, n, i);
+            release_pages(base, n, base, i);
             return NULL;
         }
     }
@@ -294,23 +304,13 @@ kva_page_phys(void *va)
 void
 kva_free_pages(void *va, uint64_t n)
 {
-    uint64_t addr = (uint64_t)(uintptr_t)va;
-    uint64_t i;
-    /* Clear all PTEs first, then ONE ranged cross-CPU shootdown — the old
-     * per-page vmm_unmap_page broadcast an IPI + ack spin per page, so a
-     * 14-page task teardown cost 14 shootdowns. */
-    for (i = 0; i < n; i++) {
-        uint64_t page_va = addr + i * 4096UL;
-        uint64_t phys    = vmm_phys_of(page_va);
-        vmm_unmap_page_noshoot(page_va);
-        pmm_free_page(phys);
-    }
-    tlb_shootdown_kernel(addr, addr + n * 4096UL);
+    release_pages((uint64_t)va, n, (uint64_t)va, n);
+}
 
-    /* Return VA range to freelist for reuse */
-    irqflags_t fl = spin_lock_irqsave(&kva_lock);
-    freelist_insert(addr, n);
-    spin_unlock_irqrestore(&kva_lock, fl);
+void
+kva_free_stack(void *base, uint64_t n)
+{
+    release_pages((uint64_t)base - 4096UL, n + 1, (uint64_t)base, n);
 }
 
 void

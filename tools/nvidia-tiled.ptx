@@ -1,0 +1,116 @@
+// Row-major FP32 C[M,N] = A[M,K] * B[K,N] on GB205.
+// Flatten the 16x16 output tiles into a one-dimensional grid, X first.
+// Each group of 128 threads stages 16x8 and 8x16 panels in shared memory.
+.version 8.7
+.target sm_120
+.address_size 64
+
+.visible .entry aegis_tiled(
+    .param .u64 lhs,
+    .param .u64 rhs,
+    .param .u64 dst,
+    .param .u32 m,
+    .param .u32 n,
+    .param .u32 k
+)
+.reqntid 128, 1, 1
+{
+    .shared .align 16 .b8 panels[1024];
+    .reg .pred %a_row_ok, %col_ok, %load_a, %load_b, %store, %again;
+    .reg .u32 %lane, %block, %m, %n, %k, %tiles, %tile_row, %tile_col;
+    .reg .u32 %r, %c, %row0, %row1, %col, %a_row, %a_lane;
+    .reg .u32 %base, %remaining, %a_col, %b_row, %d;
+    .reg .u32 %shared, %write, %read_a, %read_b;
+    .reg .u64 %a, %b, %out, %col64, %index, %addr;
+    .reg .f32 %x0, %x1, %y, %acc0, %acc1;
+
+    ld.param.u64 %a, [lhs];
+    ld.param.u64 %b, [rhs];
+    ld.param.u64 %out, [dst];
+    ld.param.u32 %m, [m];
+    ld.param.u32 %n, [n];
+    ld.param.u32 %k, [k];
+    mov.u32 %lane, %tid.x;
+    mov.u32 %block, %ctaid.x;
+
+    // Recover the two tile coordinates. N is positive.
+    sub.u32 %tiles, %n, 1;
+    shr.u32 %tiles, %tiles, 4;
+    add.u32 %tiles, %tiles, 1;
+    div.u32 %tile_row, %block, %tiles;
+    rem.u32 %tile_col, %block, %tiles;
+    shl.b32 %tile_row, %tile_row, 4;
+    shl.b32 %tile_col, %tile_col, 4;
+
+    // Each thread owns two rows and one column. It stages one element
+    // of each input, even when its own output lies outside the matrix.
+    shr.u32 %r, %lane, 4;
+    and.b32 %c, %lane, 15;
+    add.u32 %row0, %tile_row, %r;
+    add.u32 %row1, %row0, 8;
+    add.u32 %col, %tile_col, %c;
+    cvt.u64.u32 %col64, %col;
+    shr.u32 %a_row, %lane, 3;
+    add.u32 %a_row, %tile_row, %a_row;
+    and.b32 %a_lane, %lane, 7;
+    setp.lt.u32 %a_row_ok, %a_row, %m;
+    setp.lt.u32 %col_ok, %col, %n;
+    mov.u32 %shared, panels;
+    mad.lo.u32 %write, %lane, 4, %shared;
+    mov.f32 %acc0, 0f00000000;
+    mov.f32 %acc1, 0f00000000;
+    mov.u32 %base, 0;
+
+panel:
+    // Zero-fill both fringes. No thread exits before the final barrier.
+    add.u32 %a_col, %base, %a_lane;
+    add.u32 %b_row, %base, %r;
+    setp.lt.and.u32 %load_a, %a_col, %k, %a_row_ok;
+    setp.lt.and.u32 %load_b, %b_row, %k, %col_ok;
+    cvt.u64.u32 %index, %a_col;
+    mad.wide.u32 %index, %a_row, %k, %index;
+    shl.b64 %index, %index, 2;
+    add.u64 %addr, %a, %index;
+    mov.f32 %x0, 0f00000000;
+    @%load_a ld.global.f32 %x0, [%addr];
+    mad.wide.u32 %index, %b_row, %n, %col64;
+    shl.b64 %index, %index, 2;
+    add.u64 %addr, %b, %index;
+    mov.f32 %y, 0f00000000;
+    @%load_b ld.global.f32 %y, [%addr];
+    st.shared.f32 [%write], %x0;
+    st.shared.f32 [%write+512], %y;
+    bar.sync 0;
+
+    mad.lo.u32 %read_a, %r, 32, %shared;
+    mad.lo.u32 %read_b, %c, 4, %shared;
+    mov.u32 %d, 0;
+dot:
+    ld.shared.f32 %x0, [%read_a];
+    ld.shared.f32 %x1, [%read_a+256];
+    ld.shared.f32 %y, [%read_b+512];
+    fma.rn.f32 %acc0, %x0, %y, %acc0;
+    fma.rn.f32 %acc1, %x1, %y, %acc1;
+    add.u32 %read_a, %read_a, 4;
+    add.u32 %read_b, %read_b, 64;
+    add.u32 %d, %d, 1;
+    setp.lt.u32 %again, %d, 8;
+    @%again bra dot;
+
+    // Protect shared reads from the next panel's cooperative stores.
+    bar.sync 0;
+    sub.u32 %remaining, %k, %base;
+    add.u32 %base, %base, 8;
+    setp.gt.u32 %again, %remaining, 8;
+    @%again bra panel;
+
+    mad.wide.u32 %index, %row0, %n, %col64;
+    shl.b64 %index, %index, 2;
+    add.u64 %addr, %out, %index;
+    setp.lt.and.u32 %store, %row0, %m, %col_ok;
+    @%store st.global.f32 [%addr], %acc0;
+    mad.wide.u32 %addr, %n, 32, %addr;
+    setp.lt.and.u32 %store, %row1, %m, %col_ok;
+    @%store st.global.f32 [%addr], %acc1;
+    ret;
+}

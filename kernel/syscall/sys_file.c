@@ -1,18 +1,20 @@
 /* sys_file.c — File and filesystem syscalls */
 #include "sys_impl.h"
 #include "fs_ops.h"
+#include "mount.h"
 #include "sched.h"
 #include "proc.h"
 #include "vfs.h"
 #include "ext2.h"
 #include "pipe.h"
+#include "console.h"
 #include "kbd_vfs.h"
 #include "tty.h"
 #include "kva.h"
 #include "socket.h"
 #include "unix_socket.h"
 #include "pty.h"
-#include "nvme.h"
+#include "blkdev.h"
 
 static void
 init_directory_cap(vfs_file_t *f)
@@ -25,26 +27,31 @@ init_directory_cap(vfs_file_t *f)
     }
 }
 
-static uint64_t
-install_opened(aegis_process_t *proc, vfs_file_t *opened, uint32_t flags)
+/* Reserve the number before the VFS can create or truncate a file. Do not
+ * hold the table lock over filesystem I/O or publish a half-open file. */
+static int
+reserve_open(fd_table_t *table)
 {
-    opened->flags = flags;
-    if (flags & VFS_O_CLOEXEC)
-        opened->flags |= VFS_FD_CLOEXEC;
-    uint64_t fd;
-    irqflags_t fl = spin_lock_irqsave(&proc->fd_table->lock);
-    for (fd = 0; fd < PROC_MAX_FDS; fd++)
-        if (!proc->fd_table->fds[fd].ops)
-            break;
-    if (fd < PROC_MAX_FDS)
-        proc->fd_table->fds[fd] = *opened;
-    spin_unlock_irqrestore(&proc->fd_table->lock, fl);
-    if (fd == PROC_MAX_FDS) {
-        if (opened->ops && opened->ops->close)
-            opened->ops->close(opened->priv);
-        return SYS_ERR(EMFILE);
-    }
+    irqflags_t fl = spin_lock_irqsave(&table->lock);
+    int fd = fd_first_free_locked(table, 0);
+    if (fd >= 0) table->opening[fd] = 1;
+    spin_unlock_irqrestore(&table->lock, fl);
     return fd;
+}
+
+static uint64_t
+finish_open(fd_table_t *table, int fd, int rc, vfs_file_t *opened, uint32_t flags)
+{
+    if (rc >= 0) {
+        opened->flags = flags;
+        if (flags & VFS_O_CLOEXEC)
+            opened->flags |= VFS_FD_CLOEXEC;
+    }
+    irqflags_t fl = spin_lock_irqsave(&table->lock);
+    if (rc >= 0) table->fds[fd] = *opened;
+    table->opening[fd] = 0;
+    spin_unlock_irqrestore(&table->lock, fl);
+    return (uint64_t)(int64_t)(rc < 0 ? rc : fd);
 }
 
 /*
@@ -205,22 +212,19 @@ sys_open(uint64_t arg1, uint64_t arg2, uint64_t arg3)
             return SYS_ERR(EPERM); /* installing into the system tree needs CAP_KIND_INSTALL */
     }
 
-    /* Construct the complete descriptor off-table. Publishing ops first and
-     * filling flags/kflags afterward exposed a partially initialized slot to
-     * CLONE_FILES peers; choosing a free slot before vfs_open also let another
-     * opener claim it and be overwritten here. */
+    int fd = reserve_open(proc->fd_table);
+    if (fd < 0) return SYS_ERR(EMFILE);
     vfs_file_t opened;
     __builtin_memset(&opened, 0, sizeof(opened));
     int r = vfs_open_ex(kpath, (int)arg2, (uint16_t)(arg3 & 0777u & ~proc->umask),
                         &opened, has_install);
-    if (r < 0)
-        return (uint64_t)(int64_t)r;
-    /* Mark an AUTH-gated fd so SCM_RIGHTS can't launder secret-read authority
-     * (vfs_open set kflags to PROTECTED-or-0; OR our bit in, don't clobber). */
-    if (auth_gated)
-        opened.kflags |= VFS_KF_AUTH_GATED;
-    init_directory_cap(&opened);
-    return install_opened(proc, &opened, (uint32_t)arg2);
+    if (r >= 0) {
+        /* Keep the backend's flags when adding the auth marker. */
+        if (auth_gated)
+            opened.kflags |= VFS_KF_AUTH_GATED;
+        init_directory_cap(&opened);
+    }
+    return finish_open(proc->fd_table, fd, r, &opened, (uint32_t)arg2);
 }
 
 /*
@@ -284,6 +288,11 @@ sys_openat(uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4)
 
     int has_install = cap_check(proc->caps, CAP_TABLE_SIZE, CAP_KIND_INSTALL,
                                 CAP_RIGHTS_WRITE) == 0;
+    int fd = reserve_open(proc->fd_table);
+    if (fd < 0) {
+        fd_table_unpin(&pin);
+        return SYS_ERR(EMFILE);
+    }
     vfs_file_t opened;
     __builtin_memset(&opened, 0, sizeof(opened));
     irqflags_t nsfl = g_rootfs->lock();
@@ -310,9 +319,7 @@ sys_openat(uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4)
     }
     g_rootfs->unlock(nsfl);
     fd_table_unpin(&pin);
-    if (rc < 0)
-        return (uint64_t)(int64_t)rc;
-    return install_opened(proc, &opened, (uint32_t)arg3);
+    return finish_open(proc->fd_table, fd, rc, &opened, (uint32_t)arg3);
 }
 
 /* ── stat / access / nanosleep ────────────────────────────────────────── */
@@ -386,8 +393,7 @@ sys_getcwd(uint64_t buf_ptr, uint64_t size)
     while (proc->cwd[len]) len++;
     len++;  /* include null terminator */
     if (size < len) return SYS_ERR(ERANGE);
-    if (!user_ptr_valid(buf_ptr, len)) return SYS_ERR(EFAULT);
-    copy_to_user((void *)(uintptr_t)buf_ptr, proc->cwd, len);
+    if (!copy_to_user_checked_(buf_ptr, proc->cwd, len)) return SYS_ERR(EFAULT);
     return len;  /* raw syscall returns byte count, not pointer */
 }
 
@@ -396,56 +402,48 @@ sys_getcwd(uint64_t buf_ptr, uint64_t size)
  *
  * arg1 = user pointer to null-terminated path
  *
- * Copies path to kernel buffer, validates it exists and is a directory
- * via vfs_stat_path, then updates proc->cwd.
- * Returns 0 on success, -EFAULT if pointer invalid, -ENOENT if not found,
- * -ENOTDIR if path exists but is not a directory.
+ * Store a canonical absolute directory so getcwd and subsequent relative
+ * lookups agree, including when ".." crosses a virtual mount point.
  */
 uint64_t
 sys_chdir(uint64_t path_ptr)
 {
     aegis_process_t *proc = current_proc();
-    if (!user_ptr_valid(path_ptr, 1)) return SYS_ERR(EFAULT);
-
-    char kpath[256];
-    uint64_t i;
-    for (i = 0; i < 255; i++) {
-        if (!user_ptr_valid(path_ptr + i, 1))
-            return SYS_ERR(EFAULT);
-        char c;
-        copy_from_user(&c, (const void *)(uintptr_t)(path_ptr + i), 1);
-        kpath[i] = c;
-        if (c == '\0') break;
-    }
-    kpath[255] = '\0';
-
-    /* Resolve a relative path against proc->cwd. sys_chdir previously stat'd
-     * the raw path and stored it verbatim — so chdir(".ssh") stat'd ".ssh"
-     * relative to nothing and failed. tinysshd does exactly that. (No "."/".."
-     * normalization yet — not needed by current callers.) */
-    char apath[256];
-    if (kpath[0] != '/') {
-        uint64_t n = 0;
-        for (i = 0; proc->cwd[i] && n < 255; i++) apath[n++] = proc->cwd[i];
-        if (n == 0)                       apath[n++] = '/';
-        if (apath[n - 1] != '/' && n < 255) apath[n++] = '/';
-        for (i = 0; kpath[i] && n < 255; i++) apath[n++] = kpath[i];
-        apath[n] = '\0';
-    } else {
-        for (i = 0; i < 256; i++) { apath[i] = kpath[i]; if (!kpath[i]) break; }
-        apath[255] = '\0';
+    /* Leave space to prepend even a full-length cwd. A relative ".." can
+     * temporarily exceed the cwd limit and still resolve to a short path. */
+    char full[2 * sizeof(proc->cwd) + 1], resolved[sizeof(full)];
+    char *arg = full + sizeof(proc->cwd);
+    SC_PROPAGATE(copy_path_from_user(arg, path_ptr, sizeof(proc->cwd) + 1));
+    if (!*arg) return SYS_ERR(ENOENT);
+    char *start = arg;
+    if (*arg != '/') {
+        size_t n = __builtin_strlen(proc->cwd);
+        start -= n + 1;
+        __builtin_memcpy(start, proc->cwd, n);
+        start[n] = '/';
     }
 
-    /* Validate path exists and is a directory */
-    k_stat_t st;
-    if (vfs_stat_path(apath, &st) != 0) return SYS_ERR(ENOENT);
-    if ((st.st_mode & S_IFMT) != S_IFDIR) return SYS_ERR(ENOTDIR);
-
-    for (i = 0; i < 256; i++) {
-        proc->cwd[i] = apath[i];
-        if (apath[i] == '\0') break;
+    /* Check each directory before ".." removes it, then the final target.
+     * Otherwise "missing/.." and "file/.." would both succeed. */
+    for (char *p = arg; ; ) {
+        while (*p == '/') p++;
+        if (!*p || (p[0] == '.' && p[1] == '.' && (!p[2] || p[2] == '/'))) {
+            char saved = *p;
+            *p = '\0';
+            path_canonicalize(start, resolved, sizeof(resolved));
+            *p = saved;
+            size_t len = __builtin_strlen(resolved);
+            if (len >= sizeof(proc->cwd)) return SYS_ERR(ENAMETOOLONG);
+            k_stat_t st;
+            SC_PROPAGATE(vfs_stat_path(resolved, &st));
+            if ((st.st_mode & S_IFMT) != S_IFDIR) return SYS_ERR(ENOTDIR);
+            if (!saved) {
+                __builtin_memcpy(proc->cwd, resolved, len + 1);
+                return 0;
+            }
+        }
+        while (*p && *p != '/') p++;
     }
-    return 0;
 }
 
 /* On aarch64 musl's `struct kstat` (arch/aarch64/kstat.h) orders the header
@@ -587,9 +585,13 @@ sys_access(uint64_t arg1, uint64_t arg2)
 
     /* F_OK (mode==0): existence check only */
     if (arg2 == 0) return 0;
+    if (mount_covers(path) == MOUNT_FS_DISK) {
+        aegis_process_t *pr = current_proc();
+        unsigned shift = pr->uid == ks.st_uid ? 6 : pr->gid == ks.st_gid ? 3 : 0;
+        return ((ks.st_mode >> shift) & arg2) == arg2 ? 0 : SYS_ERR(EACCES);
+    }
 
-    /* For ext2 files, check permission bits via ext2_check_perm.
-     * Non-ext2 files (procfs, /dev, initrd): just check existence. */
+    /* The root filesystem checks permissions for paths it resolves. */
     uint32_t ino = 0;
     if (g_rootfs->open(path, &ino) == 0) {
         aegis_process_t *proc = current_proc();
@@ -608,67 +610,51 @@ sys_access(uint64_t arg1, uint64_t arg2)
  *
  * arg1 = fd, arg2 = request, arg3 = arg (user pointer or value)
  *
- * TIOCGWINSZ (0x5413): return {rows=25, cols=80, 0, 0}
- * TIOCGPGRP  (0x540F): return foreground PID
- * FIONREAD   (0x541B): for pipes, return bytes available; others return 0
- * All others: return -ENOTTY
+ * Dispatch on the pinned file's ops. Unsupported requests return ENOTTY
+ * before touching the caller's buffer, including isatty's TIOCGWINSZ probe.
  */
 uint64_t
 sys_ioctl(uint64_t arg1, uint64_t arg2, uint64_t arg3)
 {
     aegis_process_t *proc = current_proc();
+    if (arg1 >= PROC_MAX_FDS)
+        return SYS_ERR(EBADF);
     fd_table_pin_t pin __attribute__((cleanup(fd_table_unpin))) = {0};
     if (!fd_table_pin(proc->fd_table, (int)arg1, &pin))
         return SYS_ERR(EBADF);
     vfs_file_t *f = &pin.file;
 
-    /* Determine if this fd has an associated tty_t */
-    tty_t *tty = (tty_t *)0;
-    if (kbd_vfs_is_tty(f))
-        tty = tty_console();
-    else if (pty_is_slave(f))
-        tty = pty_get_tty(f);
-
-    switch ((uint32_t)arg2) {
-    case TIOCGWINSZ: {
-        if (tty)
-            return (uint64_t)(int64_t)tty_ioctl(tty, (uint32_t)arg2, arg3);
-        uint16_t ws[4] = { 25, 80, 0, 0 };
-        if (!user_ptr_valid(arg3, sizeof(ws)))
-            return SYS_ERR(EFAULT);
-        copy_to_user((void *)(uintptr_t)arg3, ws, sizeof(ws));
-        return 0;
-    }
+    uint32_t cmd = (uint32_t)arg2;
+    switch (cmd) {
+    case TIOCGWINSZ:
+    case TIOCSWINSZ:
     case TIOCGPGRP:
-        if (!tty) return SYS_ERR(ENOTTY);
-        return (uint64_t)(int64_t)tty_ioctl(tty, (uint32_t)arg2, arg3);
     case TCGETS:
-        if (!tty) return SYS_ERR(ENOTTY);
-        return (uint64_t)(int64_t)tty_ioctl(tty, (uint32_t)arg2, arg3);
     case TCSETS:
     case TCSETSW:
     case TCSETSF:
-        if (!tty) return SYS_ERR(ENOTTY);
-        return (uint64_t)(int64_t)tty_ioctl(tty, (uint32_t)arg2, arg3);
     case TIOCSPGRP:
+    case TIOCSCTTY: {
+        /* Console output can query the size. PTY masters share the
+         * slave's size, but neither gains job or termios controls. */
+        tty_t *tty = (tty_t *)0;
+        if (kbd_vfs_is_tty(f) ||
+            (cmd == TIOCGWINSZ && f->ops == console_open()->ops))
+            tty = tty_console();
+        else if (pty_is_slave(f))
+            tty = pty_get_tty(f);
+        else if ((cmd == TIOCGWINSZ || cmd == TIOCSWINSZ) && pty_is_master(f))
+            tty = &((pty_pair_t *)f->priv)->tty;
         if (!tty) return SYS_ERR(ENOTTY);
-        return (uint64_t)(int64_t)tty_ioctl(tty, (uint32_t)arg2, arg3);
-    case TIOCSCTTY:
-        if (!tty) return SYS_ERR(ENOTTY);
-        return (uint64_t)(int64_t)tty_ioctl(tty, (uint32_t)arg2, arg3);
-    case TIOCSWINSZ: { /* 0x5414 */
-        tty_t *ws_tty = tty;
-        if (pty_is_master(f))
-            ws_tty = &((pty_pair_t *)f->priv)->tty;
-        if (!ws_tty) return SYS_ERR(ENOTTY);
-        return (uint64_t)(int64_t)tty_ioctl(ws_tty, (uint32_t)arg2, arg3);
+        return sc_ret(tty_ioctl(tty, cmd, arg3));
     }
     case 0x541BU: { /* FIONREAD — bytes available in pipe */
-        int32_t avail = 0;
-        if (f->ops == &g_pipe_read_ops) {
-            pipe_t *p = (pipe_t *)f->priv;
-            avail = (int32_t)p->count;
-        }
+        if (f->ops != &g_pipe_read_ops)
+            return SYS_ERR(ENOTTY);
+        pipe_t *p = (pipe_t *)f->priv;
+        irqflags_t fl = spin_lock_irqsave(&p->lock);
+        int32_t avail = (int32_t)p->count;
+        spin_unlock_irqrestore(&p->lock, fl);
         COPY_TO_USER(arg3, &avail);
         return 0;
     }
@@ -734,11 +720,8 @@ fd_dup_lowest(fd_table_t *table, uint32_t oldfd, uint32_t floor,
         spin_unlock_irqrestore(&table->lock, fl);
         return -EBADF;
     }
-    uint32_t newfd;
-    for (newfd = floor; newfd < PROC_MAX_FDS; newfd++)
-        if (!table->fds[newfd].ops)
-            break;
-    if (newfd == PROC_MAX_FDS) {
+    int newfd = fd_first_free_locked(table, floor);
+    if (newfd < 0) {
         spin_unlock_irqrestore(&table->lock, fl);
         return -EMFILE;
     }
@@ -769,6 +752,10 @@ fd_dup_exact(fd_table_t *table, uint32_t oldfd, uint32_t newfd,
         spin_unlock_irqrestore(&table->lock, fl);
         return reject_same ? -EINVAL : (int)newfd;
     }
+    if (table->opening[newfd]) {
+        spin_unlock_irqrestore(&table->lock, fl);
+        return -EBUSY;
+    }
 
     /* Take the source reference before detaching the target. This is required
      * when both descriptors name the same backing object and target close
@@ -795,21 +782,22 @@ fd_dup_exact(fd_table_t *table, uint32_t oldfd, uint32_t newfd,
  *
  * arg1 = fd, arg2 = cmd, arg3 = arg
  *
- * F_GETFL (3): return f->flags
- * F_SETFL (4): store arg & O_NONBLOCK into f->flags (O_NONBLOCK=0x800)
+ * F_GETFL (3): return the access mode and file status flags
+ * F_SETFL (4): update O_APPEND and O_NONBLOCK
  * F_GETFD (1): return FD_CLOEXEC (1) if set, 0 otherwise
  * F_SETFD (2): set or clear FD_CLOEXEC based on arg3 bit 0
- * F_DUPFD (0): find lowest fd >= arg, dup into it
+ * F_DUPFD (0), F_DUPFD_CLOEXEC (1030): duplicate to lowest fd >= arg
+ * Record locks (5-7, 36-38): return -EOPNOTSUPP
  * All others: return -EINVAL
  */
 uint64_t
 sys_fcntl(uint64_t arg1, uint64_t arg2, uint64_t arg3)
 {
     aegis_process_t *proc = current_proc();
+    if (arg1 >= PROC_MAX_FDS)
+        return SYS_ERR(EBADF);
 
     if (arg2 == 0 || arg2 == 1030) {
-        if (arg1 >= PROC_MAX_FDS)
-            return SYS_ERR(EBADF);
         if (arg3 >= PROC_MAX_FDS)
             return SYS_ERR(EINVAL);
         int new_fd = fd_dup_lowest(proc->fd_table, (uint32_t)arg1,
@@ -822,6 +810,13 @@ sys_fcntl(uint64_t arg1, uint64_t arg2, uint64_t arg3)
     if (!fd_table_pin(proc->fd_table, (int)arg1, &pin))
         return SYS_ERR(EBADF);
     vfs_file_t *f = &pin.file;
+    const uint32_t status_flags = VFS_O_APPEND | VFS_O_NONBLOCK;
+    /* Linux swaps the O_DIRECT and O_DIRECTORY bits between these ABIs. */
+#ifdef __aarch64__
+    const uint32_t o_direct = 0x10000U;
+#else
+    const uint32_t o_direct = 0x4000U;
+#endif
 
     switch (arg2) {
     case 1: /* F_GETFD — return FD_CLOEXEC (1) if set, 0 otherwise */
@@ -831,11 +826,15 @@ sys_fcntl(uint64_t arg1, uint64_t arg2, uint64_t arg3)
                                      VFS_FD_CLOEXEC,
                                      (arg3 & 1) ? VFS_FD_CLOEXEC : 0)
              ? 0 : SYS_ERR(EBADF);
-    case 3: /* F_GETFL */ return (uint64_t)f->flags;
+    case 3: /* F_GETFL */
+        return f->flags & (VFS_O_ACCMODE | status_flags);
     case 4: /* F_SETFL */
+        /* O_ASYNC, O_DIRECT and O_NOATIME require driver or filesystem
+         * support. Reject them before changing any supported flags. */
+        if (arg3 & (0x2000U | o_direct | 0x40000U))
+            return SYS_ERR(EOPNOTSUPP);
         if (!fd_table_update_flags(proc->fd_table, (int)arg1, &pin,
-                                   VFS_O_NONBLOCK,
-                                   (uint32_t)arg3 & VFS_O_NONBLOCK))
+                                   status_flags, (uint32_t)arg3 & status_flags))
             return SYS_ERR(EBADF);
         /* Also update socket nonblocking flag if fd is a socket */
         {
@@ -843,38 +842,25 @@ sys_fcntl(uint64_t arg1, uint64_t arg2, uint64_t arg3)
             if (sid2 != SOCK_NONE) {
                 sock_t *sk = sock_get(sid2);
                 if (sk)
-                    sk->nonblocking = (arg3 & 0x800U) ? 1 : 0;
+                    sk->nonblocking = (arg3 & VFS_O_NONBLOCK) ? 1 : 0;
             }
             uint32_t uid2 = unix_sock_id_from_file(f);
             if (uid2 != UNIX_NONE) {
                 unix_sock_t *us = unix_sock_get(uid2);
                 if (us)
-                    us->nonblocking = (arg3 & 0x800U) ? 1 : 0;
+                    us->nonblocking = (arg3 & VFS_O_NONBLOCK) ? 1 : 0;
             }
         }
         return 0;
-    /* Advisory record locking. Aegis has no multi-process file locking, but
-     * SQLite (Ladybird's cookie/storage store) locks its DB with fcntl and
-     * reports "disk I/O error" if the call returns EINVAL. Grant locks as
-     * no-ops and report GETLK as unlocked — correct for the only pattern here,
-     * a single writer owning its own database.
-     * ponytail: no-op locks; add real record locking only if concurrent
-     * writers ever contend on one file. */
-    case 6:   /* F_SETLK  — pretend the lock was acquired */
-    case 7:   /* F_SETLKW */
-    case 37:  /* F_OFD_SETLK  — open-file-description lock (SQLite WAL); same no-op */
-    case 38:  /* F_OFD_SETLKW */
-        return 0;
-    case 5:   /* F_GETLK  — report no conflicting lock (l_type = F_UNLCK) */
-    case 36: { /* F_OFD_GETLK */
-        short unlck = 2; /* F_UNLCK */
-        if (arg3) {
-            if (!user_ptr_valid(arg3, sizeof(unlck)))
-                return SYS_ERR(EFAULT);
-            copy_to_user((void *)(uintptr_t)arg3, &unlck, sizeof(unlck));
-        }
-        return 0;
-    }
+    /* Until the VFS tracks conflicting ranges, neither grant a lock nor
+     * report the range as unlocked. Leave the caller's struct flock alone. */
+    case 5:  /* F_GETLK */
+    case 6:  /* F_SETLK */
+    case 7:  /* F_SETLKW */
+    case 36: /* F_OFD_GETLK */
+    case 37: /* F_OFD_SETLK */
+    case 38: /* F_OFD_SETLKW */
+        return SYS_ERR(EOPNOTSUPP);
     default:
         return SYS_ERR(EINVAL);
     }
@@ -886,8 +872,7 @@ sys_fcntl(uint64_t arg1, uint64_t arg2, uint64_t arg3)
  * arg1 = fd, arg2 = offset, arg3 = whence (SEEK_SET=0, SEEK_CUR=1, SEEK_END=2)
  *
  * For non-seekable fds (pipes, console, kbd): return -ESPIPE (-29).
- * For initrd files: update f->offset accordingly and return new offset.
- * Kernel uses f->offset for position tracking; lseek must keep it consistent.
+ * For seekable files, return the new offset.
  */
 uint64_t
 sys_lseek(uint64_t arg1, uint64_t arg2, uint64_t arg3)
@@ -900,12 +885,11 @@ sys_lseek(uint64_t arg1, uint64_t arg2, uint64_t arg3)
         return SYS_ERR(EBADF);
     vfs_file_t *f = &pin.file;
 
-    /* Stream fds (pipe/console/kbd/char devices) are non-seekable: ESPIPE.
-     * We only need to disambiguate at size==0 — a non-empty fd is already a
-     * real file. A size-0 fd is a stream UNLESS its driver marks itself
-     * seekable (a freshly-created regular file, e.g. an .o `as` is about to
-     * seek around while writing the ELF). */
-    if (f->size == 0 && !f->ops->seekable) {
+    /* Virtual directories have no byte size, but readdir accepts an entry
+     * index. Allow rewind and getdents64 cookies with SEEK_SET/SEEK_CUR.
+     * There is no size to use for SEEK_END on these directories. */
+    int dir_seek = f->ops->readdir && (arg3 == 0 || arg3 == 1);
+    if (f->size == 0 && !f->ops->seekable && !dir_seek) {
         fd_table_unpin(&pin);
         return SYS_ERR(ESPIPE);   /* -ESPIPE */
     }
@@ -928,6 +912,16 @@ sys_lseek(uint64_t arg1, uint64_t arg2, uint64_t arg3)
         }
         new_off = (int64_t)f->offset + off;
     } else if (arg3 == 2) { /* SEEK_END */
+        /* The open-time size goes stale after writes and truncation, even
+         * those on a different description of the same file. */
+        if ((f->ops == g_rootfs->file_ops || f->ops->write_at) && f->ops->stat) {
+            k_stat_t st;
+            if (f->ops->stat(f->priv, &st) != 0 || st.st_size < 0) {
+                fd_table_unpin(&pin);
+                return SYS_ERR(EIO);
+            }
+            f->size = (uint64_t)st.st_size;
+        }
         /* Guard against signed overflow: f->size is uint64_t.
          * Reject if f->size itself exceeds INT64_MAX, or if adding a positive
          * off would push the result past INT64_MAX. */
@@ -961,18 +955,15 @@ sys_lseek(uint64_t arg1, uint64_t arg2, uint64_t arg3)
  * sys_pipe2 — syscall 293
  *
  * arg1 = user pointer to int[2] — receives [read_fd, write_fd]
- * arg2 = flags (O_CLOEXEC = 0x80000 supported; stored in fd flags via VFS_FD_CLOEXEC)
- *
- * Allocates a pipe_t from kva, installs read and write ends into two free
- * fd slots, writes the fd numbers to user pipefd.
+ * arg2 = O_CLOEXEC and/or O_NONBLOCK
  */
 uint64_t
 sys_pipe2(uint64_t arg1, uint64_t arg2)
 {
     aegis_process_t *proc = current_proc();
-    uint32_t pipe_flags = (uint32_t)arg2;
-
-    if (!user_ptr_valid(arg1, 2 * sizeof(int)))
+    if (arg2 & ~(uint64_t)(VFS_O_CLOEXEC | VFS_O_NONBLOCK))
+        return SYS_ERR(EINVAL);
+    if (!user_ptr_writable(arg1, 2 * sizeof(int)))
         return SYS_ERR(EFAULT);
 
     /* Allocate and zero-initialize pipe_t (exactly one kva page) */
@@ -983,30 +974,24 @@ sys_pipe2(uint64_t arg1, uint64_t arg2)
     refcount_init(&p->read_refs, 1);
     refcount_init(&p->write_refs, 1);
 
-    /* Build both descriptors completely before either becomes visible. */
-    vfs_file_t read_end;
-    vfs_file_t write_end;
-    __builtin_memset(&read_end, 0, sizeof(read_end));
-    __builtin_memset(&write_end, 0, sizeof(write_end));
-    read_end.ops   = &g_pipe_read_ops;
-    read_end.priv  = p;
-    write_end.ops  = &g_pipe_write_ops;
-    write_end.priv = p;
-    write_end.flags = VFS_O_WRONLY;
+    /* VFS_O_CLOEXEC and VFS_FD_CLOEXEC share the same bit (vfs.h). */
+    vfs_file_t read_end = {
+        .ops = &g_pipe_read_ops, .priv = p, .flags = VFS_O_RDONLY | (uint32_t)arg2,
+    };
+    vfs_file_t write_end = {
+        .ops = &g_pipe_write_ops, .priv = p, .flags = VFS_O_WRONLY | (uint32_t)arg2,
+    };
 
-    /* Propagate O_CLOEXEC to both pipe ends */
-    if (pipe_flags & VFS_O_CLOEXEC) {
-        read_end.flags  |= VFS_FD_CLOEXEC;
-        write_end.flags |= VFS_FD_CLOEXEC;
-    }
-
-    /* Reserve and publish the pair in one critical section. A concurrent
-     * open/dup can observe neither end or both ends, never claim one of the
-     * preselected slots or see a half-initialized descriptor. */
-    int rfd = -1, wfd = -1;
-    irqflags_t fl = spin_lock_irqsave(&proc->fd_table->lock);
-    for (int i = 0; i < PROC_MAX_FDS; i++) {
-        if (!proc->fd_table->fds[i].ops) {
+    /* Copying to user memory may fault. Keep both ends private across the
+     * unlocked copy, then retry if a sibling claimed either candidate slot.
+     * A failed copy never needs to close a possibly reused descriptor. */
+    int error;
+    for (;;) {
+        int rfd = -1, wfd = -1;
+        irqflags_t fl = spin_lock_irqsave(&proc->fd_table->lock);
+        for (int i = 0; i < PROC_MAX_FDS; i++) {
+            if (!fd_slot_free_locked(proc->fd_table, i))
+                continue;
             if (rfd < 0)
                 rfd = i;
             else {
@@ -1014,24 +999,31 @@ sys_pipe2(uint64_t arg1, uint64_t arg2)
                 break;
             }
         }
-    }
-    if (wfd >= 0) {
+        spin_unlock_irqrestore(&proc->fd_table->lock, fl);
+        if (wfd < 0) {
+            error = EMFILE;
+            break;
+        }
+        int out[2] = { rfd, wfd };
+        if (copy_to_user((void *)(uintptr_t)arg1, out, sizeof(out)) != 0) {
+            error = EFAULT;
+            break;
+        }
+
+        fl = spin_lock_irqsave(&proc->fd_table->lock);
+        if (!fd_slot_free_locked(proc->fd_table, rfd) ||
+            !fd_slot_free_locked(proc->fd_table, wfd)) {
+            spin_unlock_irqrestore(&proc->fd_table->lock, fl);
+            continue;
+        }
         proc->fd_table->fds[rfd] = read_end;
         proc->fd_table->fds[wfd] = write_end;
+        spin_unlock_irqrestore(&proc->fd_table->lock, fl);
+        return 0;
     }
-    spin_unlock_irqrestore(&proc->fd_table->lock, fl);
-    if (wfd < 0) {
-        /* Neither end was published; drop both initial references. */
-        g_pipe_read_ops.close(p);
-        g_pipe_write_ops.close(p);
-        return SYS_ERR(EMFILE);
-    }
-
-    /* Write [rfd, wfd] to user pipefd array */
-    int out[2] = { rfd, wfd };
-    copy_to_user((void *)(uintptr_t)arg1, out, sizeof(out));
-
-    return 0;
+    g_pipe_read_ops.close(p);
+    g_pipe_write_ops.close(p);
+    return SYS_ERR(error);
 }
 
 /*
@@ -1094,22 +1086,14 @@ sys_dup3(uint64_t oldfd, uint64_t newfd, uint64_t flags)
                       : (uint64_t)(uint32_t)result;
 }
 
-/* sys_getrusage — syscall 98: resource usage. Aegis keeps no per-process rusage
- * yet, so zero the struct and succeed — make/configure/shells call it and only
- * need it not to fail. ponytail: fill ru_utime/ru_stime/ru_maxrss if a real
- * consumer ever needs the numbers. struct rusage = 144 bytes on x86-64/arm64. */
+/* The scheduler adjusts virtual runtime for fairness on fork and migration.
+ * It cannot supply getrusage's accumulated user and system CPU times. */
 uint64_t
 sys_getrusage(uint64_t who, uint64_t ubuf)
 {
     (void)who;
-    if (ubuf == 0)
-        return 0;
-    if (!user_ptr_valid(ubuf, 144))
-        return SYS_ERR(EFAULT);
-    char zero[144];
-    __builtin_memset(zero, 0, sizeof(zero));
-    copy_to_user((void *)(uintptr_t)ubuf, zero, sizeof(zero));
-    return 0;
+    (void)ubuf;
+    return SYS_ERR(ENOSYS);
 }
 
 /*
@@ -1136,7 +1120,8 @@ copy_path_from_user(char *kpath, uint64_t user_ptr, uint32_t bufsz)
             valid_pg = pg;
         }
         char c;
-        copy_from_user(&c, (const void *)(uintptr_t)(user_ptr + i), 1);
+        if (copy_from_user(&c, (const void *)(uintptr_t)(user_ptr + i), 1))
+            return -EFAULT;
         kpath[i] = c;
         if (c == '\0') return 0;
     }
@@ -1228,11 +1213,33 @@ sys_cap_rights_limit(uint64_t fd_u, uint64_t rights_u, uint64_t confine_u)
     return same ? 0 : SYS_ERR(EBADF);
 }
 
+/* A disconnected USB mount must not prevent a document on another drive
+ * from being saved. Pin the description through its own device barrier. */
+uint64_t sys_fsync(uint64_t fd)
+{
+    fd_table_pin_t pin;
+    if (fd>=PROC_MAX_FDS || !fd_table_pin(current_proc()->fd_table, (int)fd, &pin))
+        return SYS_ERR(EBADF);
+    int rc = 0;
+    if (pin.file.ops->sync) rc=pin.file.ops->sync(pin.file.priv);
+    else if (pin.file.ops==g_rootfs->file_ops) {
+        rc=g_rootfs->sync();
+        const char *name=g_rootfs->devname();
+        blkdev_t *d=name ? blkdev_get(name) : NULL;
+        if (!rc && d) {
+            rc=blkdev_flush(d);
+            if (rc==-EOPNOTSUPP) rc=0; /* e.g. the live RAM root */
+        }
+    }
+    fd_table_unpin(&pin);
+    return (uint64_t)(int64_t)rc;
+}
+
 /*
  * sys_sync — syscall 162
  *
- * Flush all dirty ext2 blocks to disk, then commit the drive's volatile
- * write cache (NVMe FLUSH).  Without the device flush, "synced" data sits
+ * Flush dirty filesystem blocks, then commit physical devices' volatile
+ * write caches. Without the device flush, "synced" data sits
  * in the drive's volatile cache and is not guaranteed to survive the
  * controller reset at reboot — QEMU never loses it, real drives can.
  * Returns 0, or -EIO if a dirty block was dropped on a device write error
@@ -1242,8 +1249,7 @@ uint64_t
 sys_sync(void)
 {
     int err = g_rootfs->sync();
-#ifdef __x86_64__
-    nvme_flush();   /* no NVMe driver on arm64 yet */
-#endif
+    if (mount_sync_disks(0)) err = -EIO;
+    if (blkdev_flush_all()) err = -EIO;
     return (uint64_t)(int64_t)err;   /* 0, or -EIO if a writeback was lost */
 }

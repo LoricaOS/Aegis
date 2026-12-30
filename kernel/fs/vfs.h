@@ -68,7 +68,7 @@ typedef struct {
     /* read — copy up to len bytes starting at off into buf (kernel buffer).
      * Returns bytes copied (0 = EOF, negative = error). */
     int (*read)(void *priv, void *buf, uint64_t off, uint64_t len);
-    /* write — copy len bytes from user-space buf to device.
+    /* write — copy len bytes from a staged kernel buffer to device.
      * Returns bytes written, or negative errno. NULL = not writable. */
     int (*write)(void *priv, const void *buf, uint64_t len);
     /* close — release any driver-side resources for this file. */
@@ -80,7 +80,7 @@ typedef struct {
     int (*readdir)(void *priv, uint64_t index, char *name_out, uint8_t *type_out);
     /* dup — called when this fd is duplicated (dup/dup2/fork).
      * Increment any reference counts held by this driver.
-     * NULL = stateless driver, no action needed (initrd, console, kbd). */
+     * NULL = stateless driver, no action needed (console, kbd). */
     void (*dup)(void *priv);
     /* stat — fill *st with file metadata.
      * NULL = driver has no stat; sys_fstat synthesizes a minimal stat.
@@ -102,22 +102,31 @@ typedef struct {
      * driver that keeps its own sequential write position (ext2) needs lseek to
      * update it — otherwise a seek-then-write (e.g. `as` patching an ELF header
      * after writing sections) writes at the stale position and corrupts the
-     * file. sys_lseek calls this after updating f->offset. NULL = writes ignore
-     * lseek (streams; append-only ramfs). */
+     * file. Drivers with write_at use the supplied position directly. */
     void (*seek)(void *priv, uint64_t offset);
     /* seekable — 1 if this driver backs a byte-addressable regular file whose
-     * f->offset is meaningful (ext2/ramfs/memfd/initrd). 0 (default) for stream
+     * f->offset is meaningful (ext2/ramfs/memfd). 0 (default) for stream
      * fds (pipes, console, kbd, char devices) where lseek must return ESPIPE.
      * Only consulted for empty (size==0) files: a size-0 regular file is still
      * seekable (e.g. `as` seeks around a freshly-created .o to lay out the ELF),
      * whereas a size-0 stream is not. */
     int seekable;
+    /* Stream writes may wait for initial space, then return a short count
+     * instead of waiting again between chunks or writev elements. */
+    int write_wait_first_only;
+    /* Position-aware files serialize append and update *pos under their
+     * own volume lock. Unlike a stream, they also support pwrite. */
+    int (*write_at)(void *priv, const void *buf, uint32_t len, uint64_t *pos, int append);
+    int (*chmod)(void *priv, uint16_t mode);
+    int (*sync)(void *priv);
 } vfs_ops_t;
 
 /* Open file descriptor. Stored in fd_table_t.fds[].
- * ops == NULL means the slot is free. */
+ * A slot with NULL ops may be reserved by an open in progress. Allocators
+ * use fd_slot_free_locked(). Sockets and memfds encode valid object ID zero
+ * as priv == NULL, so check ops before decoding priv. */
 typedef struct {
-    const vfs_ops_t *ops;    /* NULL = free slot */
+    const vfs_ops_t *ops;    /* NULL = no published file */
     void            *priv;   /* driver-private data */
     uint64_t         offset; /* current read position */
     uint64_t         size;   /* file size in bytes; 0 for devices/directories */
@@ -150,11 +159,9 @@ _Static_assert(sizeof(vfs_file_t) == 56, "vfs_file_t must be 56 bytes");
 
 /* Account database mutation requires a current admin session after transfer. */
 #define VFS_KF_ACCOUNT_DB 0x8U
+/* This descriptor must never be treated as a root executable or interpreter. */
+#define VFS_KF_NOEXEC 0x10U
 
-/* O_NONBLOCK flag value (Linux x86-64).  Stored in vfs_file_t.flags by
- * fcntl(F_SETFL).  sys_read sets vfs_read_nonblock before calling a VFS
- * read op so that blocking drivers (PTY master, pipes) can return -EAGAIN
- * instead of sleeping.  Single-core: no locking needed. */
 /* Access-mode field of vfs_file_t.flags (POSIX low 2 bits). sys_read/pread
  * reject O_WRONLY fds; sys_write/writev reject O_RDONLY fds — the fd's mode
  * is enforced at the syscall boundary, not just capability-gated at open.
@@ -165,8 +172,9 @@ _Static_assert(sizeof(vfs_file_t) == 56, "vfs_file_t must be 56 bytes");
 #define VFS_O_WRONLY   0x1U
 #define VFS_O_RDWR     0x2U
 
+/* sys_read and sys_write pass O_NONBLOCK to drivers through the current
+ * task's read_nonblock and write_nonblock flags. */
 #define VFS_O_NONBLOCK 0x800U
-extern int vfs_read_nonblock;
 
 /* vfs_init — print [VFS] OK line and register built-in drivers.
  * Called from kernel_main before sched_init. */
@@ -217,16 +225,15 @@ int vfs_openat_ext2(uint32_t start_ino, uint32_t root_ino, const char *path,
                     int flags, vfs_file_t *out, int has_install,
                     int starts_protected);
 
-/* vfs_ramfs_unlink / vfs_ramfs_rename — route /tmp and /run (ramfs) paths to
- * the ramfs delete/rename. Return 1 and set *out_rc if the path(s) are on a
- * ramfs mount; return 0 if the caller should fall through to ext2. */
+/* Route mutations on built-in ramfs and dynamic volumes. Return 1 with
+ * *out_rc when handled, 0 only for paths belonging to the root backend. */
 int vfs_ramfs_unlink(const char *path, int *out_rc);
 int vfs_ramfs_rename(const char *oldp, const char *newp, int *out_rc);
 int vfs_ramfs_mkdir(const char *path, uint16_t mode, int *out_rc);
 int vfs_ramfs_rmdir(const char *path, int *out_rc);
 
 /* vfs_stat_path — stat a file by path.
- * Handles initrd files, directory paths (/,/etc,/bin), and /dev/ specials.
+ * Handles the root filesystem, mounted filesystems and /dev specials.
  * Returns 0 on success, -2 (ENOENT) if not found. */
 int vfs_stat_path(const char *path, k_stat_t *out);
 
@@ -236,12 +243,10 @@ int vfs_stat_path(const char *path, k_stat_t *out);
  * Returns 0 on success, -2 (ENOENT) if not found. */
 int vfs_stat_path_ex(const char *path, k_stat_t *out, int follow);
 
-/* vfs_fchmod — change mode of an open ext2 file descriptor.
- * Returns 0 on success, -1 if not an ext2 fd. */
+/* Change metadata on a pinned root filesystem descriptor. The caller holds
+ * the root lock across authorization and mutation. Return -EINVAL for a
+ * foreign descriptor, otherwise 0 or the backend's negative errno. */
 int vfs_fchmod(vfs_file_t *f, uint16_t mode);
-
-/* vfs_fchown — change owner/group of an open ext2 file descriptor.
- * Returns 0 on success, -1 if not an ext2 fd. */
 int vfs_fchown(vfs_file_t *f, uint16_t uid, uint16_t gid);
 
 #endif /* VFS_H */

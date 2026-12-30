@@ -80,11 +80,10 @@ typedef struct {
     uint32_t      epoll_id;      /* SOCK_NONE = not watched */
     uint64_t      epoll_events;
     /* options */
-    uint8_t       reuseaddr;
     uint8_t       broadcast;
-    /* SO_RCVTIMEO / SO_SNDTIMEO: timeout in PIT ticks (0 = no timeout) */
+    uint8_t       bound_if; /* one-based IPv4 UDP interface, zero for wildcard */
+    /* SO_RCVTIMEO in scheduler ticks (0 = no timeout) */
     uint32_t      rcvtimeo_ticks;
-    uint32_t      sndtimeo_ticks;
     /* Wake queue for ALL waiters on this fd — blocking accept/connect/recv
      * (via wait_event) AND sys_poll / sys_epoll_wait.  One mechanism, not two
      * (the old single-slot waiter_task pointer was removed: it could only
@@ -94,6 +93,9 @@ typedef struct {
      * sock_wake() is now a thin wrapper around it. */
     waitq_t       poll_waiters;
 } sock_t;
+
+/* Pin an IPv4 datagram socket to a NIC before binding a port. */
+int udp_bind_device(sock_t *sock, uint8_t index);
 
 /* Expose the socket-table lock for short atomic multi-field updates by
  * callers outside socket.c (sys_accept's queue pop). Keep sections tiny. */
@@ -124,16 +126,15 @@ void sock_unref(uint32_t sock_id);
  * around waitq_wake_all; do NOT call under tcp_lock/sock_lock. */
 void sock_wake(uint32_t sock_id);
 
-/* sock_stream_send: blocking TCP send of a user buffer (`ubuf`), segmenting
- * over time and blocking on send-space when the ring fills (honors O_NONBLOCK).
+/* sock_stream_send: TCP send of a user buffer (`ubuf`), segmenting over time.
+ * O_NONBLOCK or per-call force_nb (MSG_DONTWAIT) disables send-space waits.
  * Returns bytes sent (>=0) or -errno.  Shared by write() and send()/sendto(). */
-int64_t sock_stream_send(sock_t *s, uint64_t ubuf, uint64_t len);
+int64_t sock_stream_send(sock_t *s, uint64_t ubuf, uint64_t len, int force_nb);
 
 /* sock_open_fd: allocate an fd backed by sock_id. Returns fd >= 0 or -1. */
 int sock_open_fd(uint32_t sock_id, aegis_process_t *proc, uint32_t flags);
 
-/* sock_id_from_fd: look up the sock_id from an fd. Returns SOCK_NONE on error. */
-uint32_t sock_id_from_fd(int fd, aegis_process_t *proc);
+/* Return the pinned file's socket ID or SOCK_NONE for other file types. */
 uint32_t sock_id_from_file(const vfs_file_t *file);
 
 /* sock_get_waitq: return the embedded poll_waiters for sock_id, or NULL.

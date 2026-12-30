@@ -278,7 +278,8 @@ log_guid(const char *tag, const vmbus_guid_t *g)
 {
     /* Print as the canonical mixed-endian GUID string. */
     const uint8_t *b = g->b;
-    printk("[VMBUS] %s %x%x%x%x-%x%x-%x%x-%x%x-%x%x%x%x%x%x\n", tag,
+    printk("[VMBUS] %s %02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-"
+           "%02x%02x%02x%02x%02x%02x\n", tag,
            b[3], b[2], b[1], b[0], b[5], b[4], b[7], b[6],
            b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
 }

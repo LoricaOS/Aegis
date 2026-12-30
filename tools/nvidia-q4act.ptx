@@ -1,0 +1,185 @@
+// One 256-value Q8_K block per CTA. Each lane produces two adjacent
+// SwiGLU values, two signed bytes, and part of one 16-element block sum.
+// Grid X = 2 for a 512-wide expert. Only the packed vector leaves this grid.
+.version 8.7
+.target sm_120
+.address_size 64
+
+.visible .entry aegis_q4act(
+    .param .u64 lhs,
+    .param .u64 rhs,
+    .param .u64 dst,
+    .param .u32 m,
+    .param .u32 n,
+    .param .u32 k
+)
+.reqntid 128, 1, 1
+{
+    .shared .align 16 .f32 maxima[4];
+    .reg .pred %larger, %leader, %large, %tiny, %zero;
+    .reg .u32 %thread, %cta, %offset, %lane, %warp, %idx, %e, %pow2;
+    .reg .u64 %g, %v, %base, %out, %sums;
+    .reg .s32 %q0, %q1, %sum, %add;
+    .reg .f32 %gate0, %gate1, %up0, %up1, %a0, %a1;
+    .reg .f32 %x, %z, %nf, %neg, %b, %u, %hi, %lo, %j, %kf, %ex, %den;
+    .reg .f32 %aa, %bb, %peak, %other, %p1, %p2, %p3, %scale, %inv;
+
+    mov.u32 %thread, %tid.x;
+    mov.u32 %cta, %ctaid.x;
+    mad.lo.u32 %offset, %cta, 128, %thread;
+    ld.param.u64 %g, [lhs];
+    ld.param.u64 %v, [rhs];
+    ld.param.u64 %base, [dst];
+    mad.wide.u32 %g, %offset, 8, %g;
+    mad.wide.u32 %v, %offset, 8, %v;
+    mad.wide.u32 %base, %cta, 292, %base;
+    ld.global.v2.f32 {%gate0, %gate1}, [%g];
+    ld.global.v2.f32 {%up0, %up1}, [%v];
+
+    // SiLU(gate0) * up0. Preserve the AVX2 exp reduction and FMA order.
+    neg.f32 %x, %gate0;
+    fma.rn.f32 %z, %x, 0f3fb8aa3b, 0f4b400000;
+    sub.rn.f32 %nf, %z, 0f4b400000;
+    neg.f32 %neg, %nf;
+    fma.rn.f32 %b, %neg, 0f3f317200, %x;
+    fma.rn.f32 %b, %neg, 0f35bfbe8e, %b;
+    mov.b32 %e, %z;
+    shl.b32 %e, %e, 23;
+    add.u32 %pow2, %e, 0x3f800000;
+    mov.b32 %kf, %pow2;
+    mul.rn.f32 %u, %b, %b;
+    fma.rn.f32 %hi, 0f3c072010, %b, 0f3d2b9f17;
+    fma.rn.f32 %lo, 0f3e2aaf33, %b, 0f3efffedb;
+    fma.rn.f32 %j, %hi, %u, %lo;
+    mul.rn.f32 %lo, 0f3f7ffff6, %b;
+    fma.rn.f32 %j, %j, %u, %lo;
+    fma.rn.f32 %ex, %kf, %j, %kf;
+    // exp below 2^-126 cannot affect 1+exp. For large positive
+    // exponents split the power of two to avoid exponent wrap.
+    setp.gt.f32 %large, %nf, 0f42fc0000;
+    mov.b32 %kf, %e;
+    @%large fma.rn.f32 %ex, %kf, %j, %kf;
+    @%large mul.rn.f32 %ex, %ex, 0f7f000000;
+    setp.gt.f32 %large, %nf, 0f43000000;
+    @%large mov.f32 %ex, 0f7f800000;
+    setp.lt.f32 %tiny, %nf, 0fc2fc0000;
+    @%tiny mov.f32 %ex, 0f00000000;
+    add.rn.f32 %den, %ex, 0f3f800000;
+    div.rn.f32 %a0, %gate0, %den;
+    mul.rn.f32 %a0, %a0, %up0;
+
+    // SiLU(gate1) * up1. Preserve the AVX2 exp reduction and FMA order.
+    neg.f32 %x, %gate1;
+    fma.rn.f32 %z, %x, 0f3fb8aa3b, 0f4b400000;
+    sub.rn.f32 %nf, %z, 0f4b400000;
+    neg.f32 %neg, %nf;
+    fma.rn.f32 %b, %neg, 0f3f317200, %x;
+    fma.rn.f32 %b, %neg, 0f35bfbe8e, %b;
+    mov.b32 %e, %z;
+    shl.b32 %e, %e, 23;
+    add.u32 %pow2, %e, 0x3f800000;
+    mov.b32 %kf, %pow2;
+    mul.rn.f32 %u, %b, %b;
+    fma.rn.f32 %hi, 0f3c072010, %b, 0f3d2b9f17;
+    fma.rn.f32 %lo, 0f3e2aaf33, %b, 0f3efffedb;
+    fma.rn.f32 %j, %hi, %u, %lo;
+    mul.rn.f32 %lo, 0f3f7ffff6, %b;
+    fma.rn.f32 %j, %j, %u, %lo;
+    fma.rn.f32 %ex, %kf, %j, %kf;
+    // exp below 2^-126 cannot affect 1+exp. For large positive
+    // exponents split the power of two to avoid exponent wrap.
+    setp.gt.f32 %large, %nf, 0f42fc0000;
+    mov.b32 %kf, %e;
+    @%large fma.rn.f32 %ex, %kf, %j, %kf;
+    @%large mul.rn.f32 %ex, %ex, 0f7f000000;
+    setp.gt.f32 %large, %nf, 0f43000000;
+    @%large mov.f32 %ex, 0f7f800000;
+    setp.lt.f32 %tiny, %nf, 0fc2fc0000;
+    @%tiny mov.f32 %ex, 0f00000000;
+    add.rn.f32 %den, %ex, 0f3f800000;
+    div.rn.f32 %a1, %gate1, %den;
+    mul.rn.f32 %a1, %a1, %up1;
+
+    // Earliest signed maximum by absolute value. Lower lanes retain
+    // ties at every ascending butterfly step, including the warp leaders.
+    abs.f32 %aa, %a0;
+    abs.f32 %bb, %a1;
+    setp.gt.f32 %larger, %bb, %aa;
+    selp.f32 %peak, %a1, %a0, %larger;
+    shfl.sync.bfly.b32 %other, %peak, 1, 31, 0xffffffff;
+    abs.f32 %aa, %peak;
+    abs.f32 %bb, %other;
+    setp.gt.f32 %larger, %bb, %aa;
+    selp.f32 %peak, %other, %peak, %larger;
+    shfl.sync.bfly.b32 %other, %peak, 2, 31, 0xffffffff;
+    abs.f32 %aa, %peak;
+    abs.f32 %bb, %other;
+    setp.gt.f32 %larger, %bb, %aa;
+    selp.f32 %peak, %other, %peak, %larger;
+    shfl.sync.bfly.b32 %other, %peak, 4, 31, 0xffffffff;
+    abs.f32 %aa, %peak;
+    abs.f32 %bb, %other;
+    setp.gt.f32 %larger, %bb, %aa;
+    selp.f32 %peak, %other, %peak, %larger;
+    shfl.sync.bfly.b32 %other, %peak, 8, 31, 0xffffffff;
+    abs.f32 %aa, %peak;
+    abs.f32 %bb, %other;
+    setp.gt.f32 %larger, %bb, %aa;
+    selp.f32 %peak, %other, %peak, %larger;
+    shfl.sync.bfly.b32 %other, %peak, 16, 31, 0xffffffff;
+    abs.f32 %aa, %peak;
+    abs.f32 %bb, %other;
+    setp.gt.f32 %larger, %bb, %aa;
+    selp.f32 %peak, %other, %peak, %larger;
+    and.b32 %lane, %thread, 31;
+    setp.eq.u32 %leader, %lane, 0;
+    shr.u32 %warp, %thread, 5;
+    mov.u32 %idx, maxima;
+    mad.lo.u32 %idx, %warp, 4, %idx;
+    @%leader st.shared.f32 [%idx], %peak;
+    bar.sync 0;
+    ld.shared.v4.f32 {%peak, %p1, %p2, %p3}, [maxima];
+    abs.f32 %aa, %peak;
+    abs.f32 %bb, %p1;
+    setp.gt.f32 %larger, %bb, %aa;
+    selp.f32 %peak, %p1, %peak, %larger;
+    abs.f32 %aa, %peak;
+    abs.f32 %bb, %p2;
+    setp.gt.f32 %larger, %bb, %aa;
+    selp.f32 %peak, %p2, %peak, %larger;
+    abs.f32 %aa, %peak;
+    abs.f32 %bb, %p3;
+    setp.gt.f32 %larger, %bb, %aa;
+    selp.f32 %peak, %p3, %peak, %larger;
+
+    // GGML uses -127 / signed_peak and stores its reciprocal.
+    setp.eq.f32 %zero, %peak, 0f00000000;
+    @%zero mov.f32 %peak, 0f3f800000;
+    div.rn.f32 %inv, 0fc2fe0000, %peak;
+    div.rn.f32 %scale, 0f3f800000, %inv;
+    @%zero mov.f32 %scale, 0f00000000;
+    setp.eq.u32 %leader, %thread, 0;
+    @%leader st.global.f32 [%base], %scale;
+    mul.rn.f32 %a0, %a0, %inv;
+    mul.rn.f32 %a1, %a1, %inv;
+    cvt.rni.s32.f32 %q0, %a0;
+    cvt.rni.s32.f32 %q1, %a1;
+    min.s32 %q0, %q0, 127;
+    min.s32 %q1, %q1, 127;
+    mad.wide.u32 %out, %thread, 2, %base;
+    st.global.u8 [%out+4], %q0;
+    st.global.u8 [%out+5], %q1;
+    add.s32 %sum, %q0, %q1;
+    shfl.sync.bfly.b32 %add, %sum, 4, 31, 0xffffffff;
+    add.s32 %sum, %sum, %add;
+    shfl.sync.bfly.b32 %add, %sum, 2, 31, 0xffffffff;
+    add.s32 %sum, %sum, %add;
+    shfl.sync.bfly.b32 %add, %sum, 1, 31, 0xffffffff;
+    add.s32 %sum, %sum, %add;
+    and.b32 %idx, %thread, 7;
+    setp.eq.u32 %leader, %idx, 0;
+    shr.u32 %idx, %thread, 3;
+    mad.wide.u32 %sums, %idx, 2, %base;
+    @%leader st.global.s16 [%sums+260], %sum;
+    ret;
+}

@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Run the RP1 Ethernet probe against a simulated PHY and check PCIe delay gating."""
+"""Check native storage options, PCIe diagnostic delays and the RP1 Ethernet probe."""
 
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
+
+from c_source import function
 
 KERNEL = Path(__file__).resolve().parents[1] / "kernel"
 NATIVE = KERNEL / "arch/arm64/native"
@@ -15,18 +18,71 @@ for debug in (False, True):
     flags = ["-DAEGIS_DEBUG"] if debug else []
     pcie = subprocess.check_output(
         cc + flags + ["-E", "-P", str(NATIVE / "pcie_brcmstb.c")], text=True, timeout=20)
-    assert ("busy_wait_us(2000000)" in pcie) == debug
-    assert "busy_wait_us(100000)" in pcie  # PERST# settling time
-print("Pi 5 PCIe diagnostic delay: ok")
+    # The Pi 5 UART decodes only 0x200 bytes. Probing its PrimeCell ID at
+    # +0xfe0 during PCIe setup can stall the bus even with logging disabled.
+    setup = function(pcie, "pcie_brcmstb_init")
+    if ("busy_wait_us(2000000)" in setup) != debug or "busy_wait_us(100000)" not in setup:
+        raise AssertionError(f"unexpected PCIe delays with debug={debug}")
+    if "arch_mm_get_uart_phys(" in setup or "0xfe0" in setup.lower():
+        raise AssertionError("unexpected UART probe in PCIe setup")
+print("Pi 5 PCIe delays and UART probe (preprocessed source): ok")
+
+# Read the actual build switches, then preprocess the entry point with the
+# host compiler. Keep this independent of the developer's Kconfig and cross CC.
+with tempfile.TemporaryDirectory(prefix="aegis-pi5-") as tmp:
+    config = Path(tmp) / "auto.conf"
+    config.write_text("CONFIG_NVME=y\n")
+    make = [shutil.which("gmake") or "make", "-s", "--no-print-directory",
+            "-f", "Makefile.pi5native", "-f", "-", "boot-flags", f"CC={cc[0]}",
+            f"BUILD={tmp}", f"AUTOCONF_MK={config}"]
+    # Query the compiler and linker inputs, not the intermediate BOOT_CFLAGS.
+    recipe = ("boot-flags:\n"
+              "\t@echo $(filter -DAEGIS_BOOT% -DAEGIS_NATIVE% -I%,$(CFLAGS))\n"
+              "\t@echo $(words $(filter %/drivers/nvme.o,$(ALL_OBJS)))\n")
+    for option, pci, nvme, watchdog in [
+        ("", False, False, False),
+        ("NATIVE_STORAGE=1", True, True, False),
+        ("NATIVE_WATCHDOG=1", False, False, True),
+        ("NATIVE_TEST_STOP=5", False, False, True),
+        ("NATIVE_TEST_STOP=6", True, False, True),
+        ("NATIVE_TEST_STOP=7", True, True, True),
+        ("NATIVE_TEST_STOP=8", True, True, True),
+        ("NATIVE_TEST_STOP=8 NATIVE_STORAGE=0", False, False, True),
+    ]:
+        flags, objects = subprocess.check_output(
+            [*make, *option.split()], input=recipe, cwd=KERNEL.parent,
+            text=True, timeout=20).splitlines()
+        if int(objects) != int(nvme):
+            raise AssertionError(f"{option}: unexpected nvme.o count {objects}")
+        source = subprocess.check_output(
+            [cc[0], "-E", "-P", "-DCONFIG_NVME", *flags.split(), "kernel/arch/arm64/main.c"],
+            cwd=KERNEL.parent, text=True, timeout=20)
+        main = function(source, "kernel_main_arm64")
+        calls = tuple(main.count(call) for call in
+                      ("pcie_brcmstb_init();", "nvme_init();", "native_arm_watchdog();"))
+        if calls != (pci, nvme, watchdog):
+            raise AssertionError(f"{option}: unexpected PCIe/NVMe/watchdog calls {calls}")
+    for option, diagnostic in [
+        ("NATIVE_STORAGE=2", "NATIVE_STORAGE must be 0 or 1"),
+        ("NATIVE_TEST_STOP=7 NATIVE_STORAGE=0", "NATIVE_TEST_STOP=7 requires NATIVE_STORAGE=1"),
+    ]:
+        result = subprocess.run([*make, *option.split()], input=recipe, cwd=KERNEL.parent,
+                                capture_output=True, text=True, timeout=20)
+        if result.returncode == 0 or diagnostic not in result.stderr:
+            raise AssertionError(f"{option}: expected {diagnostic!r}, got {result.stderr!r}")
+print("Pi 5 storage and watchdog options (Make inputs and preprocessed source): ok")
 
 # Keep the real MDIO transactions, DMA setup and filter programming. Replace
 # the physical counter and barrier with host equivalents.
 rp1 = (NATIVE / "rp1.c").read_text()
-eth = rp1[rp1.index("/* RP1 clocks bank"):rp1.index("/* rp1_init —")]
-eth = eth[:eth.index("/* rp1_delay_ms")] + eth[eth.index("/* gem_mdio_wait"):]
+probe = function(rp1, "rp1_eth_probe")
+eth = rp1[rp1.rindex("#define RP1_CLOCKS"):rp1.index(probe)] + probe
 eth = eth.replace('__asm__ volatile("dsb sy" ::: "memory");', '')
 
 code = r'''
+#ifdef NDEBUG
+#error "RP1 host checks require assertions"
+#endif
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -119,7 +175,7 @@ int main(void) {
     probe(0, 0, 0);                  /* multicast */
     memset(address, 0, 6);
     probe(0, 0, 0);
-    puts("RP1 Ethernet negotiation and MAC validation: ok");
+    puts("RP1 host checks complete");
 }
 '''
 
@@ -127,4 +183,7 @@ with tempfile.TemporaryDirectory(prefix="aegis-rp1-") as tmp:
     binary = Path(tmp) / "test"
     subprocess.run(cc + ["-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", str(binary)],
                    input=code, text=True, check=True, timeout=20)
-    subprocess.run([str(binary)], check=True, timeout=10)
+    output = subprocess.check_output([binary], text=True, timeout=10)
+    if output != "RP1 host checks complete\n":
+        raise AssertionError(f"unexpected RP1 host output: {output!r}")
+print("RP1 Ethernet negotiation and MAC validation (simulated registers): ok")

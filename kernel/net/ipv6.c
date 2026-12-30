@@ -71,11 +71,18 @@ ipv6_l4_checksum(const ip6_addr_t *src, const ip6_addr_t *dst,
     return (uint16_t)~sum;
 }
 
+void ndp_clear(void)
+{
+    irqflags_t fl = spin_lock_irqsave(&ip6_lock);
+    __builtin_memset(s_ndp, 0, sizeof(s_ndp));
+    spin_unlock_irqrestore(&ip6_lock, fl);
+}
+
 void
 ipv6_init(netdev_t *dev)
 {
     __builtin_memset(&s_linklocal, 0, sizeof(s_linklocal));
-    __builtin_memset(s_ndp, 0, sizeof(s_ndp));
+    ndp_clear();
     if (!dev) return;
     s_linklocal.b[0] = 0xfe; s_linklocal.b[1] = 0x80;
     s_linklocal.b[8] = dev->mac[0] ^ 0x02;
@@ -151,12 +158,17 @@ static int ndp_resolve(netdev_t *dev, const ip6_addr_t *ip, mac_addr_t *mac)
     spin_unlock_irqrestore(&ip6_lock, fl);
     ndp_solicit(dev, ip);
     if (__atomic_load_n(&g_in_isr_poll, __ATOMIC_SEQ_CST)) return -1;
+    /* As for ARP, leave the RX ring to the timer / device interrupt. */
     for (uint32_t i = 0; i < 500; i++) {
         arch_wait_for_irq();
-        if (dev->poll) dev->poll(dev);
         fl = spin_lock_irqsave(&ip6_lock);
         e = ndp_find(ip);
-        if (e && e->resolved) { *mac = e->mac; spin_unlock_irqrestore(&ip6_lock, fl); arch_enable_irq(); return 0; }
+        if (!e || e->resolved) {
+            if (e) *mac = e->mac;
+            spin_unlock_irqrestore(&ip6_lock, fl);
+            arch_enable_irq();
+            return e ? 0 : -1;
+        }
         spin_unlock_irqrestore(&ip6_lock, fl);
     }
     arch_enable_irq();

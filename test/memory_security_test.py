@@ -5,19 +5,10 @@ import re
 import subprocess
 import tempfile
 
+from c_source import kernel_function as function
+
 root = Path(__file__).resolve().parents[1]
 
-def function(path, name):
-    source = (root / path).read_text()
-    m = re.search(r"\n(?:static\s+)?(?:inline\s+)?(?:int|void|uint64_t|uint32_t)\s+" + name + r"\s*\(", source)
-    assert m, name
-    start = source.index("{", m.start())
-    depth = 1
-    end = start + 1
-    while depth:
-        depth += (source[end] == "{") - (source[end] == "}")
-        end += 1
-    return source[m.start():end]
 
 def run_c(source):
     with tempfile.TemporaryDirectory(prefix="aegis-memory-test-") as tmp:
@@ -213,8 +204,13 @@ assert clone.index('child->vfork_parent = parent_task') < clone.index('sched_add
 
 # Exercise the actual authorization prefixes; success returns before mapping.
 memory = (root / 'kernel/syscall/sys_memory.c').read_text()
-prefix = function('kernel/syscall/sys_memory.c', 'sys_mmap_impl').split('    /* Read-only MAP_SHARED', 1)[0] + 'return 123;\n}'
-mprotect = function('kernel/syscall/sys_memory.c', 'sys_mprotect_impl').split('    /* Update the VMA table FIRST so', 1)[0] + 'return 123;\n}'
+def before_mapping(name, statement):
+    body = function('kernel/syscall/sys_memory.c', name)
+    return body[:body.index(statement)] + 'return 123;\n}'
+
+
+prefix = before_mapping('sys_mmap_impl', 'if (is_shared && file_backed && !(prot & PROT_WRITE))')
+mprotect = before_mapping('sys_mprotect_impl', 'if (vma_update_prot(')
 authority = r'''
 #include <assert.h>
 #include <stdint.h>
@@ -385,6 +381,12 @@ int main(void) {
     assert(decode(tables[8][0]) & VMM_FLAG_PRESENT);
     assert(vmm_try_map_user_page(5 * 4096, 0, pa + 4096, rw | VMM_FLAG_USER) == 1);
     assert(ARCH_PTE_ADDR(tables[8][0]) == pa);
+    reset();
+    assert(vmm_try_install_user_pte(5 * 4096, 0, pa, VMM_FLAG_SHARED_OWNED) == 0);
+    assert(!(decode(tables[8][0]) & VMM_FLAG_PRESENT));
+    assert(decode(tables[8][0]) & VMM_FLAG_SHARED_OWNED);
+    assert(vmm_try_map_user_page(5 * 4096, 0, pa + 4096, rw | VMM_FLAG_USER) == 1);
+    assert(ARCH_PTE_ADDR(tables[8][0]) == pa);
     reset(); assert(fork_map(5 * 4096, 0, pa, 0) == 0);
     assert(tables[8][0] == pa); /* saved frame; no hardware or COW permission */
     reset(); assert(fork_map(5 * 4096, 0, pa, VMM_FLAG_SHARED_OWNED) == 0);
@@ -403,7 +405,8 @@ for arch, path in (("x86_64", "kernel/mm/vmm.c"), ("arm64", "kernel/arch/arm64/v
     mapper = 'vmm_map_user_page_nolock' if arch == 'x86_64' else 'map_page_in'
     header = f'#include "kernel/arch/{arch}/arch_vmm.h"\n'
     header += '#define decode(x) (x)\n#define fork_map(p,v,f,flags) vmm_map_user_page_nolock(p,v,f,flags)\n' if arch == 'x86_64' else '#define decode(x) arch_pte_to_flags(x)\n#define fork_map(p,v,f,flags) map_page_in(p,v,f,flags,0)\n'
-    names = (mapper, 'vmm_try_map_page', 'vmm_map_page', 'vmm_map_user_page', 'vmm_try_map_user_page')
+    names = (mapper, 'vmm_try_map_page', 'vmm_map_page', 'vmm_map_user_page',
+             'vmm_try_install_user_pte', 'vmm_try_map_user_page')
     bodies = '\n'.join(function(path, name) for name in names)
     if arch == 'arm64':
         bodies = re.sub(r'__asm__ volatile\([\s\S]*?\);', '(void)0;', bodies)

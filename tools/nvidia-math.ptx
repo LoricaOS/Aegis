@@ -1,0 +1,88 @@
+// Aegis GB205 FP32 kernels. Each thread owns one output element.
+.version 8.7
+.target sm_120
+.address_size 64
+
+.visible .entry aegis_fadd(
+    .param .u64 lhs,
+    .param .u64 rhs,
+    .param .u64 dst,
+    .param .u32 count
+)
+.reqntid 128, 1, 1
+{
+    .reg .pred %outside;
+    .reg .u32 %lane, %block, %index, %size;
+    .reg .u64 %a, %b, %c, %offset;
+    .reg .f32 %x, %y, %sum;
+
+    mov.u32 %lane, %tid.x;
+    mov.u32 %block, %ctaid.x;
+    mad.lo.u32 %index, %block, 128, %lane;
+    ld.param.u32 %size, [count];
+    setp.ge.u32 %outside, %index, %size;
+    @%outside ret;
+
+    ld.param.u64 %a, [lhs];
+    ld.param.u64 %b, [rhs];
+    ld.param.u64 %c, [dst];
+    mul.wide.u32 %offset, %index, 4;
+    add.u64 %a, %a, %offset;
+    add.u64 %b, %b, %offset;
+    add.u64 %c, %c, %offset;
+    ld.global.f32 %x, [%a];
+    ld.global.f32 %y, [%b];
+    add.rn.f32 %sum, %x, %y;
+    st.global.f32 [%c], %sum;
+    ret;
+}
+
+// Row-major C[M,16] = A[M,16] * B[16,16]. count is M * 16.
+.visible .entry aegis_matmul(
+    .param .u64 lhs,
+    .param .u64 rhs,
+    .param .u64 dst,
+    .param .u32 count
+)
+.reqntid 128, 1, 1
+{
+    .reg .pred %outside, %again;
+    .reg .u32 %lane, %block, %index, %size, %row_base, %column, %k;
+    .reg .u64 %a, %b, %c, %offset;
+    .reg .f32 %x, %y, %sum;
+
+    mov.u32 %lane, %tid.x;
+    mov.u32 %block, %ctaid.x;
+    mad.lo.u32 %index, %block, 128, %lane;
+    ld.param.u32 %size, [count];
+    setp.ge.u32 %outside, %index, %size;
+    @%outside ret;
+
+    // Start at the first float in this row of A and this column of B.
+    ld.param.u64 %a, [lhs];
+    ld.param.u64 %b, [rhs];
+    ld.param.u64 %c, [dst];
+    and.b32 %row_base, %index, 0xfffffff0;
+    and.b32 %column, %index, 15;
+    mul.wide.u32 %offset, %row_base, 4;
+    add.u64 %a, %a, %offset;
+    mul.wide.u32 %offset, %column, 4;
+    add.u64 %b, %b, %offset;
+    mul.wide.u32 %offset, %index, 4;
+    add.u64 %c, %c, %offset;
+
+    mov.u32 %k, 0;
+    mov.f32 %sum, 0f00000000;
+dot:
+    ld.global.f32 %x, [%a];
+    ld.global.f32 %y, [%b];
+    fma.rn.f32 %sum, %x, %y, %sum;
+    add.u64 %a, %a, 4;
+    add.u64 %b, %b, 64;
+    add.u32 %k, %k, 1;
+    setp.lt.u32 %again, %k, 16;
+    @%again bra dot;
+
+    st.global.f32 [%c], %sum;
+    ret;
+}

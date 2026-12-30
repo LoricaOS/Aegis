@@ -11,19 +11,13 @@ import re
 import subprocess
 import tempfile
 
+from c_source import kernel_function as function
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def source(path):
     return (ROOT / path).read_text()
-
-
-def function(path, name):
-    text = source(path)
-    match = re.search(r"(?m)^(?:static )?[\w *]+\s*" + name + r"\([^;]*?\)\n\{", text)
-    assert match, name
-    end = text.index("\n}", match.end()) + 2
-    return text[match.start():end] + "\n"
 
 
 def header(path):
@@ -122,7 +116,7 @@ static void close_other(void *priv) { (void)priv; assert(!held); closes++; }
 static const vfs_ops_t other_ops = { .close=close_other };
 '''
 for name in ("unix_sock_get", "unix_sock_alloc", "unix_close_staged", "unix_put_locked",
-             "unix_sock_free", "unix_reaches_locked", "unix_sock_stage_fds",
+             "unix_sock_free", "unix_reaches_locked", "unix_stage_locked", "unix_sock_stage_fds",
              "unix_sock_pair", "unix_sock_listen", "unix_sock_connect", "unix_sock_peercred"):
     UNIX += function("kernel/net/unix_socket.c", name)
 UNIX += r'''
@@ -242,10 +236,10 @@ UDP = COMMON + r'''
 #define UDP_BINDINGS_MAX 8
 #define SOCK_TYPE_DGRAM 2
 #define SOCK_NONE UINT32_MAX
-typedef struct { unsigned type; uint16_t local_port; } sock_t;
+typedef struct { unsigned type; uint16_t local_port; uint8_t bound_if; } sock_t;
 static sock_t socks[4];
 static sock_t *sock_get(unsigned i) { return i<4 ? &socks[i] : NULL; }
-typedef struct { uint16_t port; uint32_t sock_id; } udp_binding_t;
+typedef struct { uint16_t port; uint8_t bound_if; uint32_t sock_id; } udp_binding_t;
 static udp_binding_t s_udp[UDP_BINDINGS_MAX];
 static spinlock_t udp_lock;
 '''+function("kernel/net/udp.c","udp_bind")+function("kernel/net/udp.c","udp_unbind")+r'''
@@ -258,6 +252,13 @@ int main(void) {
     assert(udp_bind(6000,2)==0); udp_unbind(6000,0);
     assert(udp_bind(6000,3)<0);
     udp_unbind(5000,0); assert(udp_bind(5000,1)==0);
+    socks[0].bound_if=1; socks[3].bound_if=2;
+    assert(!udp_bind(68,0) && !udp_bind(68,3));
+    udp_unbind(5000,1);
+    assert(udp_bind(68,1)<0);
+    socks[1].bound_if=1;
+    assert(udp_bind(68,1)<0);
+    udp_unbind(68,0); assert(!udp_bind(68,1));
     assert(!held); puts("UDP failed bind, rebind and identity-checked unbind: ok");
 }
 '''
@@ -275,6 +276,7 @@ static vfs_file_t *kbd_vfs_open(void) {
 static int kbd_has_data(void) { return 1; }
 static int user_ptr_valid(uint64_t p,unsigned n) { (void)n;return p!=0; }
 static int user_ptr_readable(uint64_t p,unsigned n) { return user_ptr_valid(p,n); }
+static int user_ptr_writable(uint64_t p,unsigned n) { return user_ptr_valid(p,n); }
 static int copy_from_user(void *to,const void *from,unsigned n) { memcpy(to,from,n);return 0; }
 static int copy_to_user(void *to,const void *from,unsigned n) { memcpy(to,from,n);return 0; }
 static int tty_pgrp_in_session(uint32_t pgid,uint32_t sid) {
@@ -288,6 +290,7 @@ static int raw(tty_t *tty,char *out,uint64_t deadline) {
     (void)tty;(void)deadline;*out='x';consumed++;return 1;
 }
 '''
+TTY += header("kernel/mm/uaccess_user.h")
 TTY = TTY.replace("static tty_t *tty_console(void)","tty_t *tty_console(void)")
 for path,names in (("kernel/fs/kbd_vfs.c",("kbd_vfs_is_tty","kbd_vfs_has_input_fd")),
                    ("kernel/tty/tty.c",("tty_claim","tty_console_allowed","tty_find_controlling","tty_init_defaults","tty_is_fg","tty_echo","tty_read","tty_ioctl")),

@@ -371,5 +371,5 @@ random_init(void)
     rekey();
 
     printk("[RNG] OK: ChaCha20 CSPRNG seeded (%s)\n",
-           s_rng_ready ? "hardware RNG" : "timing only — awaiting entropy");
+           s_rng_ready ? "hardware RNG" : "timing only - awaiting entropy");
 }

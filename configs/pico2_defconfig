@@ -20,23 +20,31 @@
 # CONFIG_MMU is not set
 
 # ── Everything x86 / server / VM drops out ──────────────────────────────────
-# CONFIG_NET is not set          # re-enable once the CYW43439 driver + a stack are wired (Pico 2 W)
-# CONFIG_VIRTIO is not set        # no virtio hardware on a microcontroller
+# Re-enable once the CYW43439 driver + a stack are wired (Pico 2 W)
+# CONFIG_NET is not set
+# No virtio hardware on a microcontroller
+# CONFIG_VIRTIO is not set
 # CONFIG_HYPERV is not set
 # CONFIG_AUDIO_HDA is not set
-# CONFIG_TRACE is not set         # 640 KB debug ring — never on a 520 KB target
+# 640 KB debug ring — never on a 520 KB target
+# CONFIG_TRACE is not set
 
 # ── Static arenas, sized hard for 520 KB SRAM ───────────────────────────────
-CONFIG_MAX_CPUS=2                 # RP2350 is dual Cortex-M33 (per-CPU statics x2, not x1024)
-CONFIG_RAMFS_MAX_INODES=16        # ~4 KB per tmpfs instance (/tmp, /run)
+# RP2350 is dual Cortex-M33 (per-CPU statics x2, not x1024)
+CONFIG_MAX_CPUS=2
+# ~4 KB per tmpfs instance (/tmp, /run)
+CONFIG_RAMFS_MAX_INODES=16
 CONFIG_RAMFS_MAX_DENTS=16
-CONFIG_RAMFS_PAGES_PER_FILE=16    # 64 KB max file in tmpfs
-CONFIG_PTY_MAX_PAIRS=1            # a single console
+# 64 KB max file in tmpfs
+CONFIG_RAMFS_PAGES_PER_FILE=16
+# A single console
+CONFIG_PTY_MAX_PAIRS=1
 CONFIG_KLOG_SIZE_KB=4
 CONFIG_EXT2_CACHE_SLOTS=2
-CONFIG_PMM_BOOT_GB=1              # coarsest the current (GB-granular) knob allows; the
-                                  # no-MMU mm will size to the actual ~520 KB instead
-                                  # (a finer PMM_BOOT_KB knob is a TODO for MCU targets)
+# Coarsest the current (GB-granular) knob allows. The no-MMU mm will
+# size to the actual ~520 KB instead (a finer PMM_BOOT_KB knob is a
+# TODO for MCU targets).
+CONFIG_PMM_BOOT_GB=1
 
 # ── PicoCalc peripherals — drivers + their CONFIG knobs to be written ───────
 # These become real Kconfig symbols as the drivers land; listed here so the

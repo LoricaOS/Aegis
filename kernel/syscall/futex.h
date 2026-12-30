@@ -8,7 +8,10 @@
 #define FUTEX_WAKE         1
 #define FUTEX_REQUEUE      3
 #define FUTEX_CMP_REQUEUE  4
+#define FUTEX_WAIT_BITSET  9
+#define FUTEX_WAKE_BITSET  10
 #define FUTEX_PRIVATE_FLAG 128
+#define FUTEX_CLOCK_REALTIME 256
 
 uint64_t sys_futex(uint64_t addr, uint64_t op, uint64_t val,
                    uint64_t timeout, uint64_t addr2, uint64_t val3);

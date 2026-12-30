@@ -14,6 +14,7 @@
 #define PIT_MODE     0x36
 /* 1193182 Hz / 100 = 11931.82 → round to 11932 */
 #define PIT_DIVISOR  11932
+#define NS_PER_TICK  10000000ULL
 
 /* File-static: never accessed outside pit.c.
  * kernel/core/ uses arch_get_ticks() declared in arch.h. */
@@ -27,23 +28,19 @@ static volatile uint64_t s_ticks = 0;
  * which looks like a hang.  The TSC is a free-running cycle counter immune to
  * dropped interrupts; once calibrated (arch_tsc_calibrate, from
  * lapic_timer_init) the tick value is derived from it so time tracks reality
- * regardless of load.  Falls back to the interrupt counter when the CPU lacks
- * an invariant TSC (e.g. qemu64). */
-static uint64_t s_tsc_hz         = 0;   /* TSC cycles/sec; 0 = uncalibrated     */
+ * regardless of load.  Falls back to the interrupt counter if calibration
+ * fails. */
+static uint64_t s_tsc_per_tick   = 0;   /* cycles per 10 ms; 0 = uncalibrated */
 static uint64_t s_tsc_base       = 0;   /* TSC at calibration                   */
 static uint64_t s_tsc_ticks_base = 0;   /* s_ticks at calibration (continuity)  */
-static uint64_t s_ns_per_cyc_fp  = 0;   /* (1e9 << 32) / tsc_hz — ns/cycle Q32  */
 
 /* cur_ticks — authoritative 100 Hz tick value: TSC-derived once calibrated,
  * else the raw interrupt counter. */
 static inline uint64_t
 cur_ticks(void)
 {
-    if (s_tsc_hz) {
-        uint64_t cpt = s_tsc_hz / 100;          /* cycles per 10 ms tick */
-        if (cpt)
-            return s_tsc_ticks_base + (arch_get_cycles() - s_tsc_base) / cpt;
-    }
+    if (s_tsc_per_tick)
+        return s_tsc_ticks_base + (arch_get_cycles() - s_tsc_base) / s_tsc_per_tick;
     return s_ticks;
 }
 
@@ -58,11 +55,6 @@ pit_ticks(void)
  * (IF=0, no task context) to avoid the race where the task context
  * continues running after the port write and outputs a second line. */
 static volatile int s_shutdown = 0;
-
-/* Wall clock: epoch_offset + (ticks / 100) = current Unix time in seconds.
- * Seeded from the CMOS RTC at boot (clock_seed_from_rtc), then refined by
- * sys_clock_settime (chronos NTP daemon). */
-static volatile uint64_t s_epoch_offset = 0;
 
 /* Forward decl: seed the wall clock from the CMOS RTC. Defined below, called
  * once from pit_init. Without it the wall clock starts at the Unix epoch
@@ -91,7 +83,7 @@ pit_init(void)
 
     /* Seed the wall clock from the battery-backed CMOS RTC so cert/time checks
      * work before chronos (NTP) runs.  Silent (no boot-oracle line) and
-     * best-effort — leaves epoch_offset at 0 if the RTC reads implausibly. */
+     * best-effort — leaves the clock unseeded if the RTC reads implausibly. */
     clock_seed_from_rtc();
 
     printk("[PIT] OK: timer at 100 Hz\n");
@@ -165,9 +157,7 @@ arch_get_ticks(void)
 
 /* arch_tsc_calibrate — record the measured TSC rate so cur_ticks() derives time
  * from the free-running counter.  cycles_per_10ms is measured by
- * lapic_timer_init over its PIT/HV 10 ms window.  Engages only if the CPU
- * advertises an invariant TSC (CPUID 8000_0007h EDX bit 8) and the rate is sane
- * (0.1-100 GHz); otherwise the interrupt counter stays authoritative. */
+ * lapic_timer_init over its PIT/HV 10 ms window. Accept 0.1-100 GHz. */
 void
 arch_tsc_calibrate(uint64_t cycles_per_10ms)
 {
@@ -178,21 +168,15 @@ arch_tsc_calibrate(uint64_t cycles_per_10ms)
     __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
                      : "a"(0x80000007u), "c"(0));
     int invariant = (edx & (1u << 8)) ? 1 : 0;
-    uint64_t hz = cycles_per_10ms * 100ULL;
-    if (hz < 100000000ULL || hz > 100000000000ULL) {
+    if (cycles_per_10ms < 1000000ULL || cycles_per_10ms > 1000000000ULL) {
         printk("[TSC] WARN: implausible rate, keeping tick counter\n");
         return;
     }
     s_tsc_ticks_base = s_ticks;
     s_tsc_base       = arch_get_cycles();
-    s_tsc_hz         = hz;
-    /* ns/cycle in Q32 fixed point: (1e9 << 32) fits u64 (≈2^61.9), and the hz
-     * range gate above keeps the result nonzero. Lets arch_clock_mono_ns use a
-     * u128 multiply (inline mulq) instead of a u128 divide (__udivti3 libcall,
-     * unlinkable in the freestanding kernel). */
-    s_ns_per_cyc_fp  = (1000000000ULL << 32) / hz;
+    s_tsc_per_tick   = cycles_per_10ms;
     printk("[TSC] OK: monotonic clock TSC-based, %lu MHz (invariant=%u)\n",
-           (unsigned long)(hz / 1000000ULL), (unsigned)invariant);
+           (unsigned long)(cycles_per_10ms / 10000ULL), (unsigned)invariant);
 }
 
 /* arch_tsc_hz — calibrated TSC frequency (cycles/sec), 0 if uncalibrated.
@@ -201,44 +185,26 @@ arch_tsc_calibrate(uint64_t cycles_per_10ms)
 uint64_t
 arch_tsc_hz(void)
 {
-    return s_tsc_hz;
+    return s_tsc_per_tick * 100;
 }
 
 /* arch_clock_mono_ns — nanoseconds since boot, TSC-derived when calibrated
  * (else 10 ms tick granularity). The 10 ms-quantized clock broke concurrent
  * builds: musl's mkstemp derives temp names from clock_gettime nanoseconds, so
  * two gcc's spawned in the same tick got IDENTICAL /tmp/ccXXXXXX.s names — and
- * its 100 collision retries re-derived from the same frozen value.
- * ns = cycles * s_ns_per_cyc_fp >> 32 (fixed-point, precomputed at calibrate):
- * a u128 MULTIPLY inlines to one mulq at any -O level, whereas u128 DIVISION
- * emits a __udivti3 libcall the freestanding kernel can't link (-O0 selfhost). */
+ * its 100 collision retries re-derived from the same frozen value. */
 uint64_t
 arch_clock_mono_ns(void)
 {
-    if (s_tsc_hz && s_ns_per_cyc_fp) {
-        uint64_t d = arch_get_cycles() - s_tsc_base;
-        return s_tsc_ticks_base * 10000000ULL +
-               (uint64_t)(((__uint128_t)d * s_ns_per_cyc_fp) >> 32);
-    }
-    return s_ticks * 10000000ULL;
-}
-
-/* arch_clock_gettime — returns {seconds, nanoseconds} since Unix epoch.
- * Sub-second part is TSC-derived (see arch_clock_mono_ns), not tick-quantized. */
-void
-arch_clock_gettime(uint64_t *sec, uint64_t *nsec)
-{
-    uint64_t ns = arch_clock_mono_ns();
-    *sec  = s_epoch_offset + ns / 1000000000ULL;
-    *nsec = ns % 1000000000ULL;
-}
-
-/* arch_clock_settime — set wall clock. Offset derived from the same
- * mono-ns source arch_clock_gettime reads, so set/get stay consistent. */
-void
-arch_clock_settime(uint64_t sec)
-{
-    s_epoch_offset = sec - arch_clock_mono_ns() / 1000000000ULL;
+    if (!s_tsc_per_tick)
+        return s_ticks * NS_PER_TICK;
+    /* Use the same whole ticks as cur_ticks(). Only the sub-tick part
+     * rounds down, so error never accumulates. At 100 GHz the scaled
+     * remainder is below 10^16, well within 64 bits. */
+    uint64_t elapsed = arch_get_cycles() - s_tsc_base;
+    uint64_t ticks = s_tsc_ticks_base + elapsed / s_tsc_per_tick;
+    uint64_t within_tick = elapsed % s_tsc_per_tick;
+    return ticks * NS_PER_TICK + within_tick * NS_PER_TICK / s_tsc_per_tick;
 }
 
 /* ── CMOS RTC → wall-clock seed ─────────────────────────────────────────── */
@@ -278,7 +244,7 @@ days_from_civil(int64_t y, uint32_t m, uint32_t d)
 
 #define BCD2BIN(x) ((uint8_t)(((x) & 0x0Fu) + (((x) >> 4) * 10u)))
 
-/* clock_seed_from_rtc — read the CMOS RTC and seed s_epoch_offset so that
+/* clock_seed_from_rtc — read the CMOS RTC and seed the wall clock so that
  * arch_clock_gettime returns real wall time from boot.  Best-effort: any
  * implausible field leaves the clock at the epoch (chronos can still fix it). */
 static void
@@ -336,5 +302,5 @@ clock_seed_from_rtc(void)
     if (epoch < 1577836800LL)
         return;
 
-    s_epoch_offset = (uint64_t)epoch - cur_ticks() / 100;
+    arch_clock_settime((uint64_t)epoch, 0);
 }

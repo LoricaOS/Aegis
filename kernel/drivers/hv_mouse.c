@@ -73,7 +73,7 @@ hv_mouse_send(uint32_t hid_type, const void *payload, uint32_t paylen)
 
 /* Parse a HID mouse input report (absolute) and inject a relative event.
  * Hyper-V mouse report layout (logged on first use to confirm): byte 0 buttons,
- * [1..2] X abs LE (0..32767), [3..4] Y abs LE, [5] wheel. */
+ * [1..2] X abs LE (0..32767), [3..4] Y abs LE, [5] optional wheel. */
 static void
 hv_mouse_report(const uint8_t *r, uint32_t len)
 {
@@ -119,10 +119,16 @@ hv_mouse_poll(void)
         if (type != VMBUS_PKT_DATA_INBAND || len < HID_BODY_OFF)
             continue;
         synthhid_hdr_t *h = (synthhid_hdr_t *)(buf + HID_OFF);
-        if (h->type == SYNTH_HID_INPUT_REPORT)
-            hv_mouse_report(buf + HID_BODY_OFF, len - HID_BODY_OFF);
-        /* INITIAL_DEVICE_INFO can also arrive late; ack it so reports resume. */
-        else if (h->type == SYNTH_HID_INITIAL_DEVICE_INFO) {
+        if (h->type == SYNTH_HID_INPUT_REPORT) {
+            /* VMBus rounds up to eight bytes. A five-byte HID report
+             * ends at Y, so its first padding byte must never scroll. */
+            const pipe_hdr_t *pipe = (const pipe_hdr_t *)buf;
+            if (pipe->type != PIPE_MESSAGE_DATA || pipe->size < sizeof(*h) ||
+                pipe->size > len - HID_OFF || h->size > pipe->size - sizeof(*h))
+                continue;
+            hv_mouse_report(buf + HID_BODY_OFF, h->size);
+        } else if (h->type == SYNTH_HID_INITIAL_DEVICE_INFO) {
+            /* Device info can also arrive late; ack it so reports resume. */
             uint8_t reserved = 0;
             hv_mouse_send(SYNTH_HID_INITIAL_DEVICE_INFO_ACK, &reserved, 1);
         }

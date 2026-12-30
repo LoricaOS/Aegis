@@ -14,8 +14,7 @@
  * Worse, the few symbolic errno #defines were SCATTERED and DUPLICATED:
  *   - cap/cap.h            ENOCAP 130
  *   - syscall/sys_impl.h   ERANGE 34, EBADF 9, ENOTDIR 20  (under #ifndef)
- *   - syscall/sys_io.c     EISDIR 21    \  the SAME macro
- *   - fs/initrd.c          EISDIR 21    /  defined in two files
+ *   - syscall/sys_io.c and the device directory code both defined EISDIR 21
  *   - fs/ext2_internal.h   EINVAL 22
  * Two independent EISDIR 21 definitions is exactly the drift this prevents.
  *
@@ -24,9 +23,7 @@
  * do NOT renumber). The migration deletes every scattered #define above and
  * replaces the magic numbers with these names + SYS_ERR().
  *
- * Pure #define header — no types, no code, safe to include anywhere (kernel C
- * and the Rust FFI side both already speak these numbers). Include as
- * "../include/aegis_errno.h" or add -Ikernel/include.
+ * Include as "../include/aegis_errno.h" or add -Ikernel/include.
  */
 
 /*
@@ -68,8 +65,10 @@
 #define EINVAL          22   /* Invalid argument                   (~54) */
 #define EMFILE          24   /* Too many open files                (~10) */
 #define ENOTTY          25   /* Inappropriate ioctl for device      (~8) */
+#define EFBIG           27   /* File too large */
 #define ENOSPC          28   /* No space left on device             (~1) */
 #define ESPIPE          29   /* Illegal seek                        (~1) */
+#define EROFS           30   /* Read-only file system */
 #define EPIPE           32   /* Broken pipe                         (~1) */
 #define ERANGE          34   /* Result too large                         */
 #define ENAMETOOLONG    36   /* File name too long                  (~6) */
@@ -93,16 +92,10 @@
 #define EHOSTUNREACH   113   /* No route to host                         */
 #define EALREADY       114   /* Operation already in progress       (~1) */
 #define EINPROGRESS    115   /* Operation now in progress           (~1) */
+#define EUCLEAN        117   /* Filesystem needs recovery or checking */
 
-/* Aegis-internal name for "no matching capability". Returned from cap_check /
- * cap_grant as -ENOCAP internally and bubbled up to userspace via the ~27
- * `return SYS_ERR(ENOCAP)` sites. The old value (130) is not in musl's errno
- * table, so userspace saw a meaningless strerror() on every cap-gate denial.
- * Alias to EPERM (1) so a cap denial lands as the conventional POSIX
- * "operation not permitted". The kernel-internal contract is unchanged —
- * cap_check/cap_grant callers test `!= 0` / `>= 0`, never equality to a
- * specific numeric value (verified: no `== ENOCAP` checks, no Rust dependency
- * on 130). Single-sourced here for the Rust/C boundary and every syscall. */
+/* cap_check and cap_grant return -ENOCAP on failure. Keep the value equal
+ * to EPERM so userspace sees "operation not permitted" on capability denial. */
 #define ENOCAP           1   /* Missing capability (Aegis) == EPERM (~5) */
 
 #endif /* AEGIS_ERRNO_H */

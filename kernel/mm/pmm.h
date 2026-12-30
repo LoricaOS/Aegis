@@ -11,10 +11,8 @@
  * Prints [PMM] OK on success; panics on failure. */
 void pmm_init(void);
 
-/* Second-phase init: swap the 4GB static bootstrap bitmap for a full
- * RAM-sized one (allocated from KVA, so no fixed cap). Call once, after
- * kva_init() and before pmm_set_alloc_high_pref(1). No-op on <= 4GB machines.
- * Without this, only the first 4GB of RAM is usable. */
+/* Initialise page references and grow the bootstrap bitmap if needed.
+ * Call once after kva_init() and before pmm_set_alloc_high_pref(1). */
 void pmm_init_late(void);
 
 /* Allocate one 4KB physical page.
@@ -118,8 +116,7 @@ uint64_t pmm_total_pages(void);
 /* pmm_ram_max_page — highest usable-RAM page + 1 (full physical extent). */
 uint64_t pmm_ram_max_page(void);
 
-/* pmm_free_pages — return count of currently free physical pages.
- * Scans the bitmap; O(n) where n = PMM_MAX_PAGES/8. */
+/* Return a snapshot of the free page count under the allocator lock. */
 uint64_t pmm_free_pages(void);
 
 #endif /* PMM_H */

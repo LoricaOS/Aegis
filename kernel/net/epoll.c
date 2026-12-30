@@ -9,11 +9,11 @@
 #include "spinlock.h"
 #include "waitq.h"
 #include "fd_waitq.h"
+#include "poll_timeout.h"
 #include "socket.h"
 #include "tcp.h"
 #include "signal.h"
 #include "../lib/refcount.h"
-#include "fd_resolve.h"
 #include "../include/aegis_errno.h"
 #include <stdint.h>
 
@@ -281,7 +281,7 @@ epoll_compute_readiness(uint32_t fd, aegis_process_t *proc)
 }
 
 int epoll_wait_impl(uint32_t epoll_id, uint64_t events_uptr,
-                    int maxevents, uint32_t timeout_ticks)
+                    int maxevents, uint64_t timeout_ms)
 {
     epoll_fd_t *ep = epoll_get(epoll_id);
     if (!ep) return -EBADF;
@@ -289,16 +289,8 @@ int epoll_wait_impl(uint32_t epoll_id, uint64_t events_uptr,
 
     aegis_process_t *proc = current_proc();
 
-    /* Deadline in absolute ticks. arch_get_ticks() is a 64-bit monotonic
-     * counter at 100 Hz; keep the whole 64-bit value so the comparison can
-     * never wrap inside any realistic timeout. */
-    uint64_t now0 = arch_get_ticks();
-    uint64_t deadline = 0;
-    uint8_t  has_deadline = 0;
-    if (timeout_ticks != 0 && timeout_ticks != 0xFFFFFFFFU) {
-        deadline = now0 + (uint64_t)timeout_ticks;
-        has_deadline = 1;
-    }
+    uint64_t start = poll_clock(timeout_ms);
+    int has_deadline = timeout_ms != UINT64_MAX;
 
     for (;;) {
         /*
@@ -349,11 +341,9 @@ int epoll_wait_impl(uint32_t epoll_id, uint64_t events_uptr,
             uint32_t revents = ready & interest;
             if (!revents) continue;
 
-            k_epoll_event_t kev;
-            /* Linux returns the readiness bits in .events, NOT the interest
-             * mask; .data round-trips the user's cookie unchanged. */
-            kev.events = revents;
-            kev.data   = snap[i].data;
+            /* Return readiness and the original user cookie. Designated
+             * initialisation also clears the AArch64 reserved word. */
+            k_epoll_event_t kev = { .events = revents, .data = snap[i].data };
             if (copy_to_user((void *)(uintptr_t)(events_uptr +
                              (uint64_t)delivered * sizeof(k_epoll_event_t)),
                              &kev, sizeof(kev)) != 0)
@@ -386,10 +376,8 @@ int epoll_wait_impl(uint32_t epoll_id, uint64_t events_uptr,
             return delivered;
 
         /* Nothing ready. */
-        if (timeout_ticks == 0)
-            return 0;  /* non-blocking poll */
-        if (has_deadline && arch_get_ticks() >= deadline)
-            return 0;  /* timed out */
+        if (poll_expired(start, timeout_ms))
+            return 0;
 
         /*
          * Phase 3: block. Register on each watched fd's waitq (and the timer
@@ -451,7 +439,7 @@ int epoll_wait_impl(uint32_t epoll_id, uint64_t events_uptr,
         /* Producers may have become ready between the first sweep and our
          * registration. Recheck after every queue is linked; a later producer
          * then wakes a registered waiter (sched_block consumes the wake latch). */
-        int ready_now = has_deadline && arch_get_ticks() >= deadline;
+        int ready_now = poll_expired(start, timeout_ms);
         for (int i = 0; i < nsnap && !ready_now; i++) {
             uint32_t interest = (snap[i].events & ~EPOLL_BEHAVIOUR_FLAGS)
                               | EPOLL_ALWAYS_REPORT;
@@ -469,27 +457,17 @@ int epoll_wait_impl(uint32_t epoll_id, uint64_t events_uptr,
     }
 }
 
-int epoll_open_fd(uint32_t epoll_id, aegis_process_t *proc)
+int epoll_open_fd(uint32_t epoll_id, aegis_process_t *proc, uint32_t flags)
 {
     vfs_file_t file = {
         .ops = &s_epoll_ops,
         .priv = (void *)(uintptr_t)epoll_id,
         .offset = 0,
         .size = 0,
-        .flags = 0,
+        .flags = flags & VFS_FD_CLOEXEC,
         .kflags = 0,
     };
-    irqflags_t fl = spin_lock_irqsave(&proc->fd_table->lock);
-    uint32_t fd;
-    for (fd = 0; fd < PROC_MAX_FDS; fd++) {
-        if (!proc->fd_table->fds[fd].ops) {
-            proc->fd_table->fds[fd] = file;
-            spin_unlock_irqrestore(&proc->fd_table->lock, fl);
-            return (int)fd;
-        }
-    }
-    spin_unlock_irqrestore(&proc->fd_table->lock, fl);
-    return -1;
+    return fd_table_install(proc->fd_table, &file);
 }
 
 uint32_t epoll_id_from_file(const vfs_file_t *file)

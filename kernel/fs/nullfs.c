@@ -1,10 +1,8 @@
 /* nullfs.c — the "no disk filesystem" backend.
  *
- * Compiled when CONFIG_FS_EXT2 is off and no other disk fs is selected. Every
- * op fails or no-ops, so a kernel whose only filesystems are initrd (read-only)
- * and tmpfs still links and boots: the VFS routes non-special paths here, and
- * they simply don't resolve. This is what makes ext2 optional. A real embedded
- * config replaces nullfs with a FAT backend on the SD card.
+ * Compiled when no disk filesystem is selected. The VFS still provides
+ * /dev, /proc, /tmp and /run. Root lookups fail, including the init binary
+ * and capability policies, so a kernel-only boot ends at "no init found".
  */
 #include "fs_ops.h"
 #include "vfs.h"
@@ -17,7 +15,7 @@ static const vfs_ops_t nf_file_ops = {0};
 static int      nf_mount(const char *d)                    { (void)d; return -1; }
 static int      nf_sync(void)                              { return 0; }
 static int      nf_statfs(uint64_t *t, uint64_t *f)        { if (t) *t = 0; if (f) *f = 0; return 0; }
-static void     nf_mark_clean(void)                        { }
+static int      nf_mark_clean(void)                        { return 0; }
 static const char *nf_devname(void)                        { return "none"; }
 static irqflags_t nf_lock(void)                            { return 0; }
 static void     nf_unlock(irqflags_t fl)                   { (void)fl; }

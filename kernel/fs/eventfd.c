@@ -22,7 +22,7 @@ static void          eventfd_close_fn(void *priv);
 static void          eventfd_dup_fn(void *priv);
 static int           eventfd_stat_fn(void *priv, k_stat_t *st);
 static uint16_t      eventfd_poll_fn(void *priv);
-static struct waitq *eventfd_get_waitq_fn(void *priv);
+static struct waitq *eventfd_read_get_waitq_fn(void *priv);
 
 const vfs_ops_t g_eventfd_ops = {
     .read      = eventfd_read_fn,
@@ -32,7 +32,7 @@ const vfs_ops_t g_eventfd_ops = {
     .dup       = eventfd_dup_fn,
     .stat      = eventfd_stat_fn,
     .poll      = eventfd_poll_fn,
-    .get_waitq = eventfd_get_waitq_fn,
+    .get_waitq = eventfd_read_get_waitq_fn,
 };
 
 /*
@@ -149,8 +149,16 @@ eventfd_poll_fn(void *priv)
 }
 
 static struct waitq *
-eventfd_get_waitq_fn(void *priv)
+eventfd_read_get_waitq_fn(void *priv)
 {
+    /* One queue is enough for poll registration: any state change (a write
+     * makes it readable, a read makes it writable) wakes read_waiters. Writers
+     * also wake read_waiters; readers wake write_waiters — AND a read that
+     * drains a FULL counter also wakes read_waiters, because a POLLOUT poller
+     * is registered on this same queue and a draining read is exactly the
+     * transition that makes the fd writable (lost-wakeup: without that wake a
+     * blocking epoll_wait(-1) POLLOUT waiter never wakes — epoll registers the
+     * 100 Hz timer only when a deadline is set). */
     return &((eventfd_t *)priv)->read_waiters;
 }
 
@@ -223,15 +231,8 @@ sys_eventfd2(uint64_t initval, uint64_t flags)
                  ((uint32_t)flags & (VFS_O_NONBLOCK | VFS_FD_CLOEXEC)),
         .kflags = 0,
     };
-    irqflags_t fl = spin_lock_irqsave(&proc->fd_table->lock);
-    for (int fd = 0; fd < PROC_MAX_FDS; fd++) {
-        if (!proc->fd_table->fds[fd].ops) {
-            proc->fd_table->fds[fd] = file;
-            spin_unlock_irqrestore(&proc->fd_table->lock, fl);
-            return (uint64_t)fd;
-        }
-    }
-    spin_unlock_irqrestore(&proc->fd_table->lock, fl);
+    int fd = fd_table_install(proc->fd_table, &file);
+    if (fd >= 0) return (uint64_t)fd;
     eventfd_close_fn(e);
     return SYS_ERR(EMFILE);
 }

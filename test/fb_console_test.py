@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build/run the production FB terminal with guarded RAM, plain and UBSan.
+"""Check the headless stub, then run the FB terminal with guarded RAM.
 
 Only privileged arch hooks, hardware discovery and KVA allocation are mocked.
 The production ticket spinlock, renderer, parser, scroll and panic code run.
@@ -12,7 +12,8 @@ import shlex
 import subprocess
 import tempfile
 
-ROOT = Path(__file__).resolve().parents[1]
+from c_source import ROOT, kernel_function, run_host_c
+
 ARCH = r"""
 #ifndef ARCH_H
 #define ARCH_H
@@ -32,7 +33,26 @@ void arch_pause(void);
 """
 
 
+def check_headless():
+    # Isolate the query from the stub's x86-only panic instructions.
+    run_host_c(r"""
+#include <assert.h>
+#include "kernel/drivers/fb.h"
+""" + kernel_function("kernel/drivers/fb_stub.c", "fb_get_phys_info") + r"""
+int main(void)
+{
+    uint64_t phys = 0x123456789abcdef0ULL;
+    uint32_t width = 640, height = 480, pitch = 2560;
+    assert(fb_get_phys_info(&phys, &width, &height, &pitch) == 0);
+    assert(phys == 0x123456789abcdef0ULL);
+    assert(width == 640 && height == 480 && pitch == 2560);
+}
+""", "-I", ROOT)
+    print("fb-console headless: PASS", flush=True)
+
+
 def main():
+    check_headless()
     with tempfile.TemporaryDirectory(prefix="aegis-fb-test-") as tmp:
         temp = Path(tmp)
         (temp / "arch.h").write_text(ARCH)

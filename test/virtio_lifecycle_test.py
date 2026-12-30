@@ -113,6 +113,8 @@ int kmemcmp(const void *a, const void *b, size_t n) { return memcmp(a, b, n); }
 uint64_t pmm_alloc_page(void) { assert(0); return 0; }
 void pmm_free_page(uint64_t p) { (void)p; assert(0); }
 int blkdev_register(blkdev_t *dev) { (void)dev; registered++; return 0; }
+int blkdev_online(blkdev_t *dev) { return !dev->offline; }
+void blkdev_disconnect(blkdev_t *dev) { dev->offline = 1; }
 
 static void test_queue_failure(int transport, unsigned fail_at)
 {

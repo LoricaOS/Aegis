@@ -16,6 +16,8 @@
 #include "virtio.h"
 #include "arch.h"
 #include "kva.h"
+#include "vmm.h"
+#include "printk.h"
 #include <stddef.h>
 
 /* ── uncached-MMIO mapper (shared by both transports) ───────────────────────
@@ -127,35 +129,49 @@ virtio_reset(virtio_dev_t *d)
 int
 virtio_negotiate(virtio_dev_t *d, uint32_t want_features)
 {
-    const uint32_t version = 1u << VIRTIO_F_VERSION_1_BIT;
+    return virtio_negotiate_optional(d, want_features, 0);
+}
+
+int
+virtio_negotiate_optional(virtio_dev_t *d, uint32_t want_features,
+                          uint32_t optional_features)
+{
 #ifdef CONFIG_VIRTIO_MMIO
     if (d->is_mmio) {
         /* Offer the low-word subset we support + VIRTIO_F_VERSION_1 (high word). */
         mmio_wr(d, VMMIO_DEVICE_FEATURES_SEL, 0);
-        (void)mmio_rd(d, VMMIO_DEVICE_FEATURES);
+        want_features |= mmio_rd(d, VMMIO_DEVICE_FEATURES) & optional_features;
         mmio_wr(d, VMMIO_DRIVER_FEATURES_SEL, 0);
         mmio_wr(d, VMMIO_DRIVER_FEATURES, want_features);
         mmio_wr(d, VMMIO_DRIVER_FEATURES_SEL, 1);
-        mmio_wr(d, VMMIO_DRIVER_FEATURES, version);
-    } else
-#endif
-    {
-        volatile virtio_pci_common_cfg_t *c = d->common;
-        c->device_feature_select = 0;
-        (void)c->device_feature;
+        mmio_wr(d, VMMIO_DRIVER_FEATURES, (1u << VIRTIO_F_VERSION_1_BIT));
 
-        c->driver_feature_select = 0;
-        c->driver_feature        = want_features;
-        c->driver_feature_select = 1;
-        c->driver_feature        = version;
+        virtio_add_status(d, VIRTIO_STATUS_FEATURES_OK);
+        if (!(virtio_read_status(d) & VIRTIO_STATUS_FEATURES_OK)) {
+            virtio_fail(d);
+            return -1;
+        }
+        d->features = (uint64_t)want_features |
+                      ((uint64_t)(1u << VIRTIO_F_VERSION_1_BIT) << 32);
+        return 0;
     }
+#endif
+    volatile virtio_pci_common_cfg_t *c = d->common;
+    c->device_feature_select = 0;
+    want_features |= c->device_feature & optional_features;
+
+    c->driver_feature_select = 0;
+    c->driver_feature        = want_features;
+    c->driver_feature_select = 1;
+    c->driver_feature        = (1u << VIRTIO_F_VERSION_1_BIT);
 
     virtio_add_status(d, VIRTIO_STATUS_FEATURES_OK);
     if (!(virtio_read_status(d) & VIRTIO_STATUS_FEATURES_OK)) {
         virtio_fail(d);
         return -1;
     }
-    d->features = (uint64_t)want_features | ((uint64_t)version << 32);
+    d->features = (uint64_t)want_features |
+                  ((uint64_t)(1u << VIRTIO_F_VERSION_1_BIT) << 32);
     return 0;
 }
 

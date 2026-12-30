@@ -19,7 +19,7 @@
  * Law 2: VGA is written only if vga_available is set by vga_init().
  *        VGA failure never silences serial.
  *
- * Supported conversions: %s %c %u %lu %x %lx %%
+ * Supported conversions: %s %c %d %i %ld %u %lu %x %01x..%09x %lx %%
  * No dynamic allocation. No VLAs. Stack buffer for integer formatting only.
  *
  * printk_lock serialises output so two CPUs (or an ISR and a thread) cannot
@@ -45,6 +45,9 @@ static int s_at_bol = 1;        /* serial cursor is at beginning of line */
 static char     klog_buf[KLOG_SIZE];
 static uint32_t klog_head = 0;   /* next write position */
 static uint32_t klog_used = 0;   /* bytes in buffer (capped at KLOG_SIZE) */
+#ifdef CONFIG_USB_DEBUG
+static uint64_t klog_total;
+#endif
 
 static void
 klog_putc(char c)
@@ -53,7 +56,38 @@ klog_putc(char c)
     klog_head = (klog_head + 1u) % KLOG_SIZE;
     if (klog_used < KLOG_SIZE)
         klog_used++;
+#ifdef CONFIG_USB_DEBUG
+    klog_total++;
+#endif
 }
+
+#ifdef CONFIG_USB_DEBUG
+int
+klog_read_since(uint64_t *cursor, uint8_t *buf, unsigned size)
+{
+    /* Never queue behind a stalled writer, even during panic. No USB
+     * operations are performed with the console lock held. */
+    irqflags_t flags = arch_irq_save();
+    if (!spin_trylock(&printk_lock)) {
+        arch_irq_restore(flags);
+        return -1;
+    }
+    int n = -2;
+    if (*cursor < klog_total - klog_used) {
+        *cursor = klog_total - klog_used;
+    } else {
+        uint64_t available = klog_total - *cursor;
+        n = (int)(available < size ? available : size);
+        uint32_t start = (uint32_t)(*cursor % KLOG_SIZE);
+        for (int i = 0; i < n; ++i)
+            buf[i] = klog_buf[(start + i) % KLOG_SIZE];
+        *cursor += (unsigned)n;
+    }
+    spin_unlock(&printk_lock);
+    arch_irq_restore(flags);
+    return n;
+}
+#endif
 
 uint32_t
 klog_read(char *buf, uint32_t bufsz)
@@ -210,6 +244,14 @@ printk(const char *fmt, ...)
             break;
         }
 
+        /* Adjacent bytes and words in hardware IDs need leading zeroes.
+         * Accept only a single width digit and leave unknown formats literal. */
+        int hex_width = 0;
+        if (*fmt == '0' && fmt[1] >= '1' && fmt[1] <= '9' && fmt[2] == 'x') {
+            hex_width = fmt[1] - '0';
+            fmt += 2;
+        }
+
         switch (*fmt) {
         case '%':
             emit_char('%');
@@ -248,12 +290,15 @@ printk(const char *fmt, ...)
         case 'x': {
             uint32_t v = va_arg(ap, uint32_t);
             const char *p = fmt_uint64((uint64_t)v, 16, numbuf, (int)sizeof(numbuf));
+            int digits = (int)(numbuf + sizeof(numbuf) - 1 - p);
+            while (digits++ < hex_width)
+                emit_char('0');
             emit_string(p);
             break;
         }
 
         case 'l': {
-            /* Expect 'u' or 'x' after 'l'. */
+            /* Expect 'd', 'u' or 'x' after 'l'. */
             fmt++;
             if (*fmt == 'u') {
                 uint64_t v = va_arg(ap, uint64_t);

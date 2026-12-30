@@ -1,0 +1,110 @@
+// Q8_0 weights x Q8_0 activation. Each dense tile has 960 x 2048 values.
+// Reproduce GGML AVX2's eight signed dot products and FMA reduction.
+.version 8.7
+.target sm_120
+.address_size 64
+
+.visible .entry aegis_q8dot(
+    .param .u64 lhs,
+    .param .u64 rhs,
+    .param .u64 dst,
+    .param .u32 m,
+    .param .u32 n,
+    .param .u32 k
+)
+.reqntid 128, 1, 1
+{
+    .reg .pred %outside, %more, %leader, %direct;
+    .reg .u32 %mode, %tile;
+    .reg .u32 %thread, %cta, %lane, %row, %rows, %bytes, %pairs, %mask;
+    .reg .u64 %a, %w, %c, %ax, %wx, %entry;
+    .reg .u32 %al, %ah, %wl, %wh, %qa, %qw;
+    .reg .s32 %dot;
+    .reg .b16 %ha, %hw;
+    .reg .f32 %da, %dw, %scale, %v, %sum, %other;
+
+    mov.u32 %thread, %tid.x;
+    mov.u32 %cta, %ctaid.x;
+    shr.u32 %row, %thread, 3;
+    mad.lo.u32 %row, %cta, 16, %row;
+    ld.param.u32 %rows, [n];
+    setp.ge.u32 %outside, %row, %rows;
+    vote.sync.ballot.b32 %mask, !%outside, 0xffffffff;
+    @%outside ret;
+    and.b32 %lane, %thread, 7;
+    ld.param.u64 %a, [lhs];
+    ld.param.u64 %w, [rhs];
+    ld.param.u64 %c, [dst];
+    mad.wide.u32 %c, %row, 4, %c;
+    // Each 960-row tile uses 60 complete CTAs. In routed mode the
+    // output keeps the global row, but the weight address is tile-local.
+    // The low 40 bits are the weight VA. The remaining bits select
+    // the activation column by byte offset, zero for a single column.
+    ld.param.u32 %mode, [m];
+    setp.eq.u32 %direct, %mode, 1;
+    @%direct bra.uni matrix;
+    // ceil(2^32 / 60). With at most 3840 CTAs, the rounding error
+    // before truncation is below 3840/2^32, safely less than 1/60.
+    mul.hi.u32 %tile, %cta, 0x04444445;
+    mad.wide.u32 %w, %tile, 8, %w;
+    ld.global.u64 %entry, [%w];
+    and.b64 %w, %entry, 0xffffffffff;
+    shr.u64 %ax, %entry, 40;
+    add.u64 %a, %a, %ax;
+    mad.lo.s32 %row, %tile, -960, %row;
+matrix:
+    ld.param.u32 %pairs, [k];
+    shr.u32 %pairs, %pairs, 6;
+    mul.lo.u32 %bytes, %pairs, 68;
+    mad.wide.u32 %w, %row, %bytes, %w;
+    mad.wide.u32 %ax, %lane, 4, %a;
+    mad.wide.u32 %wx, %lane, 4, %w;
+    mov.f32 %sum, 0f00000000;
+
+pair:
+    .pragma "nounroll";
+    // The first 34-byte block's codes are only halfword aligned.
+    ld.global.b16 %ha, [%a];
+    ld.global.b16 %hw, [%w];
+    ld.global.u16 %al, [%ax+2];
+    ld.global.u16 %ah, [%ax+4];
+    ld.global.u16 %wl, [%wx+2];
+    ld.global.u16 %wh, [%wx+4];
+    bfi.b32 %qa, %ah, %al, 16, 16;
+    bfi.b32 %qw, %wh, %wl, 16, 16;
+    dp4a.s32.s32 %dot, %qw, %qa, 0;
+    cvt.rn.f32.s32 %v, %dot;
+    cvt.f32.f16 %da, %ha;
+    cvt.f32.f16 %dw, %hw;
+    mul.rn.f32 %scale, %da, %dw;
+    fma.rn.f32 %sum, %scale, %v, %sum;
+
+    // Codes in the second block start at a 4-byte boundary.
+    ld.global.b16 %ha, [%a+34];
+    ld.global.b16 %hw, [%w+34];
+    ld.global.u32 %qa, [%ax+36];
+    ld.global.u32 %qw, [%wx+36];
+    dp4a.s32.s32 %dot, %qw, %qa, 0;
+    cvt.rn.f32.s32 %v, %dot;
+    cvt.f32.f16 %da, %ha;
+    cvt.f32.f16 %dw, %hw;
+    mul.rn.f32 %scale, %da, %dw;
+    fma.rn.f32 %sum, %scale, %v, %sum;
+    add.u64 %a, %a, 68;
+    add.u64 %w, %w, 68;
+    add.u64 %ax, %ax, 68;
+    add.u64 %wx, %wx, 68;
+    sub.u32 %pairs, %pairs, 1;
+    setp.ne.u32 %more, %pairs, 0;
+    @%more bra pair;
+
+    shfl.sync.bfly.b32 %other, %sum, 4, 31, %mask;
+    add.rn.f32 %sum, %sum, %other;
+    shfl.sync.bfly.b32 %other, %sum, 2, 31, %mask;
+    add.rn.f32 %sum, %sum, %other;
+    shfl.sync.bfly.b32 %other, %sum, 1, 31, %mask;
+    add.rn.f32 %sum, %sum, %other;
+    setp.eq.u32 %leader, %lane, 0;
+    @%leader st.global.f32 [%c], %sum;
+    ret;
+}

@@ -60,4 +60,7 @@ a clean boot ends at the "no init found" panic. Real boots happen in LoricaOS.
 - Kernel references that are legitimately "Aegis" (the name `aegis.elf`, the
   `/etc/aegis/*` capability paths, "the Aegis kernel") stay — the OS on top is
   "LoricaOS"; do not rebrand kernel identifiers.
-- Commit trailer: `Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>`.
+- When AI materially contributes to a commit, use a `Co-Authored-By` trailer
+  that matches the actual model and harness doing the work. Use an identity
+  supplied by that harness; if none is supplied, omit the trailer rather than
+  inventing a model, vendor, or email address.

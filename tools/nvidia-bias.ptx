@@ -1,0 +1,42 @@
+// Qwen Q/K/V bias broadcast. One CTA per 128 elements, grid Y
+// selects the row. Leave 64 or 128 uploaded rotations untouched.
+.version 8.7
+.target sm_120
+.address_size 64
+
+.visible .entry aegis_bias(
+    .param .u64 lhs,
+    .param .u64 rhs,
+    .param .u64 dst,
+    .param .u32 m,
+    .param .u32 n,
+    .param .u32 k
+)
+.reqntid 128, 1, 1
+{
+    .reg .pred %small;
+    .reg .u32 %thread, %cta, %row, %index, %col, %width, %gap;
+    .reg .u64 %a, %b, %out;
+    .reg .f32 %x, %y;
+
+    ld.param.u64 %a, [lhs];
+    ld.param.u64 %b, [rhs];
+    ld.param.u64 %out, [dst];
+    ld.param.u32 %width, [n];
+    mov.u32 %thread, %tid.x;
+    mov.u32 %cta, %ctaid.x;
+    mov.u32 %row, %ctaid.y;
+    mad.lo.u32 %col, %cta, 128, %thread;
+    mad.lo.u32 %index, %row, %width, %col;
+    mad.wide.u32 %a, %index, 4, %a;
+    mad.wide.u32 %b, %col, 4, %b;
+    setp.eq.u32 %small, %width, 1152;
+    selp.u32 %gap, 64, 128, %small;
+    mad.lo.u32 %index, %row, %gap, %index;
+    mad.wide.u32 %out, %index, 4, %out;
+    ld.global.f32 %x, [%a];
+    ld.global.f32 %y, [%b];
+    add.rn.f32 %x, %x, %y;
+    st.global.f32 [%out], %x;
+    ret;
+}

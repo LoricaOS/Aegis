@@ -3,9 +3,8 @@
 
 Policy I/O is a deterministic interleaving point: callbacks run another syscall
 or the actual exec transaction while the first syscall is outside sched_lock.
-Only scheduler/FS services and the PCB's unrelated fields are stubbed. This is
-not a full-kernel SMP test; it covers the publication protocol's race windows
-and the actual exec/spawn AT_SECURE writes, including late in-place elevation.
+Stubbed kernel services and an in-memory user stack let us test publication
+races and the actual exec/spawn AT_SECURE writes, including late elevation.
 """
 from pathlib import Path
 import os
@@ -13,40 +12,33 @@ import re
 import subprocess
 import tempfile
 
-ROOT = Path(__file__).resolve().parents[1]
-
-
-def function(source, name):
-    match = re.search(
-        rf"(?m)^(?:static )?(?:uint32_t|uint64_t|int|void)\n{name}\(", source)
-    assert match, name
-    end = source.index("\n}\n", match.start()) + 3
-    return source[match.start():end]
-
+from c_source import ROOT, enclosing_block, function
 
 policy = (ROOT / "kernel/cap/cap_policy.c").read_text()
 syscap = (ROOT / "kernel/syscall/sys_cap.c").read_text()
 exec_source = (ROOT / "kernel/syscall/sys_exec.c").read_text()
+elf = (ROOT / "kernel/proc/elf.c").read_text()
+sys_impl = (ROOT / "kernel/syscall/sys_impl.h").read_text()
 identity = (ROOT / "kernel/syscall/sys_identity.c").read_text()
 dispatch = (ROOT / "kernel/syscall/syscall.c").read_text()
 assert dispatch.count("case AEGIS_SYS_ADMIN_SELF: return sys_admin_self();") == 1
-assert "uint64_t sys_admin_self(void);" in (ROOT / "kernel/syscall/sys_impl.h").read_text()
-begin = exec_source.split(
-    "    /* Exclude remote elevation before tearing down the old image.", 1
-)[1].split("    /* 3b. POSIX:", 1)[0]
-begin = "    /* Exclude remote elevation before tearing down the old image." + begin
-publish = exec_source.split("    int new_admin =", 1)[1].split(
-    "    /* C2: Reset signal state", 1)[0]
-publish = "    int new_admin =" + publish
-cleanup = exec_source.split("\ndone:\n", 1)[1].split(
-    "    if (ext2_buf)", 1)[0]
-secure_auxv = exec_source.split(
-    "        /* Request secure startup from the OS interpreter/libc. */", 1
-)[1].split("        /* auxv: AT_NULL", 1)[0]
-spawn_auxv = exec_source.split(
-    "    /* Publish the final policy/attenuation result before the child can run. */", 1
-)[1].split("    /* 13. File descriptor table.", 1)[0]
-assert exec_source.index(begin) < exec_source.index("    thread_group_teardown();")
+assert "uint64_t sys_admin_self(void);" in sys_impl
+
+# Exercise the transaction around the irreversible image replacement. Select
+# each stage by its operations within the corresponding syscall.
+execve = function(exec_source, "sys_execve")
+spawn = function(exec_source, "sys_spawn")
+begin = enclosing_block(execve, "authority_pending = 1;")
+secure = execve.index("int secure_exec = exec_requires_secure_start(")
+publish = execve[execve.index("int new_admin ="):execve.index(";", secure) + 1]
+cleanup_start = execve.index("if (authority_pending)", execve.index("done:"))
+cleanup_body = enclosing_block(execve[cleanup_start:], "spin_lock_irqsave(&sched_lock)")
+cleanup = execve[cleanup_start:execve.index(cleanup_body, cleanup_start) + len(cleanup_body)]
+spawn_write = spawn.index("if (vmm_write_user_u64(child->pml4_phys, secure_auxv_va,")
+spawn_auxv = spawn[spawn_write:spawn.index("child->fd_table = fd_table_alloc();", spawn_write)]
+assert execve.index(begin) < execve.index("thread_group_teardown();") < execve.index(publish)
+assert re.search(r"build_exec_stack\([^;]*\bsecure_exec\b", execve[secure:])
+assert re.search(r"build_exec_stack\([^;]*&secure_auxv_va\b", spawn[:spawn_write])
 
 C = r'''
 #include <assert.h>
@@ -54,7 +46,9 @@ C = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "cap.h"
+#include "kernel/cap/cap.c"
+#include "kernel/limits.h"
+#include "kernel/proc/elf.h"
 #define printk(...) ((void)0)
 #define TASK_ZOMBIE 2
 typedef unsigned spinlock_t;
@@ -95,10 +89,21 @@ static aegis_process_t *proc_find_by_pid_locked(uint32_t pid) {
 void serial_write_string(const char *s) { (void)s; }
 static void (*during_policy)(void);
 static void (*before_user_entry)(void);
-static uint64_t secure_auxv[2];
+/* Back the top of the user stack for the builder and the final spawn update. */
+static uint64_t stack[128], *secure_auxv;
+#define STACK_BASE (AEGIS_USER_STACK_TOP - sizeof(stack))
+static int random_get_bytes(void *buf, size_t n) {
+    memset(buf,0xa5,n); return 0;
+}
+static int vmm_write_user_bytes(uint64_t pml4,uint64_t address,const void *src,uint64_t n) {
+    (void)pml4;
+    assert(address>=STACK_BASE && address<=AEGIS_USER_STACK_TOP);
+    assert(n<=AEGIS_USER_STACK_TOP-address);
+    memcpy((char *)stack+(address-STACK_BASE),src,n);
+    return 0;
+}
 static int vmm_write_user_u64(uint64_t pml4,uint64_t address,uint64_t value) {
-    (void)pml4; assert(address==0 || address==8);
-    secure_auxv[address/8]=value; return 0;
+    return vmm_write_user_bytes(pml4,address,&value,sizeof(value));
 }
 static int firstboot, session_only, privileged_policy;
 static unsigned policy_io_calls;
@@ -134,16 +139,18 @@ static void proc_trace_log(const char *op,uint32_t pid,uint32_t ppid,const char 
     (void)op; (void)pid; (void)ppid; (void)path;
 }
 static void sched_exit(void) { abort(); }
-static void kva_free_pages(void *ptr,unsigned pages) {
+static void kva_free_stack(void *ptr,unsigned pages) {
     (void)ptr; (void)pages; abort(); /* unexpected failure in auxv publication */
 }
 '''
 C += re.search(r"(?m)^#define AUTH_ID_NONE[^\n]+",
                (ROOT / "kernel/proc/proc.h").read_text()).group(0) + "\n"
-has_auth_sentinel_guard = "AUTH_ID_NONE" in function(syscap, "sys_auth_session")
-if has_auth_sentinel_guard:
-    C += "#define TEST_AUTH_SENTINEL\n"
-C += re.sub(r"(?m)^#include[^\n]*\n", "", (ROOT / "kernel/cap/cap.c").read_text())
+C += elf[elf.index("typedef struct"):elf.index("Elf64_Phdr;") + len("Elf64_Phdr;")] + "\n"
+C += sys_impl[sys_impl.index("#define EXECVE_MAX_ARGV"):
+              sys_impl.index("} execve_argbuf_t;") + len("} execve_argbuf_t;")] + "\n"
+C += function(elf, "elf_build_auxv")
+C += function(exec_source, "write_stack_strings")
+C += function(exec_source, "build_exec_stack")
 for name in ("cap_name_to_kind", "streq", "parse_policy"):
     C += function(policy, name)
 for name in ("sys_auth_session", "admin_self_eligible_locked", "sys_admin_self",
@@ -156,6 +163,30 @@ C += function(identity, "sys_setgid")
 C += function(exec_source, "exec_gains_caps")
 C += function(exec_source, "exec_requires_secure_start")
 C += r'''
+/* Read AT_SECURE as a loader would, independently of the reported patch
+ * address. Use a static image for exec and an interpreter for spawn. */
+static void build_stack(int secure, uint64_t *secure_va) {
+    static execve_argbuf_t args;
+    elf_load_result_t image={0};
+    uint64_t sp;
+    if (secure_va) image.interp[0]='/';
+    memset(stack,0xff,sizeof(stack));
+    assert(!build_exec_stack(0,&args,0,0,&image,secure,&sp,secure_va));
+    assert(sp>=STACK_BASE && sp<=AEGIS_USER_STACK_TOP-24 && !(sp&15));
+    uint64_t *p=&stack[(sp-STACK_BASE)/8];
+    assert(!p[0] && !p[1] && !p[2]); /* argc, argv NULL, envp NULL */
+    secure_auxv=NULL;
+    for (p+=3;;p+=2) {
+        assert(p<=stack+sizeof(stack)/8-2);
+        if (!p[0]) { assert(!p[1]); break; }
+        if (p[0]==23) { assert(!secure_auxv); secure_auxv=p; }
+    }
+    assert(secure_auxv && secure_auxv[1]==(uint64_t)secure);
+    if (secure_va) {
+        assert(*secure_va==STACK_BASE+8*(secure_auxv+1-stack));
+        secure_auxv[1]=UINT64_MAX; /* require a fresh write even for zero */
+    }
+}
 /* Run the exact production begin/derive/commit/abort blocks without loading
  * an ELF or destroying address-space pages. */
 static void exec_transaction(const char *path,int fail_before_boundary) {
@@ -169,11 +200,7 @@ C += begin
 C += "    if(fail_before_boundary) goto done;\n"
 C += publish
 C += r'''
-    uint64_t wp=0;
-'''
-C += secure_auxv
-C += r'''
-    assert(wp==16 && secure_auxv[0]==23);
+    build_stack(secure_exec,NULL);
     /* This models the real loader/stack/CLOEXEC work after AT_SECURE has
      * frozen, before SYSRET/ERET. It remains outside sched_lock. */
     if (before_user_entry) {
@@ -187,8 +214,9 @@ C += r'''
     assert(!ret);
 }
 static void spawn_secure_start(aegis_process_t *parent,aegis_process_t *child) {
-    uint64_t secure_auxv_va=8, result=0;
+    uint64_t secure_auxv_va=0, result=0;
     void *kstack=NULL;
+    build_stack(0,&secure_auxv_va);
 '''
 C += spawn_auxv
 C += r'''
@@ -207,7 +235,7 @@ static void reset(void) {
     parent_exists=1; running=&caller; during_policy=before_user_entry=NULL; firstboot=0;
     session_only=privileged_policy=0; policy_io_calls=0;
     caller.auth_uid=caller.auth_gid=parent.auth_uid=parent.auth_gid=AUTH_ID_NONE;
-    secure_auxv[0]=secure_auxv[1]=UINT64_MAX;
+    secure_auxv=NULL;
     cap_grant(caller.caps,CAP_TABLE_SIZE,CAP_KIND_ADMIN_AUTH,CAP_RIGHTS_WRITE);
     cap_grant(parent.caps,CAP_TABLE_SIZE,CAP_KIND_VFS_READ,CAP_RIGHTS_READ);
 }
@@ -345,7 +373,6 @@ static void test_monotonic_drop(void) {
     assert(!parent.admin_session && !parent.admin_session_firstboot && !has_install());
 }
 static void test_auth_sentinel(void) {
-#ifdef TEST_AUTH_SENTINEL
     reset(); cap_grant(caller.caps,CAP_TABLE_SIZE,CAP_KIND_AUTH,CAP_RIGHTS_READ);
     aegis_process_t saved=caller;
     uint64_t invalid[]={AUTH_ID_NONE,(uint64_t)AUTH_ID_NONE+1,UINT64_MAX};
@@ -358,9 +385,6 @@ static void test_auth_sentinel(void) {
     assert(!sys_auth_session((uint64_t)AUTH_ID_NONE-1,0));
     assert(caller.authenticated && caller.auth_uid==AUTH_ID_NONE-1 && !caller.auth_gid);
     puts("Auth sentinel boundary: ok");
-#else
-    puts("Auth sentinel boundary: SKIPPED (lifecycle guard not in this isolated worktree)");
-#endif
 }
 static void self_unpublished(void) {
     assert(!locked && running==&caller && !caller.authority_busy);
@@ -652,6 +676,6 @@ with tempfile.TemporaryDirectory(prefix="aegis-cap-authority-") as temp:
     subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-O1", "-g",
                     "-Wall", "-Wextra", "-Werror",
                     *([f"-fsanitize={sanitizers}"] if sanitizers else []),
-                    "-I", str(ROOT / "kernel/cap"), str(source), "-o", str(exe)],
+                    "-I", str(ROOT), str(source), "-o", str(exe)],
                    check=True, timeout=30)
     subprocess.run([str(exe)], check=True, timeout=30)

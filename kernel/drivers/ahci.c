@@ -57,6 +57,7 @@
 #define ATA_IDENTIFY        0xECu
 #define ATA_READ_DMA_EXT    0x25u
 #define ATA_WRITE_DMA_EXT   0x35u
+#define ATA_FLUSH_CACHE_EXT 0xEAu
 
 #define AHCI_SECTOR     512u
 #define AHCI_BOUNCE_PAGES 8u                          /* 32 KiB / 64 sectors */
@@ -96,23 +97,6 @@ static uint64_t  s_bounce_pa[AHCI_BOUNCE_PAGES];
 static spinlock_t s_lock;
 static blkdev_t  s_blk;
 
-static void
-_memcpy(void *dst, const void *src, uint32_t n)
-{
-    uint8_t *d = dst;
-    const uint8_t *s = src;
-    while (n--)
-        *d++ = *s++;
-}
-
-static void
-_memset(void *dst, int v, uint32_t n)
-{
-    uint8_t *d = dst;
-    while (n--)
-        *d++ = (uint8_t)v;
-}
-
 static inline uint32_t hba_r(uint32_t o) { return *(volatile uint32_t *)(s_abar + o); }
 static inline void hba_w(uint32_t o, uint32_t v) { *(volatile uint32_t *)(s_abar + o) = v; }
 static inline uint32_t pr(uint32_t o) { return hba_r(s_port_base + o); }
@@ -126,7 +110,7 @@ alloc_dma(uint64_t *pa, uintptr_t *va)
         return -1;
     *va = (uintptr_t)p;
     *pa = kva_page_phys(p);
-    _memset((void *)*va, 0, 4096);
+    __builtin_memset((void *)*va, 0, 4096);
     return 0;
 }
 
@@ -171,7 +155,7 @@ ahci_build(uint8_t command, uint64_t lba, uint16_t count, int write, int nseg)
     s_clb[0].ctbau = (uint32_t)(s_ctbl_pa >> 32);
 
     uint8_t *f = s_ctbl->cfis;
-    _memset(f, 0, 20);
+    __builtin_memset(f, 0, 20);
     f[0] = 0x27;                          /* FIS_TYPE_REG_H2D */
     f[1] = 0x80;                          /* C = 1 (command) */
     f[2] = command;
@@ -184,6 +168,16 @@ ahci_build(uint8_t command, uint64_t lba, uint16_t count, int write, int nseg)
     f[10] = (uint8_t)(lba >> 40);
     f[12] = (uint8_t)(count);
     f[13] = (uint8_t)(count >> 8);
+}
+
+static int ahci_flush(blkdev_t *dev)
+{
+    (void)dev;
+    irqflags_t fl = spin_lock_irqsave(&s_lock);
+    ahci_build(ATA_FLUSH_CACHE_EXT, 0, 0, 0, 0);
+    int rc = ahci_run_slot0();
+    spin_unlock_irqrestore(&s_lock, fl);
+    return rc;
 }
 
 static int
@@ -230,7 +224,7 @@ ahci_read(blkdev_t *dev, uint64_t lba, uint32_t count, void *buf)
             uint32_t nbytes = chunk * AHCI_SECTOR, off = 0, pg = 0;
             while (off < nbytes) {
                 uint32_t seg = (nbytes - off) < 4096u ? (nbytes - off) : 4096u;
-                _memcpy(out + off, s_bounce[pg], seg);
+                __builtin_memcpy(out + off, s_bounce[pg], seg);
                 off += seg; pg++;
             }
         }
@@ -261,7 +255,7 @@ ahci_write(blkdev_t *dev, uint64_t lba, uint32_t count, const void *buf)
         uint32_t nbytes = chunk * AHCI_SECTOR, off = 0, pg = 0;
         while (off < nbytes) {
             uint32_t seg = (nbytes - off) < 4096u ? (nbytes - off) : 4096u;
-            _memcpy(s_bounce[pg], in + off, seg);
+            __builtin_memcpy(s_bounce[pg], in + off, seg);
             off += seg; pg++;
         }
         int rc = ahci_xfer(lba, chunk, 1);
@@ -365,6 +359,7 @@ ahci_init(void)
     s_blk.lba_offset  = 0;
     s_blk.read  = ahci_read;
     s_blk.write = ahci_write;
+    s_blk.flush = ahci_flush;
     s_blk.priv  = NULL;
     blkdev_register(&s_blk);
 

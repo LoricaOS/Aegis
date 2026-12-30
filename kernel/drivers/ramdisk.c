@@ -67,28 +67,15 @@ ramdisk_init(uint64_t phys_base, uint64_t size)
     if (phys_base == 0 || size == 0)
         return;  /* no module loaded — diskless boot */
 
-    /* Allocate fresh KVA pages and COPY module data into them.
-     * We cannot map the module's physical pages in-place because GRUB places
-     * the module right after the kernel image, potentially overlapping with
-     * physical addresses used by VMM page tables.  Copying avoids the conflict.
-     * The source is read through a temporary KVA mapping (map_module) — NOT
-     * the boot identity map, which only covers the first 1GB while Limine
-     * places modules wherever it likes (top of RAM in practice). */
-    uint32_t src_pages = 0;
-    const uint8_t *src = map_module(phys_base, size, &src_pages);
-    if (!src) {
-        printk("[RAMDISK] FAIL: cannot map rootfs module\n");
+    /* Keep the bootloader's frames separate from the writable disk. A
+     * >1 GiB image cannot be mapped twice in x86-64's 2 GiB kernel VA
+     * range. Probe the superblock first, then reuse a small source window
+     * while copying into the permanent contiguous virtual allocation. */
+    if (size > UINT64_MAX - phys_base || phys_base + size > UINT64_MAX - 4095 ||
+        (size + 4095) / 4096 > UINT32_MAX) {
+        printk("[RAMDISK] FAIL: invalid rootfs size\n");
         return;
     }
-    /* The rootfs image was written to DRAM by a non-coherent agent (the Pi's
-     * VideoCore stages it there over netboot/TFTP and does not snoop the A76
-     * caches). We are about to read it through a cacheable mapping, so
-     * clean+invalidate the whole source range to the PoC first -- otherwise
-     * the CPU can return speculatively-filled/stale lines instead of the
-     * staged bytes, intermittently corrupting the fs (silent hangs in the
-     * ext2 walk, or elsewhere once the corruption lands in reused pages).
-     * No-op on cache-coherent hosts (x86). */
-    arch_dcache_civac_range(src, size);
     /* Zero-extend to the ext2's true size. The ISO ships a TRUNCATED rootfs
      * image — trailing free/zero ext2 blocks are dropped at build time to shrink
      * the ISO (the fs is one block group with 4 KiB blocks, so it has no backup
@@ -100,7 +87,14 @@ ramdisk_init(uint64_t phys_base, uint64_t size)
      * and the installer still reads a full-size image off this blkdev. A bad/
      * absent superblock (e.g. not ext2) falls back to the shipped size. */
     uint64_t true_size = size;
-    {
+    if (size >= 1024 + 58 && size < 256ULL * 1024 * 1024) {
+        uint32_t pages;
+        uint8_t *src = map_module(phys_base, 1024 + 58, &pages);
+        if (!src) {
+            printk("[RAMDISK] FAIL: cannot map rootfs header\n");
+            return;
+        }
+        arch_dcache_civac_range(src, 1024 + 58);
         const uint8_t *sb = src + 1024;
         uint16_t magic = (uint16_t)(sb[56] | (sb[57] << 8));
         if (magic == 0xEF53) {
@@ -114,24 +108,33 @@ ramdisk_init(uint64_t phys_base, uint64_t size)
                     true_size = fs;
             }
         }
+        unmap_module(src, pages);
     }
 
     uint32_t num_pages = (uint32_t)((true_size + 4095) / 4096);
-    s_base = (uint8_t *)kva_alloc_pages(num_pages);
-    if (!s_base) {
-        unmap_module((uint8_t *)src, src_pages);
+    uint8_t *disk = kva_alloc_pages(num_pages);
+    if (!disk) {
         printk("[RAMDISK] FAIL: out of memory copying rootfs\n");
         return;
     }
-    s_size = true_size;
-    {
-        uint64_t i;
-        for (i = 0; i < size; i++)            /* shipped (truncated) image */
-            s_base[i] = src[i];
-        for (; i < true_size; i++)            /* zero-extend (kva_alloc_pages does NOT zero) */
-            s_base[i] = 0;
+    const uint64_t window = 16ULL * 1024 * 1024;
+    for (uint64_t off = 0; off < size; off += window) {
+        uint64_t chunk = size - off < window ? size - off : window;
+        uint32_t pages;
+        uint8_t *src = map_module(phys_base + off, chunk, &pages);
+        if (!src) {
+            kva_free_pages(disk, num_pages);
+            printk("[RAMDISK] FAIL: cannot map rootfs window\n");
+            return;
+        }
+        /* VideoCore can stage the image without snooping ARM CPU caches. */
+        arch_dcache_civac_range(src, chunk);
+        __builtin_memcpy(disk + off, src, chunk);
+        unmap_module(src, pages);
     }
-    unmap_module((uint8_t *)src, src_pages);
+    __builtin_memset(disk + size, 0, true_size - size);
+    s_base = disk;
+    s_size = true_size;
     if (true_size > size)
         printk("[RAMDISK] OK: zero-extended %u MB image to %u MB ext2\n",
                (unsigned)(size / (1024 * 1024)),

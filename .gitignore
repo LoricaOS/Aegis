@@ -5,6 +5,8 @@
 kernel/cap/target/
 *.o
 *.d
+__pycache__/
+.DS_Store
 
 # Limine is fetched (pinned in tools/limine/VERSION), not vendored — keep only
 # the pin + the fetch script; everything else lands here at build time.
@@ -27,3 +29,6 @@ regen_o1.sh
 /tools/fuzz/fuzz_fat
 /tools/fuzz/fuzz_ext2
 /tools/fuzz/fuzz_gpt
+
+# Optional private model sample for the GB205 tensor test.
+/kernel/drivers/nvidia/gsp_q4_fixture.h

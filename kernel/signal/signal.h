@@ -84,9 +84,8 @@ typedef struct {
 #define REG_R8      REG_X8
 #define REG_RAX     REG_X0   /* syscall return-value register */
 
-/* ARM64 signal frame — matches musl's AArch64 sigcontext layout.
- * Simplified: only save/restore GPRs + SP + PC + PSTATE.
- * Full FP/SIMD state is not saved (matching Phase 17 on x86). */
+/* Keep the existing signal context offsets. Each frame carries its own
+ * inline FP/SIMD snapshot so nested handlers can independently return. */
 typedef struct {
     uint64_t pretcode;              /* &__restore_rt (sa_restorer) */
     uint8_t  siginfo[128];         /* struct siginfo — zeroed */
@@ -98,13 +97,15 @@ typedef struct {
     uint64_t uc_stack_size;
     /* mcontext_t: 34 registers (x0-x30, sp, pc, pstate) */
     int64_t  gregs[34];
-    uint64_t fpregs;                /* 0 — no FP state */
+    uint64_t fpregs;                /* unused, state is inline */
     uint64_t __reserved1[8];
     uint64_t uc_sigmask;
     uint8_t  _uc_sigmask_pad[120];
+    uint8_t  fp_state[520];         /* V0-31, FPSR and FPCR */
 } rt_sigframe_t;
 
 #else /* x86-64 */
+#include "../arch/x86_64/xstate.h"
 
 /* x86-64 musl struct sigaction layout */
 typedef struct {
@@ -142,7 +143,9 @@ _Static_assert(sizeof(k_sigaction_t) == 32,
 #define REG_OLDMASK 21
 #define REG_CR2     22
 
-/* x86-64 signal frame — matches Linux x86-64 ABI (560 bytes). */
+/* x86-64 signal frame with a private FP snapshot after the original
+ * 560-byte context. Only the kernel's aligned task buffer is used for
+ * hardware save/restore, never the user stack or an fpregs pointer. */
 typedef struct {
     uint64_t pretcode;
     uint8_t  siginfo[128];
@@ -157,10 +160,19 @@ typedef struct {
     uint64_t __reserved1[8];
     uint64_t uc_sigmask;
     uint8_t  _uc_sigmask_pad[120];
+    uint8_t  fp_state[XSTATE_AVX_BYTES]; /* legacy state, XSAVE header and YMM */
 } rt_sigframe_t;
 
-_Static_assert(sizeof(rt_sigframe_t) == 560,
-    "rt_sigframe_t must be 560 bytes");
+_Static_assert(__builtin_offsetof(rt_sigframe_t, fp_state) == 560,
+    "signal context offsets must remain unchanged");
+
+/* Keep the original frame and alternate-stack requirements for callers
+ * without live AVX-512 state. Non-initial ZMM/opmask components append the
+ * rest of the standard XSAVE image, including any holes in the layout. */
+static inline uint64_t x86_signal_tail(const rt_sigframe_t *sf)
+{
+    return (sf->fp_state[512] & XSTATE_ZMM) ? XSTATE_MAX_BYTES - XSTATE_AVX_BYTES : 0;
+}
 
 #endif /* __aarch64__ / x86-64 */
 
@@ -172,17 +184,18 @@ _Static_assert(sizeof(rt_sigframe_t) == 560,
 
 /* Forward declarations (avoid circular includes) */
 struct cpu_state;
-struct syscall_frame;
 
-/* Deliver pending signals when returning to user mode.
- * x86-64: called from isr.asm on iretq path.
- * ARM64: stubbed (signal delivery not yet implemented). */
+/* x86-64 calls this on IRETQ. ARM64 uses it for both syscall and IRQ
+ * returns to EL0 via ERET. */
 void signal_deliver(struct cpu_state *s);
 
+#ifndef __aarch64__
+struct syscall_frame;
 /* Deliver pending signals on syscall return path.
  * Returns 1 if a handler was set up, 0 otherwise. */
 int signal_deliver_sysret(struct syscall_frame *frame,
                           uint64_t *saved_rdi_ptr);
+#endif
 
 /* Send signal to a process by PID. Safe from ISR context. */
 void signal_send_pid(uint32_t pid, int signum);
@@ -192,6 +205,9 @@ void signal_send_pid(uint32_t pid, int signum);
  * lock-acquiring variants.  Used by sched_exit to signal SIGCHLD
  * to the parent while still holding sched_lock. */
 void signal_send_pid_locked(uint32_t pid, int signum);
+/* Caller already selected a live task under sched_lock. */
+struct aegis_task_t;
+void signal_enqueue_locked(struct aegis_task_t *task, int signum);
 
 /* Send signal to all processes in a process group. */
 void signal_send_pgrp(uint32_t pgid, int signum);

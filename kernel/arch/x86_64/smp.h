@@ -25,7 +25,9 @@ typedef struct percpu {
     struct percpu         *self;              /* offset 0 */
     uint8_t                cpu_id;            /* offset 8 */
     uint8_t                lapic_id;          /* offset 9 */
-    uint8_t                _pad[6];           /* offset 10-15 */
+    uint8_t                has_aesni;         /* offset 10, after SSE setup */
+    uint8_t                xsave_mask;        /* offset 11, local XSAVE support */
+    uint8_t                _pad[4];           /* offset 12-15 */
     struct aegis_task_t   *current_task;      /* offset 16 */
     uint64_t               kernel_stack;      /* offset 24 */
     uint64_t               user_rsp_scratch;  /* offset 32 */
@@ -35,8 +37,8 @@ typedef struct percpu {
     void                  *prev_dying_stack;  /* offset 56 */
     uint64_t               prev_dying_stack_pages; /* offset 64 */
     /* Per-CPU idle task — each CPU runs its OWN idle task when no real work is
-     * runnable, so two idle CPUs never adopt the same task.  Set by the BSP
-     * before smp_start_aps (one per detected CPU).  Past the asm-visible
+     * runnable, so two idle CPUs never adopt the same task. Set by the BSP
+     * after AP startup and before sched_start. Past the asm-visible
      * offsets above, so assembly is unaffected. */
     struct aegis_task_t   *idle_task;         /* offset 72 */
 } percpu_t;
@@ -53,8 +55,7 @@ extern percpu_t g_percpu[MAX_CPUS];
 extern uint32_t g_cpu_count;
 extern volatile uint8_t g_ap_online[MAX_CPUS];
 
-/* Opt-in multi-core scheduling toggle (kernel cmdline `smp_sched`).
- * 0 = APs halt (default, safe); 1 = APs run the scheduler. */
+/* APs run the scheduler by default. `nosmp_sched` parks them in sti/hlt. */
 extern int g_ap_sched_enabled;
 
 /* DIAG: hardware-watchpoint catcher (kernel cmdline `hwwatch`).  When set, every

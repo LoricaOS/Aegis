@@ -87,4 +87,8 @@ void waitq_wait(waitq_t *wq);
  * skip it (zero overhead, no spurious wakes). */
 extern waitq_t g_timer_waitq;
 
+/* Absolute wall-clock sleeps must recalculate their tick deadline whenever
+ * arch_clock_settime changes the epoch, including updates from the host. */
+extern waitq_t g_realtime_waitq;
+
 #endif /* AEGIS_WAITQ_H */

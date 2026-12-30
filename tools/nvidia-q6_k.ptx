@@ -1,0 +1,119 @@
+// SM120 GEMV for GGML Q6_K. M=1, W[N,K] contiguous, K a multiple of 256.
+// Each 210-byte block holds 128 low-nibble bytes, 64 high-bit bytes,
+// 16 signed group scales and an FP16 multiplier.
+.version 8.7
+.target sm_120
+.address_size 64
+
+.visible .entry aegis_q6_k(
+    .param .u64 lhs,
+    .param .u64 rhs,
+    .param .u64 dst,
+    .param .u32 m,
+    .param .u32 n,
+    .param .u32 k
+)
+.reqntid 128, 1, 1
+{
+    .reg .pred %outside, %more;
+    .reg .u32 %thread, %cta, %lane, %row, %rows, %blocks, %g, %offset;
+    .reg .u64 %a, %w, %c, %ptr, %scales;
+    .reg .b16 %half;
+    .reg .f32 %d, %x, %weight, %partial, %other, %sum;
+    .reg .u32 %s, %lo, %hi, %shift;
+
+    // Each CTA computes four rows. All lanes in a warp take the same
+    // tail branch, so the full mask is valid for every shuffle.
+    mov.u32 %thread, %tid.x;
+    mov.u32 %cta, %ctaid.x;
+    and.b32 %lane, %thread, 31;
+    shr.u32 %row, %thread, 5;
+    mad.lo.u32 %row, %cta, 4, %row;
+    ld.param.u32 %rows, [n];
+    setp.ge.u32 %outside, %row, %rows;
+    @%outside ret;
+
+    ld.param.u64 %a, [lhs];
+    ld.param.u64 %w, [rhs];
+    ld.param.u64 %c, [dst];
+    ld.param.u32 %blocks, [k];
+    shr.u32 %blocks, %blocks, 8;
+    mad.wide.u32 %a, %lane, 4, %a;
+    mul.lo.u32 %offset, %row, %blocks;
+    mad.wide.u32 %w, %offset, 210, %w;
+    mad.wide.u32 %c, %row, 4, %c;
+    // All eight groups use the same half-warp selector. Keep it
+    // outside the loop to fold the eight signed loads into offsets.
+    shr.u32 %offset, %lane, 4;
+    cvt.u64.u32 %scales, %offset;
+    add.u64 %scales, %w, %scales;
+    mov.f32 %sum, 0f00000000;
+
+next_block:
+    ld.global.b16 %half, [%w+208];
+    cvt.f32.f16 %d, %half;
+    mov.f32 %partial, 0f00000000;
+    mov.u32 %g, 0;
+group:
+    // Let ptxas unroll and reuse the six packed bytes across groups.
+    // Each half-block shares one 32-byte high-bit bank across four
+    // groups. The low nibbles alternate between two 32-byte banks.
+    shr.u32 %offset, %g, 2;
+    mad.lo.u32 %offset, %offset, 32, %lane;
+    cvt.u64.u32 %ptr, %offset;
+    add.u64 %ptr, %w, %ptr;
+    ld.global.u8 %hi, [%ptr+128];
+    and.b32 %shift, %g, 3;
+    shl.b32 %shift, %shift, 1;
+    bfe.u32 %hi, %hi, %shift, 2;
+
+    and.b32 %offset, %g, 4;
+    shl.b32 %offset, %offset, 4;
+    and.b32 %shift, %g, 1;
+    mad.lo.u32 %offset, %shift, 32, %offset;
+    add.u32 %offset, %offset, %lane;
+    cvt.u64.u32 %ptr, %offset;
+    add.u64 %ptr, %w, %ptr;
+    ld.global.u8 %lo, [%ptr];
+    and.b32 %shift, %g, 2;
+    shl.b32 %shift, %shift, 1;
+    bfe.u32 %lo, %lo, %shift, 4;
+    mad.lo.u32 %lo, %hi, 16, %lo;
+    sub.s32 %lo, %lo, 32;
+
+    ld.global.s8 %s, [%scales+192];
+    add.u64 %scales, %scales, 2;
+    // Signed scale times signed code fits [-4064,4096]. A finite FP16
+    // multiplier has 11 significant bits, so the product is exact in FP32.
+    mul.lo.s32 %lo, %lo, %s;
+    cvt.rn.f32.s32 %weight, %lo;
+    mul.rn.f32 %weight, %weight, %d;
+    ld.global.f32 %x, [%a];
+    fma.rn.f32 %partial, %weight, %x, %partial;
+    add.u64 %a, %a, 128;
+    add.u32 %g, %g, 1;
+    setp.lt.u32 %more, %g, 8;
+    @%more bra group;
+
+    // Reduce the 32 lane sums before adding this block to the row.
+    shfl.sync.down.b32 %other, %partial, 16, 31, 0xffffffff;
+    add.rn.f32 %partial, %partial, %other;
+    shfl.sync.down.b32 %other, %partial, 8, 31, 0xffffffff;
+    add.rn.f32 %partial, %partial, %other;
+    shfl.sync.down.b32 %other, %partial, 4, 31, 0xffffffff;
+    add.rn.f32 %partial, %partial, %other;
+    shfl.sync.down.b32 %other, %partial, 2, 31, 0xffffffff;
+    add.rn.f32 %partial, %partial, %other;
+    shfl.sync.down.b32 %other, %partial, 1, 31, 0xffffffff;
+    add.rn.f32 %partial, %partial, %other;
+    add.rn.f32 %sum, %sum, %partial;
+    add.u64 %w, %w, 210;
+    add.u64 %scales, %scales, 194; // advanced by 16 bytes above
+    sub.u32 %blocks, %blocks, 1;
+    setp.ne.u32 %more, %blocks, 0;
+    @%more bra next_block;
+
+    setp.eq.u32 %more, %lane, 0;
+    @%more st.global.f32 [%c], %sum;
+    ret;
+}

@@ -88,15 +88,16 @@ static char     s_ring[RX_RING];
 static uint32_t s_head, s_tail;         /* head = write, tail = read */
 static uint32_t s_tty_pgrp;
 static uint32_t s_rx_count;             /* /proc/kbdstat serial counter */
+static uint32_t s_usb_count;            /* USB and VirtIO keyboard bytes */
 
 /* Serializes every access to the RX ring (s_head/s_tail/s_ring). Two producers
- * push here — the USB keyboard via kbd_inject() from the timer ISR, and the
+ * push here — keyboards via kbd_usb_inject() from the timer ISR, and the
  * serial FIFO via drain_fifo() — and the console read path drains it. Without
  * this lock, a userland reader spinning on kbd_poll()→drain_fifo() (which the
- * graphical bastion/lumen input loops do) races the ISR's kbd_inject() on
+ * graphical bastion/lumen input loops do) races the ISR's kbd_usb_inject() on
  * s_head and they clobber each other's writes → dropped keystrokes, but ONLY
  * under active polling (text-mode readers block on arch_wait_for_irq, so they
- * almost never overlap). IRQ-saving because kbd_inject runs in ISR context;
+ * almost never overlap). IRQ-saving because kbd_usb_inject runs in ISR context;
  * a plain spinlock would deadlock a same-core ISR against a lock-holding
  * thread. (This is the "add a lock if the RX IRQ and a concurrent poll both run
  * hot" the ring comment flagged — they do, on the graphical desktop.) */
@@ -112,7 +113,7 @@ static spinlock_t s_kbd_lock = SPINLOCK_INIT;
  * byte passes through here. Native-only (QEMU virt keeps normal console input).
  * State: 1 = at line start, 2/3 = seen 1/2 tildes; a 3rd tilde resets.
  * Fed from BOTH input paths — serial (drain_fifo) and USB keyboard
- * (kbd_inject) — so it works whether the console is a serial screen or the
+ * (kbd_usb_inject) — so it works whether the console is a serial screen or the
  * physical keyboard on the graphical desktop. */
 static int s_reboot_esc = 1;   /* start as if at line start */
 static void
@@ -137,15 +138,15 @@ ring_push_locked(char c)
         s_ring[s_head] = c;
         s_head = next;
     }
-    s_rx_count++;
 }
 
 /* drain_fifo_locked — move any bytes waiting in the PL011 RX FIFO into the ring.
- * Caller MUST hold s_kbd_lock (serializes with kbd_inject's ISR pushes). */
+ * Caller MUST hold s_kbd_lock (serializes with keyboard ISR pushes). */
 static void
 drain_fifo_locked(void)
 {
-    while (!(rd(UART_FR) & FR_RXFE)) {
+    /* Bound the IRQ-off interval even under continuous input. */
+    for (unsigned n = 0; n < RX_RING && !(rd(UART_FR) & FR_RXFE); n++) {
         char c = (char)rd(UART_DR);
         if (c == '\r')
             c = '\n';
@@ -153,6 +154,7 @@ drain_fifo_locked(void)
         reboot_escape_watch(c);
 #endif
         ring_push_locked(c);
+        s_rx_count++;
     }
 }
 
@@ -177,12 +179,9 @@ kbd_init(void)
 int
 kbd_poll(char *out)
 {
-    /* Also poll the FIFO directly, not just the IRQ-filled ring: the console
-     * read path spins on kbd_poll + arch_wait_for_irq (woken every timer
-     * tick), so draining here makes serial input work even if the RX
-     * interrupt isn't being delivered. ponytail: no IRQ-vs-poll lock -- the
-     * FIFO is tiny and this is the console; add one if the RX IRQ and a
-     * concurrent poll ever both run hot. */
+    /* A timer tick wakes console reads even if the RX interrupt is
+     * missing. Drain the FIFO under the same lock as the interrupt
+     * handler before checking the ring. */
     irqflags_t fl = spin_lock_irqsave(&s_kbd_lock);
     drain_fifo_locked();
     if (s_tail == s_head) {
@@ -193,6 +192,15 @@ kbd_poll(char *out)
     s_tail = (s_tail + 1) % RX_RING;
     spin_unlock_irqrestore(&s_kbd_lock, fl);
     return 1;
+}
+
+void
+kbd_flush_input(void)
+{
+    irqflags_t fl = spin_lock_irqsave(&s_kbd_lock);
+    drain_fifo_locked();
+    s_tail = s_head;
+    spin_unlock_irqrestore(&s_kbd_lock, fl);
 }
 
 int
@@ -214,8 +222,8 @@ kbd_read(void)
     return c;
 }
 
-void
-kbd_inject(char c)
+static void
+inject_byte(char c, uint32_t *counter)
 {
     if (c == '\0')
         return;
@@ -224,8 +232,21 @@ kbd_inject(char c)
 #endif
     irqflags_t fl = spin_lock_irqsave(&s_kbd_lock);
     ring_push_locked(c);
+    (*counter)++;
     spin_unlock_irqrestore(&s_kbd_lock, fl);
     waitq_wake_all(&g_console_waiters);
+}
+
+void
+kbd_inject(char c)
+{
+    inject_byte(c, &s_rx_count);
+}
+
+void
+kbd_usb_inject(uint8_t ascii)
+{
+    inject_byte((char)ascii, &s_usb_count);
 }
 
 /* ── tty foreground pgrp + read-interruptible (kbd.h contract) ─────────── */
@@ -267,9 +288,11 @@ kbd_read_interruptible(int *interrupted)
 void
 kbd_stats_get(uint32_t *ps2, uint32_t *usb, uint32_t *serial)
 {
+    irqflags_t fl = spin_lock_irqsave(&s_kbd_lock);
     if (ps2)    *ps2 = 0;
-    if (usb)    *usb = 0;
+    if (usb)    *usb = s_usb_count;
     if (serial) *serial = s_rx_count;
+    spin_unlock_irqrestore(&s_kbd_lock, fl);
 }
 
 void

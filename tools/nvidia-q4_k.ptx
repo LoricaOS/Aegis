@@ -1,0 +1,122 @@
+// SM120 GEMV for GGML Q4_K. M=1, W[N,K] contiguous, K a multiple of 256.
+// Each 144-byte block holds two FP16 multipliers, 12 bytes of packed
+// scales and minima, and four pairs of 32 nibble groups.
+.version 8.7
+.target sm_120
+.address_size 64
+
+.visible .entry aegis_q4_k(
+    .param .u64 lhs,
+    .param .u64 rhs,
+    .param .u64 dst,
+    .param .u32 m,
+    .param .u32 n,
+    .param .u32 k
+)
+.reqntid 128, 1, 1
+{
+    .reg .pred %outside, %more;
+    .reg .u32 %thread, %cta, %lane, %row, %rows, %blocks, %g, %offset;
+    .reg .u64 %a, %w, %c, %ptr;
+    .reg .b16 %half;
+    .reg .f32 %d, %x, %weight, %partial, %other, %sum;
+    .reg .pred %upper;
+    .reg .u32 %s, %minval, %tail, %msb, %lsb, %shift, %q;
+    .reg .f32 %dmin, %mul, %bias;
+
+    // Each CTA computes four rows. All lanes in a warp take the same
+    // tail branch, so the full mask is valid for every shuffle.
+    mov.u32 %thread, %tid.x;
+    mov.u32 %cta, %ctaid.x;
+    and.b32 %lane, %thread, 31;
+    shr.u32 %row, %thread, 5;
+    mad.lo.u32 %row, %cta, 4, %row;
+    ld.param.u32 %rows, [n];
+    setp.ge.u32 %outside, %row, %rows;
+    @%outside ret;
+
+    ld.param.u64 %a, [lhs];
+    ld.param.u64 %w, [rhs];
+    ld.param.u64 %c, [dst];
+    ld.param.u32 %blocks, [k];
+    shr.u32 %blocks, %blocks, 8;
+    mad.wide.u32 %a, %lane, 4, %a;
+    mul.lo.u32 %offset, %row, %blocks;
+    mad.wide.u32 %w, %offset, 144, %w;
+    mad.wide.u32 %c, %row, 4, %c;
+    mov.f32 %sum, 0f00000000;
+
+next_block:
+    ld.global.b16 %half, [%w];
+    cvt.f32.f16 %d, %half;
+    ld.global.b16 %half, [%w+2];
+    cvt.f32.f16 %dmin, %half;
+    mov.f32 %partial, 0f00000000;
+    mov.u32 %g, 0;
+group:
+    .pragma "nounroll";
+    // For groups 0..3 use the low six bits directly. For groups 4..7
+    // combine the upper two bits with a nibble from the final four bytes.
+    and.b32 %offset, %g, 3;
+    cvt.u64.u32 %ptr, %offset;
+    add.u64 %ptr, %w, %ptr;
+    ld.global.u8 %s, [%ptr+4];
+    ld.global.u8 %minval, [%ptr+8];
+    ld.global.u8 %tail, [%ptr+12];
+    setp.ge.u32 %upper, %g, 4;
+    shr.u32 %msb, %s, 2;
+    and.b32 %msb, %msb, 48;
+    and.b32 %lsb, %tail, 15;
+    or.b32 %msb, %msb, %lsb;
+    and.b32 %s, %s, 63;
+    selp.u32 %s, %msb, %s, %upper;
+    shr.u32 %msb, %minval, 2;
+    and.b32 %msb, %msb, 48;
+    shr.u32 %lsb, %tail, 4;
+    or.b32 %msb, %msb, %lsb;
+    and.b32 %minval, %minval, 63;
+    selp.u32 %minval, %msb, %minval, %upper;
+
+    shr.u32 %offset, %g, 1;
+    mad.lo.u32 %offset, %offset, 32, %lane;
+    cvt.u64.u32 %ptr, %offset;
+    add.u64 %ptr, %w, %ptr;
+    ld.global.u8 %q, [%ptr+16];
+    and.b32 %shift, %g, 1;
+    shl.b32 %shift, %shift, 2;
+    bfe.u32 %q, %q, %shift, 4;
+    cvt.rn.f32.u32 %mul, %s;
+    cvt.rn.f32.u32 %bias, %minval;
+    cvt.rn.f32.u32 %weight, %q;
+    mul.rn.f32 %mul, %mul, %d;
+    mul.rn.f32 %bias, %bias, %dmin;
+    mul.rn.f32 %weight, %mul, %weight;
+    sub.rn.f32 %weight, %weight, %bias;
+    ld.global.f32 %x, [%a];
+    fma.rn.f32 %partial, %weight, %x, %partial;
+    add.u64 %a, %a, 128;
+    add.u32 %g, %g, 1;
+    setp.lt.u32 %more, %g, 8;
+    @%more bra group;
+
+    // Reduce the 32 lane sums before adding this block to the row.
+    shfl.sync.down.b32 %other, %partial, 16, 31, 0xffffffff;
+    add.rn.f32 %partial, %partial, %other;
+    shfl.sync.down.b32 %other, %partial, 8, 31, 0xffffffff;
+    add.rn.f32 %partial, %partial, %other;
+    shfl.sync.down.b32 %other, %partial, 4, 31, 0xffffffff;
+    add.rn.f32 %partial, %partial, %other;
+    shfl.sync.down.b32 %other, %partial, 2, 31, 0xffffffff;
+    add.rn.f32 %partial, %partial, %other;
+    shfl.sync.down.b32 %other, %partial, 1, 31, 0xffffffff;
+    add.rn.f32 %partial, %partial, %other;
+    add.rn.f32 %sum, %sum, %partial;
+    add.u64 %w, %w, 144;
+    sub.u32 %blocks, %blocks, 1;
+    setp.ne.u32 %more, %blocks, 0;
+    @%more bra next_block;
+
+    setp.eq.u32 %more, %lane, 0;
+    @%more st.global.f32 [%c], %sum;
+    ret;
+}

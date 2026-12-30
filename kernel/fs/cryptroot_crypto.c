@@ -1,5 +1,10 @@
 #include "cryptroot_crypto.h"
 
+#if defined(__x86_64__) && !__STDC_HOSTED__
+#include "arch.h"
+#include "smp.h"
+#endif
+
 typedef struct { uint32_t h[8]; uint64_t bits; uint8_t buf[64]; uint32_t used; } sha256_t;
 static const uint32_t k256[64]={
 0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
@@ -57,4 +62,40 @@ static void mx(uint8_t*s,int inv){for(int c=0;c<4;c++){uint8_t*p=s+4*c,a=p[0],b=
 static void aes(uint8_t*s,const uint8_t*r,int enc){if(enc){ak(s,r);for(int n=1;n<14;n++){for(int i=0;i<16;i++)s[i]=sb(s[i]);sh(s,0);mx(s,0);ak(s,r+16*n);}for(int i=0;i<16;i++)s[i]=sb(s[i]);sh(s,0);ak(s,r+224);}else{ak(s,r+224);for(int n=13;n>0;n--){sh(s,1);for(int i=0;i<16;i++)s[i]=ib(s[i]);ak(s,r+16*n);mx(s,1);}sh(s,1);for(int i=0;i<16;i++)s[i]=ib(s[i]);ak(s,r);}}
 void cryptroot_xts_init(cryptroot_xts_ctx_t*c,const uint8_t k[64]){expand(k,c->data_rk);expand(k+32,c->tweak_rk);}
 static void mulx(uint8_t*t){uint8_t carry=0;for(int i=0;i<16;i++){uint8_t n=t[i]>>7;t[i]=(uint8_t)((t[i]<<1)|carry);carry=n;}t[0]^=(uint8_t)(0x87 & -(int)carry);}
-void cryptroot_xts(cryptroot_xts_ctx_t*c,uint8_t*d,uint32_t n,uint64_t sector,int enc){uint8_t t[16]={0};for(int i=0;i<8;i++)t[i]=(uint8_t)(sector>>(8*i));aes(t,c->tweak_rk,1);for(uint32_t o=0;o+16<=n;o+=16){for(int i=0;i<16;i++)d[o+i]^=t[i];aes(d+o,c->data_rk,enc);for(int i=0;i<16;i++)d[o+i]^=t[i];mulx(t);}__builtin_memset(t,0,16);}
+/* Use the same sector numbering, whitening and round keys on all CPUs. */
+static void xts_blocks(cryptroot_xts_ctx_t *ctx, uint8_t *data, uint32_t bytes,
+                       uint64_t sector, int enc,
+                       void (*block_fn)(uint8_t *, const uint8_t *, int))
+{
+    uint8_t tweak[16] = {0};
+    for (int i = 0; i < 8; ++i)
+        tweak[i] = (uint8_t)(sector >> (8*i));
+    block_fn(tweak, ctx->tweak_rk, 1);
+    for (; bytes >= 16; bytes -= 16, data += 16) {
+        for (int i = 0; i < 16; ++i) data[i] ^= tweak[i];
+        block_fn(data, ctx->data_rk, enc);
+        for (int i = 0; i < 16; ++i) data[i] ^= tweak[i];
+        mulx(tweak);
+    }
+    __builtin_memset(tweak, 0, sizeof(tweak));
+}
+
+void cryptroot_xts(cryptroot_xts_ctx_t *ctx, uint8_t *data, uint32_t bytes,
+                   uint64_t sector, int enc)
+{
+#if defined(__x86_64__) && !__STDC_HOSTED__
+    /* Keep the feature check and register borrowing on the same CPU.
+     * One resident disk sector at most, with no I/O or scheduling here.
+     * Restore the incoming IRQ state even when called under an ext2 lock. */
+    if (bytes <= 512) {
+        unsigned long flags = arch_irq_save();
+        if (percpu_self()->has_aesni) {
+            xts_blocks(ctx, data, bytes, sector, enc, x86_aes256_block);
+            arch_irq_restore(flags);
+            return;
+        }
+        arch_irq_restore(flags);
+    }
+#endif
+    xts_blocks(ctx, data, bytes, sector, enc, aes);
+}

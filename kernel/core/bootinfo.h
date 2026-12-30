@@ -15,7 +15,11 @@
 #include <stdint.h>
 
 #define BOOTINFO_MAX_REGIONS 64
-#define BOOTINFO_MAX_MODULES 3      /* 0 = rootfs, 1 = ESP image, 2 = iwlwifi firmware */
+#ifdef CONFIG_NVIDIA_FIRMWARE
+#define BOOTINFO_MAX_MODULES 4
+#else
+#define BOOTINFO_MAX_MODULES 3
+#endif
 #define BOOTINFO_CMDLINE_MAX 256
 
 typedef struct {
@@ -37,7 +41,8 @@ typedef struct aegis_bootinfo {
     bootinfo_region_t usable[BOOTINFO_MAX_REGIONS];
     uint32_t          usable_count;
 
-    /* Boot modules by config order (rootfs, then ESP image). size==0 → absent. */
+    /* Config order: rootfs, installer image, iwlwifi, optional NVIDIA bundle.
+     * size == 0 indicates an absent module. */
     struct { uint64_t phys, size; } module[BOOTINFO_MAX_MODULES];
 
     char     cmdline[BOOTINFO_CMDLINE_MAX];

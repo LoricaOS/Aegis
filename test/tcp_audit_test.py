@@ -13,7 +13,7 @@ import re
 import subprocess
 import tempfile
 
-ROOT = Path(__file__).resolve().parents[1]
+from c_source import ROOT
 
 
 def code(path):
@@ -71,9 +71,9 @@ static void epoll_notify(uint32_t id, uint32_t events) {
 static uint32_t ticks=1;
 static uint64_t arch_get_ticks(void) { return ticks; }
 static const char *arch_get_cmdline(void) { return NULL; }
+static uint32_t next_random=11000;
 static int random_get_bytes(void *out, size_t n) {
-    static uint32_t isn=10000;
-    assert(n<=sizeof(isn)); isn+=1000; memcpy(out,&isn,n); return 0;
+    assert(n<=sizeof(next_random)); memcpy(out,&next_random,n); next_random+=1000; return 0;
 }
 static unsigned pages, alloc_calls, fail_at;
 static void *kva_alloc_pages(uint64_t n) {
@@ -83,18 +83,35 @@ static void *kva_alloc_pages(uint64_t n) {
 static void kva_free_pages(void *p, uint64_t n) {
     assert(p && pages>=n); pages-=n; free(p);
 }
-static netdev_t nic;
-netdev_t *netdev_get(const char *name) { (void)name; return &nic; }
+static netdev_t nic, other;
+static unsigned adapters=1;
+netdev_t *netdev_get(const char *name) { (void)name; assert(!held); return &nic; }
+unsigned netdev_list(netdev_t *out[NETDEV_MAX]) {
+    assert(!held); out[0]=&nic; out[1]=&other; return adapters;
+}
+static void arp_clear_device(netdev_t *dev) { (void)dev; assert(!held); }
 #define ETHERTYPE_IP 0x0800
 static unsigned sent, udp_delivered;
+static uint32_t *publishing_id;
 static uint8_t last_packet[1500];
 static uint16_t last_len;
+static void (*arp_wait)(void);
 static int arp_resolve(netdev_t *d, ip4_addr_t ip, mac_addr_t *mac) {
+    if (arp_wait) {
+        void (*wake)(void)=arp_wait;
+        arp_wait=NULL;
+        wake();
+    }
     (void)d; (void)ip; memset(mac,0,sizeof(*mac)); return 0;
 }
 static int eth_send(netdev_t *d, const mac_addr_t *mac, uint16_t type,
                     const void *p, uint16_t len) {
     (void)d; (void)mac; assert(type==ETHERTYPE_IP && len<=1500);
+    if (publishing_id) {
+        /* A SYN-ACK could arrive here, before tcp_connect returns. */
+        assert(!held && *publishing_id<TCP_MAX_CONNS);
+        publishing_id=NULL;
+    }
     memcpy(last_packet,p,len); last_len=len; sent++; return 0;
 }
 static void udp_rx(netdev_t *d, ip4_addr_t src, ip4_addr_t dst,
@@ -119,7 +136,8 @@ static void reset(void) {
     tcp_init(); memset(socks,0,sizeof(socks));
     s_lo_head=s_lo_tail=s_lo_draining=0;
     ticks=1; alloc_calls=fail_at=sent=udp_delivered=0;
-    net_set_config(me(),htonl(0xffffff00),peer());
+    adapters=1;
+    net_set_config(&nic,me(),htonl(0xffffff00),peer(),100);
 }
 static void inject_to(ip4_addr_t dst, uint16_t port, uint16_t remote_port,
                        uint8_t flags, uint32_t seq, uint32_t ack,
@@ -174,8 +192,41 @@ static void expire_half_opens(void) {
         ticks+=TCP_RTO_MAX+1; tcp_tick();
     }
 }
+static void tick_on_second_reset(void) {
+    tcp_tick();
+    assert_reply(TCP_RST|TCP_ACK,501);
+    assert(ntohs(last_tcp().dst_port)==2001);
+}
+static void tick_and_relisten(void) {
+    /* A cache miss can run the timer interrupt and let a new listener
+     * claim the slots released just before the reset. */
+    tcp_tick();
+    assert(!tcp_listen(8080,3,0));
+    half_open(2003);
+    arp_wait=tick_on_second_reset;
+}
+static void test_unlisten(void) {
+    reset(); assert(!tcp_listen(8080,1,0));
+    tcp_conn_t *accepted=half_open(2000), out;
+    inject(accepted,TCP_ACK,501,accepted->snd_nxt,NULL,0);
+    assert(tcp_accept(1,2,&out)==(int)(accepted-s_tcp));
+    tcp_conn_t *queued=half_open(2001);
+    inject(queued,TCP_ACK,501,queued->snd_nxt,NULL,0);
+    assert(tcp_accept_ready(1));
+    tcp_conn_t *pending=half_open(2002);
+    unsigned before=sent;
+    arp_wait=tick_and_relisten;
+    tcp_unlisten(1,8080);
+    assert(!arp_wait && !held && sent==before+3); /* two resets and a SYN-ACK */
+    assert(accepted->state==TCP_ESTABLISHED && accepted->sock_id==2);
+    assert(queued->state==TCP_SYN_RCVD && queued->listener_id==3 && queued->remote_port==2003);
+    assert(pending->state==TCP_CLOSED);
+    assert_reply(TCP_RST|TCP_ACK,501);
+    assert(ntohs(last_tcp().dst_port)==2002);
+    puts("listener close permits timer reentry and slot reuse during ARP: ok");
+}
 static void test_passive_memory(void) {
-    reset(); assert(tcp_listen(8080,1)==0);
+    reset(); assert(tcp_listen(8080,1,0)==0);
     for(unsigned cycle=0;cycle<4;cycle++) {
         for(unsigned i=0;i<TCP_SYN_BACKLOG_MAX;i++) {
             tcp_conn_t *c=half_open(1000+i);
@@ -212,7 +263,7 @@ static void test_passive_memory(void) {
 }
 static void test_allocation_failure(void) {
     for(unsigned fail=1;fail<=2;fail++) {
-        reset(); assert(tcp_listen(8080,1)==0);
+        reset(); assert(tcp_listen(8080,1,0)==0);
         tcp_conn_t *c=half_open(2000);
         fail_at=fail;
         inject(c,TCP_ACK,501,c->snd_nxt,NULL,0);
@@ -223,7 +274,7 @@ static void test_allocation_failure(void) {
         inject(c,TCP_ACK,501,c->snd_nxt,NULL,0);
         assert(c->state==TCP_ESTABLISHED && pages==80);
     }
-    reset(); assert(tcp_listen(8080,1)==0);
+    reset(); assert(tcp_listen(8080,1,0)==0);
     tcp_conn_t *listener=tcp_find_listener(me(),8080);
     listener->accept_tail=8; /* no allocation when delivery is impossible */
     tcp_conn_t *c=half_open(2000);
@@ -235,11 +286,13 @@ static void test_outbound(void) {
     uint32_t id=UINT32_MAX;
     for(unsigned fail=1;fail<=2;fail++) {
         reset(); fail_at=fail;
-        assert(tcp_connect(2,peer(),8080,&id)==-ENOMEM);
+        assert(tcp_connect(2,0,peer(),8080,&id)==-ENOMEM);
         assert(!pages && !sent && id==UINT32_MAX);
     }
     reset(); socks[2].state=SOCK_CONNECTING;
-    assert(tcp_connect(2,peer(),8080,&id)==0);
+    publishing_id=&id;
+    assert(tcp_connect(2,0,peer(),8080,&id)==0);
+    assert(!publishing_id);
     tcp_conn_t *c=&s_tcp[id];
     assert(c->state==TCP_SYN_SENT && c->rbuf && c->sbuf && pages==80);
     inject(c,TCP_SYN|TCP_ACK,800,c->snd_nxt,NULL,0);
@@ -248,15 +301,42 @@ static void test_outbound(void) {
     char buf[8]; assert(tcp_conn_recv(2,id,buf,sizeof(buf))==5);
     assert(!memcmp(buf,"reply",5));
     reset(); socks[2].state=SOCK_CONNECTING;
-    net_set_config(0,0,0); /* NIC-less loopback source is the destination */
-    assert(tcp_connect(2,htonl(0x7f000001),8080,&id)==0);
-    assert(tcp_listen(8080,1)==0);
+    net_set_config(&nic,0,0,0,100); /* NIC-less loopback source is the destination */
+    assert(tcp_connect(2,0,htonl(0x7f000001),8080,&id)==0);
+    assert(tcp_listen(8080,1,0)==0);
     ip_loopback_poll(); /* full active + passive handshake through actual IPv4 */
     assert(s_tcp[id].state==TCP_ESTABLISHED && tcp_accept_ready(1) && pages==160);
     puts("outbound synchronous ENOMEM, SYN-ACK, data, real loopback handshake: ok");
 }
+static void test_syn_retries(int passive, uint32_t isn) {
+    reset();
+    tcp_conn_t *c;
+    if (passive) {
+        assert(tcp_listen(8080,1,0)==0);
+        next_random=isn;
+        c=half_open(2000);
+    } else {
+        uint32_t id;
+        socks[2].state=SOCK_CONNECTING;
+        next_random=isn;
+        assert(tcp_connect(2,0,peer(),8080,&id)==0);
+        c=&s_tcp[id];
+    }
+    /* Drop each answer until the last retry. A peer ACKs the wire sequence,
+     * not the kernel's idea of SND.NXT; include the ISN+1 == 0 case. */
+    for (unsigned i=0;i<=TCP_RETRANSMIT_MAX;i++) {
+        if (i) { ticks=c->retransmit_at; tcp_tick(); }
+        assert(sent==1+i && c->snd_una==isn && c->snd_nxt==isn+1);
+        assert_reply(passive ? TCP_SYN|TCP_ACK : TCP_SYN, passive ? 501 : 0);
+        assert(ntohl(last_tcp().seq)==isn);
+    }
+    uint32_t ack=ntohl(last_tcp().seq)+1;
+    inject(c,passive ? TCP_ACK : TCP_SYN|TCP_ACK,passive ? 501 : 800,ack,NULL,0);
+    assert(c->state==TCP_ESTABLISHED && !c->retransmit_at);
+    assert(passive ? tcp_accept_ready(1) : socks[2].state==SOCK_CONNECTED);
+}
 static void test_broadcast(void) {
-    reset(); assert(tcp_listen(8080,1)==0);
+    reset(); assert(tcp_listen(8080,1,0)==0);
     ip4_addr_t broadcasts[]={htonl(0xffffffff),htonl(me_host|0xff)};
     for(unsigned i=0;i<2;i++) {
         for(unsigned port=8080;port<=8081;port++)
@@ -266,16 +346,16 @@ static void test_broadcast(void) {
         inject_to(broadcasts[i],68,67,0,0,0,NULL,0,IP_PROTO_UDP);
         assert(udp_delivered==i+1);
     }
-    net_set_config(0,0,0); /* DHCP bootstrap must still reach UDP */
+    net_set_config(&nic,0,0,0,100); /* DHCP bootstrap must still reach UDP */
     inject_to(htonl(0xffffffff),68,67,0,0,0,NULL,0,IP_PROTO_UDP);
     inject_to(htonl(0xffffffff),8080,2000,TCP_SYN,500,0,NULL,0,IP_PROTO_TCP);
     assert(udp_delivered==3 && !sent && !alloc_calls);
-    net_set_config(me(),htonl(0xffffff00),peer());
+    net_set_config(&nic,me(),htonl(0xffffff00),peer(),100);
     tcp_conn_t *c=half_open(2000); assert(c && sent==1);
     /* /31 and /32 local unicast must not be mistaken for broadcasts. */
     for(unsigned prefix=31;prefix<=32;prefix++) {
-        reset(); assert(tcp_listen(8080,1)==0);
-        net_set_config(me(),htonl(prefix==31 ? 0xfffffffe : 0xffffffff),peer());
+        reset(); assert(tcp_listen(8080,1,0)==0);
+        net_set_config(&nic,me(),htonl(prefix==31 ? 0xfffffffe : 0xffffffff),peer(),100);
         assert(half_open(2000) && sent==1);
     }
     puts("limited/directed broadcast TCP suppression, UDP/DHCP and unicast: ok");
@@ -420,8 +500,33 @@ static void test_timewait_reacks_fin(void) {
     assert(c->state==TCP_TIME_WAIT);
     puts("TIME_WAIT re-ACKs retransmitted FIN without extending 2MSL: ok");
 }
+static void test_two_adapters(void) {
+    reset(); adapters=2;
+    uint32_t secondary=htonl(0xc0000202), remote=htonl(0xcb00710c);
+    net_set_config(&other,secondary,htonl(0xffffff00),htonl(0xc0000201),20);
+    assert(!tcp_listen(8080,1,secondary));
+    assert(!tcp_find_listener(me(),8080) && tcp_find_listener(secondary,8080));
+    uint32_t id;
+    assert(!tcp_connect(2,0,remote,80,&id));
+    assert(s_tcp[id].dev==&other && s_tcp[id].local_ip==secondary);
+    assert(!tcp_connect(3,me(),remote,80,&id));
+    assert(s_tcp[id].dev==&nic && s_tcp[id].local_ip==me());
+    assert(tcp_connect(4,htonl(0x01020304),remote,80,&id)==-EHOSTUNREACH);
+    unsigned before=sent;
+    net_set_config(&nic,0,0,0,100);
+    assert(tcp_send_segment(&nic,&s_tcp[id],TCP_ACK,NULL,0)<0 && sent==before);
+    assert(ip_route(remote,0,NULL)==&other);
+    puts("TCP source selection, bound listener and withdrawal: ok");
+}
 int main(void) {
+    test_unlisten();
     test_passive_memory(); test_allocation_failure(); test_outbound();
+    test_two_adapters();
+    for (int passive=0;passive<=1;passive++) {
+        test_syn_retries(passive,1234);
+        test_syn_retries(passive,UINT32_MAX);
+    }
+    puts("SYN / SYN-ACK retries preserve ISN and complete across wrap: ok");
     test_broadcast(); test_window_blocked_writes(); test_fin();
     test_finwait2_reclaim(); test_timewait_reacks_fin();
     reset(); assert(!pages && !held);

@@ -11,6 +11,7 @@
 
 #include "arch.h"
 #include "lockrank.h"
+#include "tlb.h"
 
 typedef struct {
     volatile uint16_t owner;
@@ -28,8 +29,13 @@ static inline void
 spin_lock(spinlock_t *lock)
 {
     uint16_t ticket = __atomic_fetch_add(&lock->next, 1, __ATOMIC_RELAXED);
-    while (__atomic_load_n(&lock->owner, __ATOMIC_ACQUIRE) != ticket)
+    while (__atomic_load_n(&lock->owner, __ATOMIC_ACQUIRE) != ticket) {
+        /* With IRQs masked we can't take a shootdown IPI. The owner
+         * may be waiting for our ack, even indirectly (e.g. allocation
+         * rollback under a device lock). Keep our place in the queue. */
+        tlb_poll_incoming();
         arch_pause();
+    }
     lockrank_acquire(lock);
 }
 

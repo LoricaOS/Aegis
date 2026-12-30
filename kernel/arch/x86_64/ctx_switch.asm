@@ -2,10 +2,10 @@
 ;
 ; Saves callee-saved registers (rbx, rbp, r12-r15) for the outgoing task
 ; and restores them for the incoming task. Swaps RSP via the TCB's rsp field.
-; Also swaps the user FPU/SSE state (x87 ST0-7, FCW/FSW/FTW, XMM0-15, MXCSR)
-; via FXSAVE/FXRSTOR on the TCB's fpu_state area — the kernel itself is
-; compiled -mno-sse and never touches these registers, so the live FPU state
-; at any switch point belongs to the outgoing task's user code.
+; Also swaps the user FP/vector state up to ZMM31 and the opmask registers.
+; Kernel C is built -mno-sse.
+; The AES-NI leaf restores all borrowed registers before IRQs resume, so the
+; live FPU state at a switch point belongs to the outgoing task's user code.
 ;
 ; The compiler already saves caller-saved registers (rax, rcx, rdx, rsi,
 ; rdi, r8-r11) at any call site, so we only need callee-saved here.
@@ -23,7 +23,7 @@
 ;   (low to high, RSP points at r15 slot):
 ;     [r15=0][r14=0][r13=0][r12=0][rbp=0][rbx=0][fn]
 ;   After pops: r15-rbx restored to 0, ret pops fn into RIP.
-;   The incoming fxrstor below also covers first entry: every creation path
+;   The incoming restore below also covers first entry: every creation path
 ;   (sched_spawn / proc_spawn / fork / clone / sys_spawn) initializes the
 ;   task's fpu_state area before the task is added to the run queue.
 
@@ -36,11 +36,9 @@ section .text
 ; (XSAVE/XRSTOR #GP on operands not 64-aligned; FXSAVE only needed 16).
 FPU_STATE_OFF equ 64
 
-; g_use_xsave (uint8_t, kernel/arch/x86_64/arch_smap.c): 1 once AVX/XSAVE was
-; enabled by arch_sse_init().  Selects XSAVE/XRSTOR (saves YMM) vs FXSAVE/FXRSTOR
-; (SSE only) below.  RIP-relative reach: g_use_xsave is in the same higher-half
-; kernel image as this code.
-extern g_use_xsave
+; Standard XSAVE component mask on every scheduling CPU. Zero means
+; legacy FXSAVE only. arch_smap.c freezes the mask before scheduling.
+extern g_xsave_mask
 
 ; Byte offset of aegis_task_t.on_cpu (kernel/sched/sched.h).  MUST equal
 ; offsetof(aegis_task_t, on_cpu) — enforced by a _Static_assert in sched.c.
@@ -48,9 +46,9 @@ ON_CPU_OFF equ 8
 
 ; Byte offset of aegis_task_t.is_user (kernel/sched/sched.h).  MUST equal
 ; offsetof(aegis_task_t, is_user) — enforced by a _Static_assert in sched.c.
-; Kernel tasks (is_user == 0) never execute FPU/SSE instructions (the kernel
-; is -mno-sse), so their save/restore of the 512-1024 byte area is skipped.
-IS_USER_OFF equ 1108
+; Kernel tasks (is_user == 0) never retain FPU/SSE state across a switch,
+; so skip their save/restore.
+IS_USER_OFF equ 13
 
 global ctx_switch
 ctx_switch:
@@ -62,23 +60,14 @@ ctx_switch:
     push r14
     push r15
 
-    ; Swap user FPU/SSE(/AVX) state. Done before the stack swap while rdi/rsi
-    ; are live. XSAVE/XRSTOR (eax:edx = RFBM = 7 = x87|SSE|AVX) when AVX is
-    ; enabled, else legacy FXSAVE/FXRSTOR (XMM0-15+MXCSR+x87, no YMM). rax/rdx
-    ; are caller-saved so free to clobber here; rdi/rsi are untouched.
-    ; CR4.OSFXSR (+OSXSAVE/XCR0 when g_use_xsave) set by arch_sse_init().
-    ;
-    ; Kernel tasks are skipped on both sides: a kernel task never executes
-    ; FPU/SSE code (-mno-sse), so on switch-out the live FPU state is not its
-    ; own (its user predecessor already saved on ITS switch-out), and on
-    ; switch-in it has nothing to restore — the next user task's xrstor
-    ; overwrites the register file anyway.
+    ; RFBM in EDX:EAX selects exactly the components enabled in XCR0.
+    ; Both saves and restores leave the mask untouched.
+    movzx   eax, byte [rel g_xsave_mask]
+    xor     edx, edx
     cmp     byte [rdi + IS_USER_OFF], 0
     je      .fpu_restore_check              ; kernel outgoing: nothing to save
-    cmp     byte [rel g_use_xsave], 0
+    test    eax, eax
     je      .fpu_save_fx
-    mov     eax, 7
-    xor     edx, edx
     xsave   [rdi + FPU_STATE_OFF]
     jmp     .fpu_restore_check
 .fpu_save_fx:
@@ -86,10 +75,8 @@ ctx_switch:
 .fpu_restore_check:
     cmp     byte [rsi + IS_USER_OFF], 0
     je      .fpu_done                       ; kernel incoming: nothing to restore
-    cmp     byte [rel g_use_xsave], 0
+    test    eax, eax
     je      .fpu_restore_fx
-    mov     eax, 7
-    xor     edx, edx
     xrstor  [rsi + FPU_STATE_OFF]
     jmp     .fpu_done
 .fpu_restore_fx:

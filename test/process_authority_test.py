@@ -11,25 +11,11 @@ import re
 import subprocess
 import tempfile
 
-root = Path(__file__).resolve().parents[1]
+from c_source import ROOT, enclosing_block, kernel_function as function
 
-
-def function(path, name):
-    source = (root / path).read_text()
-    match = re.search(r"\n(?:static\s+)?(?:int|void|uint64_t)\s+" + name + r"\s*\(", source)
-    assert match, name
-    start = source.index("{", match.start())
-    depth, end = 1, start + 1
-    while depth:
-        depth += (source[end] == "{") - (source[end] == "}")
-        end += 1
-    return source[match.start():end]
-
-
-exec_source = (root / "kernel/syscall/sys_exec.c").read_text()
-spawn_block = exec_source.split("/* 12. Fresh policy issuance", 1)[1]
-spawn_block = spawn_block[spawn_block.index("\n    {"):]
-spawn_block = spawn_block.split("    /* Publish the final policy/attenuation", 1)[0]
+spawn = function("kernel/syscall/sys_exec.c", "sys_spawn")
+spawn_block = enclosing_block(spawn, "cap_slot_t parent_caps[CAP_TABLE_SIZE]")
+assert spawn.index(spawn_block) < spawn.index("exec_requires_secure_start(") < spawn.index("sched_add(")
 code = r'''
 #include <assert.h>
 #include <stddef.h>
@@ -37,6 +23,7 @@ code = r'''
 #include <stdio.h>
 #include <string.h>
 #include "kernel/cap/cap.c"
+#include "kernel/limits.h"
 #define AUTH_ID_NONE UINT32_MAX
 #define CAP_AUTHENTICATOR_PATH "/bin/login"
 typedef int irqflags_t;
@@ -83,8 +70,8 @@ static unsigned copy_from_user(void *out, const void *in, unsigned n) {
     memcpy(out, in, n);
     return short_copy ? 1 : 0;
 }
-static void kva_free_pages(void *p, unsigned n) {
-    (void)p; assert(n == 4 && !sched_lock);
+static void kva_free_stack(void *p, unsigned n) {
+    (void)p; assert(n == AEGIS_STACK_PAGES && !sched_lock);
 }
 '''
 code += function("kernel/cap/cap_policy.c", "cap_apply_policy")
@@ -314,12 +301,14 @@ with tempfile.TemporaryDirectory(prefix="aegis-authority-test-") as tmp:
     path = Path(tmp) / "check.c"
     path.write_text(code)
     binary = Path(tmp) / "check"
-    subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(root),
+    subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT),
                     str(path), "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True, timeout=10)
 
 clone = function("kernel/syscall/sys_process.c", "sys_clone")
-fork = function("kernel/syscall/sys_process.c", "sys_fork")
+fork = function("kernel/syscall/sys_process.c", "fork_process")
+assert "return fork_process(frame, u_rdi, u_rsi, u_rdx, 0);" in function(
+    "kernel/syscall/sys_process.c", "sys_fork")
 vfork = function("kernel/syscall/sys_process.c", "sys_vfork")
 assert "init_child_authority(child, parent, (cl & CLONE_THREAD) != 0);" in clone
 assert "init_child_authority(child, parent, 0);" in fork

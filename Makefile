@@ -3,19 +3,15 @@
 # microkernel-ish kernel). No userland: the kernel loads init from the root
 # filesystem the bootloader/OS provides. See README.md.
 
+.DEFAULT_GOAL := all
 CC      = x86_64-elf-gcc
 AS      = nasm
 LD      = x86_64-elf-ld
 OBJCOPY = x86_64-elf-objcopy
 NM      = x86_64-elf-nm
 HOSTCC ?= cc
-MKE2FS ?= mke2fs
-DEBUGFS ?= debugfs
 
-# Version: single source of truth is the VERSION file (NOT git) so builds are
-# deterministic and reproducible anywhere. Stamped into the kernel (uname,
-# /proc/version) via -DAEGIS_VERSION.
-AEGIS_VERSION := $(shell cat VERSION 2>/dev/null || echo 0.0.0)
+include tools/version.mk
 
 BUILD = build
 
@@ -23,15 +19,17 @@ BUILD = build
 # `make <tier>_defconfig` (see configs/) writes .config; syncconfig turns it
 # into the two artifacts the build consumes: build/generated/autoconf.h
 # (#define CONFIG_* for source #ifdef guards) and build/auto.conf (Make vars,
-# -include'd below so CONFIG_* gate the source lists). A bare `make` with no
+# included below so CONFIG_* gate the source lists). A bare `make` with no
 # .config seeds configs/full_defconfig, preserving the historical build.
 KCONF        ?= kconf
 AUTOCONF_H   := $(BUILD)/generated/autoconf.h
 AUTOCONF_MK  := $(BUILD)/auto.conf
 export KCONFIG_CONFIG := .config
-# Don't drag in config generation for clean/menuconfig/defconfig goals.
-ifeq ($(filter clean distclean %config test-wpa2-crypto test-cryptroot-crypto test-eventfd-poll,$(MAKECMDGOALS)),)
--include $(AUTOCONF_MK)
+# A mixed invocation (e.g. "make test test-eventfd-poll") still needs the
+# kernel configuration, even if some goals are host-only.
+CONFIG_FREE := clean distclean %config version test-wpa2-crypto test-cryptroot-crypto test-eventfd-poll
+ifneq ($(filter-out $(CONFIG_FREE),$(or $(MAKECMDGOALS),all)),)
+include $(AUTOCONF_MK)
 endif
 
 GCC_INCLUDE := $(shell $(CC) -print-file-name=include)
@@ -49,7 +47,7 @@ CFLAGS = \
     -g \
     -Wall -Wextra -Werror \
     -DAEGIS_VERSION=\"$(AEGIS_VERSION)\" \
-    $(if $(wildcard $(AUTOCONF_H)),-include $(AUTOCONF_H)) \
+    -include $(AUTOCONF_H) \
     -Ikernel/arch/x86_64 -Ikernel/core -Ikernel/cap -Ikernel/mm \
     -Ikernel/sched -Ikernel/proc -Ikernel/syscall -Ikernel/fs \
     -Ikernel/tty -Ikernel/signal -Ikernel/drivers -Ikernel/net \
@@ -67,7 +65,9 @@ ASFLAGS = -f elf64
 # -ffunction-sections/-fdata-sections above). The linker script KEEP()s all the
 # boot roots (.multiboot, .limine_requests, __ex_table, .init_array), so only
 # genuinely-dead code is removed — nano .text drops ~20% and still boots.
-LDFLAGS = -T tools/linker.ld --gc-sections -nostdlib -z noseparate-code
+LINKER_SCRIPT = tools/linker.ld
+KERNEL_ELF = $(BUILD)/aegis.elf
+LDFLAGS = -T $(LINKER_SCRIPT) --gc-sections -nostdlib -z noseparate-code
 
 # ── Kernel source lists ─────────────────────────────────��───────────────────
 ARCH_SRCS = \
@@ -105,6 +105,7 @@ CORE_SRCS = \
     kernel/core/printk.c \
     kernel/core/random.c \
     kernel/core/poll.c \
+    kernel/core/wall_clock.c \
     kernel/core/ksym.c \
     kernel/core/trace.c \
     kernel/core/lockrank.c \
@@ -130,7 +131,8 @@ KASAN_CFLAGS = -fsanitize=kernel-address \
     --param asan-globals=1 --param asan-stack=0 \
     -fasan-shadow-offset=0xdffffc0000000000
 CFLAGS  += $(KASAN_CFLAGS) -DKASAN=1
-MM_SRCS += kernel/mm/kasan.c kernel/mm/kasan_test.c
+SANITIZER_OBJS += $(BUILD)/mm/kasan.o
+MM_SRCS += kernel/mm/kasan_test.c
 endif
 
 # UBSAN=1 — build the kernel with the Undefined Behavior Sanitizer. A debug-only
@@ -154,7 +156,8 @@ ifeq ($(UBSAN),1)
 UBSAN_CHECKS = shift,signed-integer-overflow,integer-divide-by-zero,bounds,unreachable,vla-bound,nonnull-attribute,returns-nonnull-attribute,pointer-overflow
 UBSAN_CFLAGS = -fsanitize=$(UBSAN_CHECKS) -fsanitize-recover=undefined
 CFLAGS  += $(UBSAN_CFLAGS) -DUBSAN=1
-MM_SRCS += kernel/mm/ubsan.c kernel/mm/ubsan_test.c
+SANITIZER_OBJS += $(BUILD)/mm/ubsan.o
+MM_SRCS += kernel/mm/ubsan_test.c
 endif
 
 SCHED_SRCS  = kernel/sched/sched.c kernel/sched/waitq.c
@@ -162,11 +165,12 @@ SIGNAL_SRCS = kernel/signal/signal.c
 TTY_SRCS    = kernel/tty/tty.c kernel/tty/pty.c
 
 FS_SRCS = \
-    kernel/fs/fd_table.c kernel/fs/vfs.c kernel/fs/initrd.c \
+    kernel/fs/fd_table.c kernel/fs/vfs.c kernel/fs/dev_table.c \
     kernel/fs/console.c kernel/fs/kbd_vfs.c kernel/fs/pipe.c \
     kernel/fs/blkdev.c kernel/fs/gpt.c kernel/fs/cryptroot.c kernel/fs/cryptroot_crypto.c \
     kernel/fs/ext2.c kernel/fs/ext2_cache.c kernel/fs/ext2_dir.c kernel/fs/ext2_vfs.c \
-    kernel/fs/ext2_ops.c \
+    kernel/fs/ext2_ops.c kernel/fs/disk_mount.c kernel/fs/fat_volume.c \
+    kernel/fs/ext4.c kernel/fs/journal.c kernel/fs/exfat.c \
     kernel/fs/ramfs.c kernel/fs/procfs.c kernel/fs/memfd.c kernel/fs/eventfd.c \
     kernel/fs/mount.c \
     kernel/fs/poll_test.c
@@ -217,6 +221,7 @@ BOOT_SRC  = kernel/arch/x86_64/boot.asm
 
 ARCH_ASMS = \
     kernel/arch/x86_64/isr.asm \
+    kernel/arch/x86_64/aesni.asm \
     kernel/arch/x86_64/early_trap_stubs.asm \
     kernel/arch/x86_64/ctx_switch.asm \
     kernel/arch/x86_64/syscall_entry.asm \
@@ -289,6 +294,53 @@ endif
 ifneq ($(CONFIG_USB),y)
 DRIVER_SRCS := $(filter-out kernel/drivers/xhci.c kernel/drivers/usb_hid.c kernel/drivers/usb_mouse.c, $(DRIVER_SRCS)) kernel/drivers/usb_stub.c
 endif
+ifeq ($(CONFIG_NVIDIA),y)
+DRIVER_SRCS += kernel/drivers/nvidia/device.c kernel/drivers/nvidia/display.c
+endif
+ifeq ($(CONFIG_NVIDIA_FIRMWARE),y)
+DRIVER_SRCS += kernel/drivers/nvidia/firmware.c kernel/drivers/nvidia/fsp.c \
+               kernel/drivers/nvidia/gsp.c kernel/drivers/nvidia/gsp_layout.c
+endif
+ifeq ($(CONFIG_NVIDIA_GSP_TEST),y)
+DRIVER_SRCS += kernel/drivers/nvidia/gsp_boot.c kernel/drivers/nvidia/fsp_boot.c \
+               kernel/drivers/nvidia/gsp_info.c kernel/drivers/nvidia/gsp_rm.c \
+               kernel/drivers/nvidia/gsp_fifo.c kernel/drivers/nvidia/gsp_buffer.c
+endif
+ifneq ($(filter y,$(CONFIG_NVIDIA_NATIVE_COPY_TEST) $(CONFIG_NVIDIA_COPY_TEST)),)
+DRIVER_SRCS += kernel/drivers/nvidia/memory.c kernel/drivers/nvidia/copy.c
+endif
+ifeq ($(CONFIG_NVIDIA_COPY_TEST),y)
+DRIVER_SRCS += kernel/drivers/nvidia/copy_test.c
+endif
+ifeq ($(CONFIG_NVIDIA_NATIVE_COPY_TEST),y)
+DRIVER_SRCS += kernel/drivers/nvidia/gsp_native.c kernel/drivers/nvidia/gsp_mmu.c \
+               kernel/drivers/nvidia/gsp_channel.c kernel/drivers/nvidia/gsp_submit.c
+ifeq ($(CONFIG_NVIDIA_PERSISTENT),y)
+DRIVER_SRCS += kernel/drivers/nvidia/gsp_live.c kernel/drivers/nvidia/gsp_worker.c
+ifeq ($(CONFIG_NVIDIA_COMPUTE_TEST),y)
+DRIVER_SRCS += kernel/drivers/nvidia/gsp_compute_rm.c kernel/drivers/nvidia/gsp_compute.c \
+               kernel/drivers/nvidia/gsp_launch.c
+ifeq ($(CONFIG_NVIDIA_COMPUTE_LIVE),y)
+DRIVER_SRCS += kernel/drivers/nvidia/gsp_math.c
+ifeq ($(CONFIG_NVIDIA_TENSOR_TEST),y)
+DRIVER_SRCS += kernel/drivers/nvidia/gsp_tensor.c
+ifeq ($(CONFIG_NVIDIA_INFERENCE),y)
+DRIVER_SRCS += kernel/drivers/nvidia/gsp_projection.c
+USERSPACE_SRCS += kernel/syscall/sys_projection.c
+endif
+endif
+endif
+endif
+else
+DRIVER_SRCS += kernel/drivers/nvidia/gsp_copy_test.c
+endif
+endif
+ifeq ($(CONFIG_USB_DEBUG),y)
+DRIVER_SRCS += kernel/drivers/usb_debug.c
+ifneq ($(CONFIG_USB_DEBUG_FTDI),y)
+DRIVER_SRCS += kernel/drivers/usb_dbc.c
+endif
+endif
 ifneq ($(CONFIG_VMWARE),y)
 DRIVER_SRCS := $(filter-out kernel/drivers/pvscsi.c, $(DRIVER_SRCS))
 endif
@@ -315,10 +367,11 @@ endif
 # The disk backend behind the fs_ops vtable. Exactly one provides g_rootfs:
 #   CONFIG_FS_EXT2 -> ext2_ops.c (already in FS_SRCS)
 #   else FS_FAT    -> fat.c
-#   else           -> nullfs.c (every disk op fails; initrd + tmpfs only)
+#   else           -> nullfs.c (no disk root, only virtual filesystems)
 ifneq ($(CONFIG_FS_EXT2),y)
 FS_SRCS := $(filter-out kernel/fs/ext2.c kernel/fs/ext2_cache.c kernel/fs/ext2_dir.c \
-    kernel/fs/ext2_vfs.c kernel/fs/ext2_ops.c, $(FS_SRCS))
+    kernel/fs/ext2_vfs.c kernel/fs/ext2_ops.c kernel/fs/disk_mount.c kernel/fs/fat_volume.c \
+    kernel/fs/ext4.c kernel/fs/journal.c kernel/fs/exfat.c, $(FS_SRCS))
 ifeq ($(CONFIG_FS_FAT),y)
 FS_SRCS += kernel/fs/fat.c
 else
@@ -340,36 +393,29 @@ DRIVER_OBJS    = $(patsubst kernel/%.c,$(BUILD)/%.o,$(DRIVER_SRCS))
 NET_OBJS       = $(patsubst kernel/%.c,$(BUILD)/%.o,$(NET_SRCS))
 USERSPACE_OBJS = $(patsubst kernel/%.c,$(BUILD)/%.o,$(USERSPACE_SRCS))
 
-# ── Optional unity / jumbo build (UNITY=1) ──────────────────────────────────
-# Compile each collision-free subsystem as ONE translation unit (a generated
-# build/<grp>_unity.c that #includes its sources) instead of one cc1+as per
-# file. Far fewer process spawns + headers parsed once → a faster clean build,
-# byte-for-byte the same code. DRIVERS are excluded: several define a private
-# `static _memcpy`/`_memset`, which redefine in a single TU. Off by default so
-# incremental dev rebuilds don't recompile a whole subsystem for one file.
+# UNITY=1 combines subsystems with no file-local naming conflicts. Keep
+# drivers and the sanitizer runtimes separate. Each runtime needs its own
+# compiler flags even when all the rest of mm is one translation unit.
 ifeq ($(UNITY),1)
-# Unity/jumbo build: compile each clean subsystem as ONE TU (build/<grp>_unity.c
-# that #includes its sources) — far fewer cc1+as spawns, the dominant self-build
-# cost. The generating RULES live after `all:` (below) so their targets can't
-# hijack the default goal; here we only redirect the *_OBJS the final link reads.
-# A group must have no duplicate file-scope statics / clashing macros across files.
-CORE_OBJS      = $(BUILD)/core_unity.o
-MM_OBJS        = $(BUILD)/mm_unity.o
-FS_OBJS        = $(BUILD)/fs_unity.o
-NET_OBJS       = $(BUILD)/net_unity.o
-SCHED_OBJS     = $(BUILD)/sched_unity.o
-TTY_OBJS       = $(BUILD)/tty_unity.o
-SIGNAL_OBJS    = $(BUILD)/signal_unity.o
-USERSPACE_OBJS = $(BUILD)/syscall_unity.o
+define unity_group
+$(1)_OBJS = $(BUILD)/$(2)_unity.o
+$(BUILD)/$(2)_unity.c: $$($(1)_SRCS) Makefile $(AUTOCONF_MK) $(BUILD)/.build-flags
+	@for src in $$($(1)_SRCS); do echo "#include \"$$$$src\""; done > $$@
+endef
+$(eval $(call unity_group,CORE,core))
+$(eval $(call unity_group,MM,mm))
+$(eval $(call unity_group,FS,fs))
+$(eval $(call unity_group,NET,net))
+$(eval $(call unity_group,SCHED,sched))
+$(eval $(call unity_group,TTY,tty))
+$(eval $(call unity_group,SIGNAL,signal))
+$(eval $(call unity_group,USERSPACE,syscall))
+$(BUILD)/%_unity.o: $(BUILD)/%_unity.c
+	$(CC) $(CFLAGS) -I. -MMD -MP -c $< -o $@
 endif
 
-# ── No embedded userland (Linux model) ──────────────────────────────────────
-# The kernel embeds NO userland binaries. Init (/bin/vigil) and all other
-# programs load from the ext2 root filesystem (rootfs module on live media,
-# nvme on installed). proc_spawn_init() reads /bin/vigil via VFS at boot.
-
 ALL_OBJS = $(BOOT_OBJ) $(ARCH_OBJS) $(ARCH_ASM_OBJS) $(CORE_OBJS) $(SIGNAL_OBJS) \
-           $(MM_OBJS) $(SCHED_OBJS) $(TTY_OBJS) $(FS_OBJS) $(DRIVER_OBJS) \
+           $(MM_OBJS) $(SANITIZER_OBJS) $(SCHED_OBJS) $(TTY_OBJS) $(FS_OBJS) $(DRIVER_OBJS) \
            $(NET_OBJS) $(USERSPACE_OBJS)
 
 
@@ -378,12 +424,7 @@ ALL_OBJS = $(BOOT_OBJ) $(ARCH_OBJS) $(ARCH_ASM_OBJS) $(CORE_OBJS) $(SIGNAL_OBJS)
 all: $(BUILD)/aegis.elf
 
 # ── Config generation ───────────────────────────────────────────────────────
-# Every object depends on the generated header, so `make` with no .config first
-# seeds configs/full_defconfig (historical everything-on build), then compiles.
-# VERSION is expanded into CFLAGS (-DAEGIS_VERSION), so every object must
-# depend on it directly: without this, bumping VERSION left every .o untouched
-# and `make dist` shipped a kernel still stamped with the OLD version.
-$(ALL_OBJS): VERSION | $(AUTOCONF_H)
+include tools/kernel-link.mk
 
 .config:
 	@echo "  [config] no .config — seeding configs/full_defconfig"
@@ -392,7 +433,8 @@ $(ALL_OBJS): VERSION | $(AUTOCONF_H)
 $(AUTOCONF_MK): .config Kconfig
 	@mkdir -p $(dir $(AUTOCONF_H))
 	@KCONFIG_AUTOHEADER=$(AUTOCONF_H) KCONFIG_AUTOCONF=$(AUTOCONF_MK) $(KCONF) syncconfig Kconfig
-$(AUTOCONF_H): $(AUTOCONF_MK) ;   # same syncconfig run emits both
+$(AUTOCONF_H): $(AUTOCONF_MK)
+	@test -f $@ || $(MAKE) --no-print-directory syncconfig
 
 # `make <tier>_defconfig` selects a tier; make allnoconfig/allyesconfig/oldconfig.
 %_defconfig:
@@ -405,28 +447,6 @@ syncconfig: .config
 	@mkdir -p $(dir $(AUTOCONF_H))
 	@KCONFIG_AUTOHEADER=$(AUTOCONF_H) KCONFIG_AUTOCONF=$(AUTOCONF_MK) $(KCONF) syncconfig Kconfig
 
-# ── Unity rule bodies (after all: so targets don't become the default goal) ──
-ifeq ($(UNITY),1)
-$(BUILD)/core_unity.c: $(CORE_SRCS)
-	@mkdir -p $(@D) && echo "/* GENERATED unity (UNITY=1) */" > $@ && for s in $(CORE_SRCS); do echo "#include \"$$s\"" >> $@; done
-$(BUILD)/mm_unity.c: $(MM_SRCS)
-	@mkdir -p $(@D) && echo "/* GENERATED unity (UNITY=1) */" > $@ && for s in $(MM_SRCS); do echo "#include \"$$s\"" >> $@; done
-$(BUILD)/fs_unity.c: $(FS_SRCS)
-	@mkdir -p $(@D) && echo "/* GENERATED unity (UNITY=1) */" > $@ && for s in $(FS_SRCS); do echo "#include \"$$s\"" >> $@; done
-$(BUILD)/net_unity.c: $(NET_SRCS)
-	@mkdir -p $(@D) && echo "/* GENERATED unity (UNITY=1) */" > $@ && for s in $(NET_SRCS); do echo "#include \"$$s\"" >> $@; done
-$(BUILD)/sched_unity.c: $(SCHED_SRCS)
-	@mkdir -p $(@D) && echo "/* GENERATED unity (UNITY=1) */" > $@ && for s in $(SCHED_SRCS); do echo "#include \"$$s\"" >> $@; done
-$(BUILD)/tty_unity.c: $(TTY_SRCS)
-	@mkdir -p $(@D) && echo "/* GENERATED unity (UNITY=1) */" > $@ && for s in $(TTY_SRCS); do echo "#include \"$$s\"" >> $@; done
-$(BUILD)/signal_unity.c: $(SIGNAL_SRCS)
-	@mkdir -p $(@D) && echo "/* GENERATED unity (UNITY=1) */" > $@ && for s in $(SIGNAL_SRCS); do echo "#include \"$$s\"" >> $@; done
-$(BUILD)/syscall_unity.c: $(USERSPACE_SRCS)
-	@mkdir -p $(@D) && echo "/* GENERATED unity (UNITY=1) */" > $@ && for s in $(USERSPACE_SRCS); do echo "#include \"$$s\"" >> $@; done
-$(BUILD)/%_unity.o: $(BUILD)/%_unity.c
-	$(CC) $(CFLAGS) -I. -c $< -o $@
-endif
-
 # ── ARM64 build (aarch64-linux-gnu toolchain; see Makefile.arm64) ───────────
 arm64:
 	$(MAKE) -f Makefile.arm64
@@ -435,9 +455,6 @@ arm64-iso:
 test-arm64:
 	$(MAKE) -f Makefile.arm64 test
 
-# asm/blob objects that have none. This is what makes header edits rebuild.
-# MUST come AFTER `all:` — the .d files declare object targets, and if included
-# first one of them would hijack the default goal away from `all`.
 -include $(ALL_OBJS:.o=.d)
 
 # ── Generic kernel compilation rules ──────���──────────────────────────────────
@@ -475,68 +492,45 @@ $(BUILD)/arch/x86_64/%.o: kernel/arch/x86_64/%.asm
 	@mkdir -p $(dir $@)
 	$(AS) $(ASFLAGS) $< -o $@
 
-# ── User program builds ─��──────────────────────────────────���────────────────
-# ── Final link ────────────────────────────────────────────────────────────────
-# Two-pass link to embed the in-kernel symbol table. No userland blobs are
-# linked in — the kernel loads init from the root filesystem at boot.
-NM = x86_64-elf-nm
-$(BUILD)/aegis.elf: $(ALL_OBJS) tools/gen-ksyms.sh kernel/core/ksym.h
-	@# Pass 1: link with the weak (empty) ksym fallbacks to fix function addrs.
-	@# Response file: a ~150-object link line is several KB — past some shells'
-	@# command-length limit (self-hosting on Aegis, where `make SHELL=/bin/stsh`
-	@# truncated it and dropped the trailing driver objects). `ld @file` keeps
-	@# the invocation short; make's $(file) writes the list with no shell line.
-	$(file >$(BUILD)/objs.rsp,$(ALL_OBJS))
-	$(LD) $(LDFLAGS) -o $@.tmp @$(BUILD)/objs.rsp
-	@# Generate + compile the in-kernel symbol table from pass 1.  .text precedes
-	@# .rodata in linker.ld, so embedding this const blob does not move any
-	@# function address — the pass-1 addresses stay valid in the relink.
-	@# gen-ksyms is best-effort: on failure fall back to an empty table (ksym.c's
-	@# weak ksym_count=0 fallback → hex backtraces) so a self-host build still
-	@# produces a complete kernel. Its stderr is surfaced for a real fix.
-	NM=$(NM) $(SHELL) tools/gen-ksyms.sh $@.tmp > $(BUILD)/ksyms.c || echo "/* gen-ksyms unavailable — empty ksym table (weak fallback) */" > $(BUILD)/ksyms.c
-	$(CC) $(CFLAGS) -c $(BUILD)/ksyms.c -o $(BUILD)/ksyms.o
-	@# Pass 2: relink with the strong symbol table (overrides the weak arrays).
-	$(file >$(BUILD)/objs2.rsp,$(ALL_OBJS) $(BUILD)/ksyms.o)
-	$(LD) $(LDFLAGS) -o $@ @$(BUILD)/objs2.rsp
-	@rm -f $@.tmp || true
 KERNEL_STRIPPED = $(BUILD)/aegis-stripped.elf
 $(KERNEL_STRIPPED): $(BUILD)/aegis.elf
 	$(OBJCOPY) --strip-all $< $@
 
 # ── Kernel-only smoke-test ISO (Limine; no rootfs module) ───────────────────
-LIMINE_DIR = tools/limine
 LIMINE_BIN = $(BUILD)/limine
 ISO_DIR    = $(BUILD)/isodir
+ISO_KERNEL = $(KERNEL_STRIPPED)
+LIMINE_BIOS_FILES = limine-bios.sys limine-bios-cd.bin
+LIMINE_EFI_FILES = BOOTX64.EFI BOOTIA32.EFI
+LIMINE_HOST_FILES = limine.c limine-bios-hdd.h
+include tools/limine.mk
 
-# Limine binaries are fetched (pinned in $(LIMINE_DIR)/VERSION), not vendored.
-# The stamp runs the fetch once; every limine file depends on it so the ISO
-# rules pull it in transitively via $(LIMINE_BIN).
-LIMINE_STAMP = $(LIMINE_DIR)/.fetched
-$(LIMINE_STAMP): tools/fetch-limine.sh $(LIMINE_DIR)/VERSION
-	sh tools/fetch-limine.sh
-	@touch $@
-$(LIMINE_DIR)/limine.c $(LIMINE_DIR)/limine-bios-hdd.h $(LIMINE_DIR)/limine-bios.sys \
-$(LIMINE_DIR)/limine-bios-cd.bin $(LIMINE_DIR)/limine-uefi-cd.bin \
-$(LIMINE_DIR)/BOOTX64.EFI $(LIMINE_DIR)/BOOTIA32.EFI: $(LIMINE_STAMP)
-
-$(LIMINE_BIN): $(LIMINE_DIR)/limine.c $(LIMINE_DIR)/limine-bios-hdd.h
+$(LIMINE_BIN): $(LIMINE_STAMP) $(LIMINE_HOST)
 	@mkdir -p $(BUILD)
 	$(HOSTCC) -std=c99 -O2 -I$(LIMINE_DIR) -o $@ $(LIMINE_DIR)/limine.c
 
 # Optional dev firmware blob: if the AX200 .ucode is staged in kernel/drivers,
 # ship it as boot module0 so the iwl_ax200 driver can load it on the smoke ISO.
 IWL_FW := $(wildcard kernel/drivers/iwlwifi-cc-a0-59.ucode)
+# Track selection as well as mtime: the blob may disappear or be staged
+# with a timestamp older than an existing smoke ISO.
+$(BUILD)/.iso-firmware: FORCE | $(BUILD)
+	@printf '%s\n' '$(IWL_FW)' > $@.tmp
+	@if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv -f $@.tmp $@; fi
 
 iso: $(BUILD)/aegis.iso
-$(BUILD)/aegis.iso: $(KERNEL_STRIPPED) $(LIMINE_BIN)
+$(BUILD)/aegis.iso: $(KERNEL_STRIPPED)
+$(BUILD)/cryptroot-test.iso: ISO_KERNEL = $(BUILD)/cryptroot-test.elf
+$(BUILD)/cryptroot-test.iso: ISO_DIR = $(BUILD)/cryptroot-isodir
+$(BUILD)/cryptroot-test.iso: $(BUILD)/cryptroot-test.elf
+$(BUILD)/aegis.iso $(BUILD)/cryptroot-test.iso: $(LIMINE_BIN) $(LIMINE_MEDIA) Makefile $(BUILD)/.iso-firmware $(IWL_FW)
 	@rm -rf $(ISO_DIR)
 	@mkdir -p $(ISO_DIR)/boot/limine $(ISO_DIR)/EFI/BOOT
-	cp $(KERNEL_STRIPPED) $(ISO_DIR)/boot/aegis.elf
+	cp $(ISO_KERNEL) $(ISO_DIR)/boot/aegis.elf
 	$(if $(IWL_FW),cp $(IWL_FW) $(ISO_DIR)/boot/iwlwifi.ucode,@true)
 	printf 'timeout: 0\n\n/Aegis kernel\n    protocol: limine\n    path: boot():/boot/aegis.elf\n$(if $(IWL_FW),    module_path: boot():/boot/iwlwifi.ucode\n,)    cmdline: boot=text\n' > $(ISO_DIR)/boot/limine/limine.conf
-	cp $(LIMINE_DIR)/limine-bios.sys $(LIMINE_DIR)/limine-bios-cd.bin $(LIMINE_DIR)/limine-uefi-cd.bin $(ISO_DIR)/boot/limine/
-	cp $(LIMINE_DIR)/BOOTX64.EFI $(LIMINE_DIR)/BOOTIA32.EFI $(ISO_DIR)/EFI/BOOT/
+	cp $(LIMINE_BOOT) $(ISO_DIR)/boot/limine/
+	cp $(LIMINE_EFI) $(ISO_DIR)/EFI/BOOT/
 	xorriso -as mkisofs -R -r -J \
 	    -b boot/limine/limine-bios-cd.bin \
 	    -no-emul-boot -boot-load-size 4 -boot-info-table \
@@ -546,43 +540,19 @@ $(BUILD)/aegis.iso: $(KERNEL_STRIPPED) $(LIMINE_BIN)
 	    $(ISO_DIR) -o $@
 	$(LIMINE_BIN) bios-install $@
 
-# ── Capability test: a freestanding test-init booted from a minimal rootfs ──
-# test/init.c is built with the kernel's own toolchain (no libc, raw syscalls),
-# packed as /bin/vigil into a tiny ext2 image, and booted as a Limine module.
-# It checks pid/write and — the point — that a POWER-gated syscall is DENIED to
-# baseline-cap init (no ambient authority). See tools/captest.sh.
-#
-# Freestanding user-space test programs: raw syscalls, no libc. They carry the
-# same ISA contract as the kernel — built for the baseline, never for the build
-# host. Without the -march pin a host gcc is free to emit BMI2/AVX here, and a
-# program that then runs on a CPU without it takes #UD: that is exactly how
-# "[KTEST] FAIL exec" presented on the newer CI runner, one layer above the
-# matching kernel bug.
-USER_CFLAGS = -ffreestanding -nostdlib -static -fno-pie -no-pie \
-              -fno-stack-protector -mno-red-zone -mno-mmx -mno-sse -mno-sse2 \
-              -march=x86-64 -mtune=generic -O2
+# Guest init exercises both sides of the capability boundary. It has the
+# explicit POWER bootstrap grant, while raw disk access must be denied.
+TEST_ARCH_FLAGS = -mno-red-zone -mno-mmx -mno-sse -mno-sse2 -march=x86-64 -mtune=generic
+include tools/test-rootfs.mk
 
-$(BUILD)/test-init: test/init.c
-	@mkdir -p $(BUILD)
-	$(CC) $(USER_CFLAGS) -e _start -o $@ $<
-
-$(BUILD)/test-exectgt: test/exectgt.c
-	@mkdir -p $(BUILD)
-	$(CC) $(USER_CFLAGS) -e _start -o $@ $<
-
-$(BUILD)/test-rootfs.img: $(BUILD)/test-init $(BUILD)/test-exectgt test/exectest.caps
-	dd if=/dev/zero of=$@ bs=512 count=8192 2>/dev/null      # 4 MiB
-	$(MKE2FS) -t ext2 -F -b 4096 -L aegis-test $@ >/dev/null 2>&1
-	printf 'mkdir /bin\nwrite $(BUILD)/test-init /bin/vigil\nwrite $(BUILD)/test-exectgt /bin/exectest\nmkdir /etc\nmkdir /etc/aegis\nmkdir /etc/aegis/caps.d\nwrite test/exectest.caps /etc/aegis/caps.d/exectest\n' | $(DEBUGFS) -w $@ >/dev/null 2>&1
-
-$(BUILD)/aegis-test.iso: $(KERNEL_STRIPPED) $(BUILD)/test-rootfs.img $(LIMINE_BIN)
+$(BUILD)/aegis-test.iso: $(KERNEL_STRIPPED) $(BUILD)/test-rootfs.img $(LIMINE_BIN) $(LIMINE_MEDIA) Makefile
 	@rm -rf $(BUILD)/test-isodir
 	@mkdir -p $(BUILD)/test-isodir/boot/limine $(BUILD)/test-isodir/EFI/BOOT
 	cp $(KERNEL_STRIPPED) $(BUILD)/test-isodir/boot/aegis.elf
 	cp $(BUILD)/test-rootfs.img $(BUILD)/test-isodir/boot/rootfs.img
 	printf 'timeout: 0\n\n/Aegis kernel test\n    protocol: limine\n    path: boot():/boot/aegis.elf\n    module_path: boot():/boot/rootfs.img\n    cmdline: boot=text\n' > $(BUILD)/test-isodir/boot/limine/limine.conf
-	cp $(LIMINE_DIR)/limine-bios.sys $(LIMINE_DIR)/limine-bios-cd.bin $(LIMINE_DIR)/limine-uefi-cd.bin $(BUILD)/test-isodir/boot/limine/
-	cp $(LIMINE_DIR)/BOOTX64.EFI $(LIMINE_DIR)/BOOTIA32.EFI $(BUILD)/test-isodir/EFI/BOOT/
+	cp $(LIMINE_BOOT) $(BUILD)/test-isodir/boot/limine/
+	cp $(LIMINE_EFI) $(BUILD)/test-isodir/EFI/BOOT/
 	xorriso -as mkisofs -R -r -J \
 	    -b boot/limine/limine-bios-cd.bin \
 	    -no-emul-boot -boot-load-size 4 -boot-info-table \
@@ -595,13 +565,13 @@ $(BUILD)/aegis-test.iso: $(KERNEL_STRIPPED) $(BUILD)/test-rootfs.img $(LIMINE_BI
 # Multiboot2-protocol smoke ISO: same kernel, booted via the mb2 header +
 # 32→64 entry in boot.asm. Keeps the microvm boot path (the code the Limine
 # protocol obsoletes) verified on every `make test`.
-$(BUILD)/aegis-mb2.iso: $(KERNEL_STRIPPED) $(LIMINE_BIN)
+$(BUILD)/aegis-mb2.iso: $(KERNEL_STRIPPED) $(LIMINE_BIN) $(LIMINE_MEDIA) Makefile
 	@rm -rf $(BUILD)/mb2-isodir
 	@mkdir -p $(BUILD)/mb2-isodir/boot/limine $(BUILD)/mb2-isodir/EFI/BOOT
 	cp $(KERNEL_STRIPPED) $(BUILD)/mb2-isodir/boot/aegis.elf
 	printf 'timeout: 0\n\n/Aegis kernel (multiboot2)\n    protocol: multiboot2\n    path: boot():/boot/aegis.elf\n    cmdline: boot=text\n' > $(BUILD)/mb2-isodir/boot/limine/limine.conf
-	cp $(LIMINE_DIR)/limine-bios.sys $(LIMINE_DIR)/limine-bios-cd.bin $(LIMINE_DIR)/limine-uefi-cd.bin $(BUILD)/mb2-isodir/boot/limine/
-	cp $(LIMINE_DIR)/BOOTX64.EFI $(LIMINE_DIR)/BOOTIA32.EFI $(BUILD)/mb2-isodir/EFI/BOOT/
+	cp $(LIMINE_BOOT) $(BUILD)/mb2-isodir/boot/limine/
+	cp $(LIMINE_EFI) $(BUILD)/mb2-isodir/EFI/BOOT/
 	xorriso -as mkisofs -R -r -J \
 	    -b boot/limine/limine-bios-cd.bin \
 	    -no-emul-boot -boot-load-size 4 -boot-info-table \
@@ -617,7 +587,7 @@ $(BUILD)/aegis-mb2.iso: $(KERNEL_STRIPPED) $(LIMINE_BIN)
 test: $(BUILD)/aegis-test.iso iso $(BUILD)/aegis-mb2.iso
 	bash tools/captest.sh $(BUILD)/aegis-test.iso
 	bash tools/ktest.sh $(BUILD)/aegis.iso
-	bash tools/ktest.sh $(BUILD)/aegis-mb2.iso
+	bash tools/ktest.sh $(BUILD)/aegis-mb2.iso Multiboot2
 
 $(BUILD)/wpa2-crypto-test: test/wpa2_crypto_test.c kernel/drivers/wpa2_crypto.c
 	@mkdir -p $(@D)
@@ -633,6 +603,17 @@ $(BUILD)/cryptroot-crypto-test: test/cryptroot_crypto_test.c kernel/fs/cryptroot
 .PHONY: test-cryptroot-crypto
 test-cryptroot-crypto: $(BUILD)/cryptroot-crypto-test
 	$<
+
+# Run the real sector path after CPU setup, without adding test hooks to
+# shipped kernels. Use the same objects as the first kernel link.
+$(BUILD)/cryptroot-test.elf: test/cryptroot_qemu.c $(KERNEL_ELF) Makefile
+	$(CC) $(CFLAGS) -c $< -o $(BUILD)/cryptroot-test.o
+	$(LD) $(LDFLAGS) -s --wrap=arch_sse_init --wrap=x86_aes256_block \
+	    -o $@ @$(OBJECT_LIST) $(BUILD)/cryptroot-test.o
+
+.PHONY: test-cryptroot-qemu
+test-cryptroot-qemu: $(BUILD)/cryptroot-test.iso
+	bash test/cryptroot_qemu.sh $<
 
 .PHONY: test-eventfd-poll
 test-eventfd-poll:

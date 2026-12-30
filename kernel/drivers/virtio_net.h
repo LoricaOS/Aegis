@@ -18,6 +18,11 @@
 
 /* ── Feature bits (§5.1.3) ───────────────────────────────────────────────── */
 #define VIRTIO_NET_F_MAC           (1u << 5)   /* device has a MAC address */
+#define VIRTIO_NET_F_STATUS        (1u << 16)  /* status register present */
+
+/* ── Device configuration (§5.1.4) ──────────────────────────────────────── */
+#define VIRTIO_NET_STATUS_OFF      6u          /* le16, after the MAC */
+#define VIRTIO_NET_S_LINK_UP       (1u << 0)
 
 /* ── virtio_net_hdr (§5.1.6, modern path) ─────────────────────────────────── */
 /* 12 bytes prepended to every TX frame; 12 bytes at the start of every RX

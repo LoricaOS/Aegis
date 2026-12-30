@@ -11,18 +11,13 @@ import re
 import subprocess
 import tempfile
 
+from c_source import kernel_function as body
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def text(path):
     return (ROOT / path).read_text()
-
-
-def body(path, name):
-    src = text(path)
-    match = re.search(r"(?m)^(?:static )?[\w *]+\s*" + name + r"\([^;]*?\)\n\{", src)
-    assert match, name
-    return src[match.start():src.index("\n}", match.end()) + 2] + "\n"
 
 
 def header(path):
@@ -114,7 +109,7 @@ int main(void) {
 run(permissions)
 
 sockets = base + r"""
-typedef struct { void (*close)(void *); } vfs_ops_t;
+typedef struct { void (*close)(void *); void (*dup)(void *); } vfs_ops_t;
 """
 vfs = text("kernel/fs/vfs.h")
 sockets += vfs[vfs.index("typedef struct {\n    const vfs_ops_t *ops;"):
@@ -122,21 +117,20 @@ sockets += vfs[vfs.index("typedef struct {\n    const vfs_ops_t *ops;"):
 sockets += "\n" + header("kernel/lib/refcount.h") + header("kernel/limits.h") + r"""
 #define PROC_MAX_FDS 32
 #define VFS_FD_CLOEXEC 0x10000
-typedef struct { int lock; vfs_file_t fds[PROC_MAX_FDS]; } fd_table_t;
-typedef struct { aegis_task_t task; uint64_t pml4_phys; fd_table_t *fd_table; } aegis_process_t;
+typedef struct { int lock; vfs_file_t fds[PROC_MAX_FDS]; uint8_t opening[PROC_MAX_FDS]; } fd_table_t;
+typedef struct { aegis_task_t task; uint64_t pml4_phys; fd_table_t *fd_table; int caps, pid, uid, gid; } aegis_process_t;
 typedef uint32_t ip4_addr_t;
 typedef struct { uint8_t b[16]; } ip6_addr_t;
 """
+src = text("kernel/syscall/sys_socket.c")
+sockets += src[src.index("#define SOCK_STREAM"):src.index("/* sockaddr_un layout")]
 sockets += header("kernel/net/socket.h") + header("kernel/net/unix_socket.h")
 sockets += r"""
 #define SYS_ERR(e) ((uint64_t)-(int64_t)(e))
-#define MSG_DONTWAIT 0x40
-#define MSG_CTRUNC 8
-#define SOL_SOCKET 1
 #define SCM_RIGHTS 1
-#define BLOCK_EINTR -1
+#define BLOCK_EINTR (-EINTR)
 #define SCOPED_FD_PIN(name) int name=0
-#define wait_event_interruptible(q,cond,rc) do { (void)(q); (void)(cond); (rc)=BLOCK_EINTR; } while(0)
+#define wait_event_interruptible(q,cond,rc) do { (void)(q); (rc)=(cond) ? 0 : BLOCK_EINTR; } while(0)
 #define wait_event_timeout(q,cond,deadline,rc) do { (void)(deadline); wait_event_interruptible(q,cond,rc); } while(0)
 static fd_table_t table;
 static aegis_process_t process = {.fd_table=&table};
@@ -169,7 +163,7 @@ static uint64_t copy_to_user(void *dst, const void *src, uint64_t n) {
     assert(left<=n); memcpy(dst,src,n-left); return left;
 }
 static uint32_t get_proc_unix_sock(uint64_t fd, int *pin) {
-    (void)fd; (void)pin; return is_unix ? 0 : UNIX_NONE;
+    (void)pin; return is_unix ? (uint32_t)fd : UNIX_NONE;
 }
 static uint64_t get_sock_from_pin(int *pin, sock_t **out, uint32_t *id) {
     (void)pin; *out=&sock; *id=0; return 0;
@@ -179,8 +173,9 @@ void sock_unref(uint32_t id) { (void)id; pins--; }
 void sock_wake(uint32_t id) { (void)id; assert(!held); }
 irqflags_t sock_lock_acquire(void) { return spin_lock_irqsave(&sock_lock); }
 void sock_lock_release(irqflags_t f) { spin_unlock_irqrestore(&sock_lock,f); }
-static uint64_t arch_get_ticks(void) { return 0; }
-static int tcp_conn_recv(uint32_t sid, uint32_t cid, void *dst, uint16_t len) {
+static uint64_t now;
+static uint64_t arch_get_ticks(void) { return now; }
+int tcp_conn_recv(uint32_t sid, uint32_t cid, void *dst, uint16_t len) {
     (void)sid; (void)cid;
     if (!len) return remaining ? remaining : -EAGAIN;
     int n=remaining<len ? remaining : len; memset(dst,'T',n); remaining-=n; read_calls++; return n;
@@ -195,8 +190,21 @@ int unix_sock_wait_recv(uint32_t id, int nb) {
     (void)id; (void)nb; return remaining || s_unix[0].passed_fd_count ? 1 : 0;
 }
 int unix_sock_connect(uint32_t id, const char *path) { (void)id; (void)path; connects++; return 0; }
-static int tcp_connect(uint32_t sid, ip4_addr_t ip, uint16_t port, uint32_t *out) {
-    (void)sid; (void)ip; (void)port; *out=1; connects++; return 0;
+static int connect_error;
+static sock_state_t early_reply;
+int tcp_connect(uint32_t sid, ip4_addr_t source, ip4_addr_t ip, uint16_t port, uint32_t *out) {
+    (void)sid; (void)ip; (void)port; assert(source==sock.local_ip);
+    assert(!held); /* ARP may block; RX may need the socket lock */
+    connects++;
+    if (connect_error) return connect_error;
+    *out=1;
+    if (early_reply) {
+        /* MSI-X can deliver the SYN-ACK or refusal before SYN TX returns.
+         * The woken poller must already be able to use this connection. */
+        assert(sock.state==SOCK_CONNECTING && sock.tcp_conn_id==1);
+        sock.state=early_reply;
+    }
+    return 0;
 }
 static uint16_t htons(uint16_t x) { return __builtin_bswap16(x); }
 static uint16_t ntohs(uint16_t x) { return htons(x); }
@@ -207,9 +215,10 @@ static void close_right(void *p) { (void)p; assert(!held); closes++; }
 static const vfs_ops_t right_ops={.close=close_right}, other_ops={0};
 unix_sock_t *unix_sock_get(uint32_t id) { return id==0 ? &s_unix[0] : NULL; }
 """
+sockets += body("kernel/fs/fd_table.h", "fd_slot_free_locked")
 sockets += body("kernel/net/unix_socket.c", "unix_close_staged")
+sockets += body("kernel/net/unix_socket.c", "unix_deliver_fds")
 sockets += body("kernel/net/unix_socket.c", "unix_sock_recv_fds")
-src = text("kernel/syscall/sys_socket.c")
 sockets += src[src.index("typedef struct {\n    uint16_t sun_family;"):
                src.index("} k_sockaddr_un_t;") + len("} k_sockaddr_un_t;")]
 sockets += src[src.index("typedef struct { void *iov_base;"):
@@ -221,12 +230,44 @@ for name in ("recv_flags_supported", "sys_connect", "udp_recv_finish", "sys_recv
     sockets += body("kernel/syscall/sys_socket.c", name)
 sockets_prefix = sockets
 sockets += r"""
+int unix_sock_recv_record(uint32_t id, void *buf, uint32_t len, int nb, unix_record_recv_t *out) {
+    (void)id; (void)buf; (void)len; (void)nb; (void)out;
+    assert(0 && "stream unexpectedly took the record path");
+    return -EINVAL;
+}
 static void reset(void) {
     memset(&sock,0,sizeof(sock)); memset(queue,0,sizeof(queue));
     memset(&table,0,sizeof(table)); memset(s_unix,0,sizeof(s_unix));
     sock.udp_rx=queue; sock.domain=AF_INET; sock.type=SOCK_TYPE_DGRAM; sock.nonblocking=1;
     bad_write=bad_read=fault_ptr=input_fault_ptr=UINT64_MAX; fault_left=0;
     is_unix=remaining=read_calls=pins=connects=closes=last_force_nb=0; copy_hook=NULL;
+    connect_error=0; early_reply=SOCK_FREE;
+}
+static void test_tcp_connect(void) {
+    k_sockaddr_in_t sa={.sin_family=AF_INET,.sin_port=htons(80),.sin_addr=1};
+    for (int nb=0;nb<=1;nb++) {
+        for (int refused=0;refused<=1;refused++) {
+            reset(); sock.type=SOCK_TYPE_STREAM; sock.nonblocking=nb;
+            sock.state=SOCK_CREATED; sock.tcp_conn_id=SOCK_NONE;
+            early_reply=refused ? SOCK_CLOSED : SOCK_CONNECTED;
+            uint64_t r=sys_connect(0,(uintptr_t)&sa,sizeof(sa));
+            assert(r==(nb ? SYS_ERR(EINPROGRESS) : refused ? SYS_ERR(ECONNREFUSED) : 0));
+            assert(sock.state==early_reply && sock.tcp_conn_id==1 && !held && !pins);
+        }
+    }
+    reset(); sock.type=SOCK_TYPE_STREAM; sock.state=SOCK_BOUND; sock.tcp_conn_id=SOCK_NONE;
+    connect_error=-ENOMEM;
+    assert(sys_connect(0,(uintptr_t)&sa,sizeof(sa))==SYS_ERR(ENOMEM));
+    assert(sock.state==SOCK_BOUND && sock.tcp_conn_id==SOCK_NONE);
+    assert(!sock.remote_ip && !sock.remote_port);
+    connect_error=0; /* retry; RX has not yet run */
+    assert(sys_connect(0,(uintptr_t)&sa,sizeof(sa))==SYS_ERR(EINPROGRESS));
+    assert(sock.state==SOCK_CONNECTING && sock.tcp_conn_id==1);
+    sa.sin_addr=2;
+    assert(sys_connect(0,(uintptr_t)&sa,sizeof(sa))==SYS_ERR(EALREADY));
+    sock.state=SOCK_CONNECTED;
+    assert(sys_connect(0,(uintptr_t)&sa,sizeof(sa))==SYS_ERR(EISCONN));
+    assert(sock.remote_ip==1 && connects==2 && !held && !pins);
 }
 static void packet(void) {
     sock.udp_rx_tail=1; queue[0].in_use=1; queue[0].len=4;
@@ -248,6 +289,7 @@ int main(void) {
     char buf[5000]={0}, control[128]={0};
     uint64_t b=(uintptr_t)buf, c=(uintptr_t)control;
     uint32_t alen; k_sockaddr_in_t addr;
+    test_tcp_connect();
     for (int domain=AF_INET; domain<=AF_INET6; domain+=AF_INET6-AF_INET) {
         reset(); sock.domain=domain;
         k_sockaddr_in6_t sa={.sin6_family=AF_INET6,.sin6_port=123};
@@ -371,6 +413,12 @@ int main(void) {
     int numbers[2]; memcpy(numbers,control+sizeof(k_cmsghdr_t),sizeof(numbers));
     assert(numbers[0]==0 && numbers[1]==1);
     reset(); is_unix=1; stage(2); msg.msg_controllen=sizeof(control);
+    table.opening[0]=1;
+    assert(sys_recvmsg(0,(uintptr_t)&msg,0)==0 && !closes);
+    memcpy(numbers,control+sizeof(k_cmsghdr_t),sizeof(numbers));
+    assert(numbers[0]==1 && numbers[1]==2 && !table.fds[0].ops && table.opening[0]);
+    table.opening[0]=0;
+    reset(); is_unix=1; stage(2); msg.msg_controllen=sizeof(control);
     for (int i=0;i<PROC_MAX_FDS;i++) table.fds[i].ops=&other_ops;
     assert(sys_recvmsg(0,(uintptr_t)&msg,0)==0 && closes==2 && msg.msg_controllen==0);
     assert(msg.msg_flags==MSG_CTRUNC);
@@ -410,10 +458,45 @@ void unix_sock_free(uint32_t id) {
     assert(!refcount_dec_and_test(&s_unix[id].refcount));
 }
 """
-for name in ("ring_used", "ring_free", "unix_read_ready", "unix_sock_read_impl",
+for name in ("ring_used", "ring_free", "record_space", "unix_vfs_poll",
+             "unix_read_ready", "unix_sock_read_impl", "unix_sock_recv_record",
              "unix_sock_read", "unix_sock_wait_recv", "unix_write_ready",
-             "unix_sock_write", "unix_reaches_locked", "unix_sock_stage_fds"):
+             "unix_reaches_locked", "unix_stage_locked", "unix_write_impl",
+             "unix_sock_write", "unix_sock_send_record", "unix_sock_peercred", "unix_sock_stage_fds"):
     real += body("kernel/net/unix_socket.c", name)
+real += header("kernel/net/netdev.h") + header("kernel/net/tcp.h")
+real += r"""
+#define user_ptr_readable user_ptr_valid
+#define ENOCAP EPERM
+enum { CAP_TABLE_SIZE=1, CAP_KIND_NET_ADMIN=2, CAP_RIGHTS_WRITE=4, CAP_KIND_IPC=5, CAP_RIGHTS_READ=1 };
+static int cap_check(int caps,int size,int kind,int rights) {
+    if (kind==CAP_KIND_IPC) { assert(size==1 && rights==CAP_RIGHTS_READ); return caps!=kind; }
+    assert(size==1 && kind==CAP_KIND_NET_ADMIN && rights==CAP_RIGHTS_WRITE);
+    return caps!=kind;
+}
+static int scm_fd_passable(const vfs_file_t *f) { return f->ops==&right_ops; }
+static int tx_room, packets;
+int tcp_conn_send(uint32_t sid,uint32_t cid,const void *buf,uint16_t len) {
+    (void)sid; (void)cid; assert(buf && pins==1);
+    int n=tx_room<len ? tx_room : len; tx_room-=n; return n;
+}
+int tcp_conn_send_ready(uint32_t sid,uint32_t cid) {
+    (void)sid; (void)cid; return tx_room>0;
+}
+static netdev_t nic={.index=1};
+netdev_t *netdev_get(const char *name) { return !strcmp(name,"eth0") ? &nic : NULL; }
+netdev_t *netdev_by_index(unsigned index) { return index==1 ? &nic : NULL; }
+int udp_bind_device(sock_t *s,uint8_t index) { s->bound_if=index; return 0; }
+#define ip_route(dst,src,out) (&nic)
+#define udp_ensure_local_port(s,id) ((s)->local_port=1234,0)
+#define udp_send(dev,src,port,dst,dport,buf,len) ((void)(dport),(void)(src),packets++,0)
+#define udp6_send(dev,port,dst,dport,buf,len) ((void)(dst),(void)(dport),packets++,0)
+"""
+real += header("kernel/mm/uaccess_user.h")
+real += body("kernel/net/socket.c", "sock_stream_send")
+for name in ("send_flags_supported", "sys_sendto", "sys_sendmsg"):
+    real += body("kernel/syscall/sys_socket.c", name)
+real += src[src.index("static int\nfixed_socket_option("):src.index("/* poll/ppoll, select/")]
 real += r"""
 static uint8_t rings[2][UNIX_BUF_SIZE];
 static void reset_real(void) {
@@ -423,7 +506,7 @@ static void reset_real(void) {
     sock.udp_rx=queue; sock.domain=AF_INET; sock.type=SOCK_TYPE_DGRAM; sock.nonblocking=1;
     bad_write=bad_read=fault_ptr=input_fault_ptr=UINT64_MAX; fault_left=0;
     is_unix=1; remaining=read_calls=pins=connects=closes=0;
-    waits=wakes=0; copy_hook=wait_hook=NULL;
+    waits=wakes=tx_room=packets=process.caps=0; now=0; copy_hook=wait_hook=NULL;
     for (int i=0;i<2;i++) {
         s_unix[i].in_use=1; s_unix[i].state=UNIX_CONNECTED; s_unix[i].peer_id=1-i;
         s_unix[i].ring=rings[i]; refcount_init(&s_unix[i].refcount,1);
@@ -439,7 +522,7 @@ static void stage_real(unsigned n) {
 static void produce_payload_and_rights(void) {
     /* Real publication order: sender writes bytes, then stages rights, both
      * while the receiver is parked at the scheduler boundary. */
-    assert(unix_sock_write(1,"DATA",4)==4);
+    assert(unix_sock_write(1,"DATA",4,0)==4);
     stage_real(2);
 }
 static void produce_rights_only(void) { stage_real(2); }
@@ -466,7 +549,159 @@ static void udp_packets(void) {
         memcpy(queue[i].data,"DATA",4);
     }
 }
+static void test_send_flags(void) {
+    char buf[1473]="DATA";
+    k_iovec_t iov={buf,4};
+    k_msghdr_t msg={.msg_iov=&iov,.msg_iovlen=1};
+    const uint64_t b=(uintptr_t)buf, m=(uintptr_t)&msg;
+    const uint64_t invalid[]={MSG_OOB,0x8000 /* MSG_MORE */,MSG_PEEK,1ULL<<40};
+    for (int kind=0;kind<3;kind++) {
+        reset_real(); is_unix=kind==0;
+        sock.type=kind==1 ? SOCK_TYPE_STREAM : SOCK_TYPE_DGRAM;
+        sock.state=SOCK_CONNECTED; tx_room=4;
+        for (unsigned i=0;i<sizeof(invalid)/sizeof(*invalid);i++) {
+            uint64_t flags=invalid[i]|MSG_DONTWAIT;
+            assert(sys_sendto(0,b,4,flags,0,0)==SYS_ERR(EOPNOTSUPP));
+            assert(sys_sendmsg(0,m,flags)==SYS_ERR(EOPNOTSUPP));
+        }
+        assert(!ring_used(&s_unix[0]) && !packets && tx_room==4 && !waits && !pins);
+        assert(sys_sendmsg(0,m,MSG_NOSIGNAL|MSG_DONTWAIT)==4);
+        assert(kind==0 ? ring_used(&s_unix[0])==4 : kind==1 ? !tx_room : packets==1);
+    }
+    reset_real();
+    s_unix[0].ring_head=UNIX_BUF_SIZE-3;
+    struct { k_cmsghdr_t cm; int fd; } control={{sizeof(k_cmsghdr_t)+4,SOL_SOCKET,SCM_RIGHTS},3};
+    table.fds[3].ops=&right_ops;
+    msg.msg_control=&control; msg.msg_controllen=sizeof(control);
+    assert(sys_sendmsg(0,m,MSG_OOB)==SYS_ERR(EOPNOTSUPP) && !s_unix[1].passed_fd_count);
+    assert(sys_sendmsg(0,m,MSG_DONTWAIT)==2 && !ring_free(&s_unix[0]));
+    assert(s_unix[1].passed_fd_count==1);
+    assert(sys_sendto(0,b,4,MSG_DONTWAIT,0,0)==SYS_ERR(EAGAIN));
+    assert(sys_sendmsg(0,m,MSG_DONTWAIT)==SYS_ERR(EAGAIN));
+    assert(s_unix[1].passed_fd_count==1 && !s_unix[0].nonblocking && !waits);
+    msg.msg_control=NULL; msg.msg_controllen=0;
+    assert(sys_sendto(0,b,4,0,0,0)==SYS_ERR(EINTR) && waits==1);
+    s_unix[0].nonblocking=1;
+    assert(sys_sendmsg(0,m,0)==SYS_ERR(EAGAIN) && waits==1);
+
+    reset_real(); is_unix=0; sock.type=SOCK_TYPE_STREAM; sock.state=SOCK_CONNECTED;
+    sock.nonblocking=0; tx_room=2;
+    assert(sys_sendto(0,b,4,MSG_DONTWAIT,0,0)==2 && !tx_room);
+    assert(sys_sendmsg(0,m,MSG_DONTWAIT)==SYS_ERR(EAGAIN));
+    assert(!sock.nonblocking && !waits && !pins);
+    assert(sys_sendto(0,b,4,0,0,0)==SYS_ERR(EINTR) && waits==1 && !pins);
+    sock.nonblocking=1;
+    assert(sys_sendmsg(0,m,0)==SYS_ERR(EAGAIN) && waits==1 && !pins);
+
+    reset_real(); is_unix=0; sock.state=SOCK_CONNECTED;
+    msg.msg_control=buf; msg.msg_controllen=16;
+    assert(sys_sendmsg(0,m,0)==SYS_ERR(EOPNOTSUPP) && !packets);
+    for (int ipv6=0;ipv6<2;ipv6++) {
+        sock.domain=ipv6 ? AF_INET6 : AF_INET;
+        uint64_t max=ipv6 ? 1452 : 1472;
+        assert(sys_sendto(0,b,max+1,0,0,0)==SYS_ERR(EMSGSIZE) && packets==ipv6);
+        assert(sys_sendto(0,b,max,MSG_NOSIGNAL,0,0)==max && packets==ipv6+1);
+    }
+}
+static uint64_t set_int(int level,int option,int value) {
+    return sys_setsockopt(0,level,option,(uintptr_t)&value,sizeof(value));
+}
+static int read_int(int level,int option) {
+    int val=-1; uint32_t n=sizeof(val);
+    assert(!sys_getsockopt(0,level,option,(uintptr_t)&val,(uintptr_t)&n));
+    assert(n==sizeof(val)); return val;
+}
+static void test_options(void) {
+    reset_real(); is_unix=0; sock.type=SOCK_TYPE_STREAM;
+    const int fixed[][3]={
+        {SOL_SOCKET,SO_REUSEADDR,1},{SOL_SOCKET,SO_KEEPALIVE,0},
+        {SOL_SOCKET,SO_SNDBUF,TCP_SBUF_SIZE},{SOL_SOCKET,SO_RCVBUF,TCP_RBUF_SIZE},
+        {IPPROTO_TCP,TCP_NODELAY,1}
+    };
+    for (unsigned i=0;i<sizeof(fixed)/sizeof(*fixed);i++) {
+        int level=fixed[i][0],opt=fixed[i][1],val=fixed[i][2];
+        assert(!set_int(level,opt,val));
+        assert(set_int(level,opt,!val)==SYS_ERR(EOPNOTSUPP));
+        assert(read_int(level,opt)==val);
+    }
+    assert(read_int(SOL_SOCKET,SO_TYPE)==SOCK_STREAM);
+    sock.state=SOCK_CONNECTING; assert(read_int(SOL_SOCKET,SO_ERROR)==EINPROGRESS);
+    sock.state=SOCK_CONNECTED; assert(!read_int(SOL_SOCKET,SO_ERROR));
+    sock.state=SOCK_CLOSED; assert(read_int(SOL_SOCKET,SO_ERROR)==ECONNREFUSED);
+    int out=42; uint32_t n=sizeof(out);
+    uint64_t v=(uintptr_t)&out, l=(uintptr_t)&n;
+    assert(sys_getsockopt(0,99,SO_TYPE,v,l)==SYS_ERR(ENOPROTOOPT));
+    assert(sys_getsockopt(0,SOL_SOCKET,99,v,l)==SYS_ERR(ENOPROTOOPT));
+    assert(set_int(99,SO_TYPE,1)==SYS_ERR(ENOPROTOOPT) && out==42 && n==4);
+    reset_real(); is_unix=0;
+    assert(set_int(IPPROTO_TCP,TCP_NODELAY,1)==SYS_ERR(ENOPROTOOPT));
+    assert(sys_getsockopt(0,IPPROTO_TCP,TCP_NODELAY,v,l)==SYS_ERR(ENOPROTOOPT));
+    assert(sys_getsockopt(0,SOL_SOCKET,SO_SNDBUF,v,l)==SYS_ERR(ENOPROTOOPT));
+    assert(read_int(SOL_SOCKET,SO_RCVBUF)==(UDP_RX_SLOTS-1)*UDP_RX_MAXBUF);
+    assert(set_int(SOL_SOCKET,SO_REUSEADDR,1)==SYS_ERR(EOPNOTSUPP));
+    assert(sys_setsockopt(0,SOL_SOCKET,SO_BINDTODEVICE,(uintptr_t)"eth0",5)==SYS_ERR(ENOCAP));
+    assert(!sock.bound_if); process.caps=CAP_KIND_NET_ADMIN;
+    assert(!sys_setsockopt(0,SOL_SOCKET,SO_BINDTODEVICE,(uintptr_t)"eth0",5) && sock.bound_if==1);
+    sock.state=SOCK_CONNECTED; sock.remote_ip=UINT32_MAX;
+    assert(sys_sendto(0,v,4,0,0,0)==SYS_ERR(EACCES) && !packets && !sock.local_port);
+    assert(!set_int(SOL_SOCKET,SO_BROADCAST,1) && read_int(SOL_SOCKET,SO_BROADCAST)==1);
+    assert(sys_sendto(0,v,4,0,0,0)==4 && packets==1);
+    assert(!set_int(SOL_SOCKET,SO_BROADCAST,0));
+    assert(sys_sendto(0,v,4,0,0,0)==SYS_ERR(EACCES) && packets==1);
+
+    k_sock_timeval_t tv={0,500000}, result={0};
+    uint64_t t=(uintptr_t)&tv, r=(uintptr_t)&result;
+    assert(!sys_setsockopt(0,SOL_SOCKET,SO_RCVTIMEO,t,sizeof(tv)) && sock.rcvtimeo_ticks==50);
+    assert(sys_setsockopt(0,SOL_SOCKET,SO_SNDTIMEO,t,sizeof(tv))==SYS_ERR(EOPNOTSUPP));
+    tv.usec=1000000;
+    assert(sys_setsockopt(0,SOL_SOCKET,SO_RCVTIMEO,t,sizeof(tv))==SYS_ERR(EINVAL));
+    assert(sys_setsockopt(0,SOL_SOCKET,SO_RCVTIMEO,t,4)==SYS_ERR(EINVAL));
+    tv.sec=INT64_MAX; tv.usec=0;
+    assert(sys_setsockopt(0,SOL_SOCKET,SO_RCVTIMEO,t,sizeof(tv))==SYS_ERR(ERANGE));
+    tv.sec=0; input_fault_ptr=t; fault_left=4;
+    assert(sys_setsockopt(0,SOL_SOCKET,SO_RCVTIMEO,t,sizeof(tv))==SYS_ERR(EFAULT));
+    assert(sock.rcvtimeo_ticks==50); input_fault_ptr=UINT64_MAX;
+    assert(!sys_setsockopt(0,SOL_SOCKET,SO_SNDTIMEO,t,sizeof(tv)));
+    tv.usec=1;
+    assert(!sys_setsockopt(0,SOL_SOCKET,SO_RCVTIMEO,t,sizeof(tv)) && sock.rcvtimeo_ticks==1);
+    n=sizeof(result);
+    assert(!sys_getsockopt(0,SOL_SOCKET,SO_RCVTIMEO,r,l) && n==16);
+    assert(!result.sec && result.usec==10000);
+    now=UINT32_MAX; sock.nonblocking=0;
+    assert(sys_recvfrom(0,v,4,0,0,0)==SYS_ERR(EINTR) && !pins);
+
+    reset_real(); s_unix[0].peer_pid=123; n=sizeof(out); result.usec=42;
+    assert(!sys_getsockopt(0,SOL_SOCKET,SO_PEERCRED,r,l));
+    assert(result.sec==123 && result.usec==42 && n==4);
+    bad_write=l; out=42;
+    assert(sys_getsockopt(0,SOL_SOCKET,SO_PEERCRED,v,l)==SYS_ERR(EFAULT) && out==42);
+}
+"""
+real += src[src.index("#define SOCK_FLAG_NONBLOCK"):src.index("/* Forward decl: implicit ephemeral")]
+real += r"""
+#define VFS_O_RDWR 2
+#define VFS_O_NONBLOCK 0x800
+#define SC_PROPAGATE(expr) do { int r=(expr); if (r<0) return (uint64_t)(int64_t)r; } while (0)
+#define kmemset memset
+static void waitq_init(waitq_t *q) { *q=0; }
+static unsigned pair_pages;
+static void *kva_alloc_pages(unsigned n) {
+    assert(!held && n==1 && pair_pages<2);
+    return rings[pair_pages++];
+}
+static void kva_free_pages(void *p, unsigned n) { (void)p; (void)n; assert(0); }
+"""
+for name in ("unix_sock_alloc", "unix_sock_pair", "unix_sock_open_pair_fds", "unix_vfs_record_io",
+             "unix_vfs_read", "unix_vfs_write"):
+    real += body("kernel/net/unix_socket.c", name)
+for name in ("detach_unix_fd", "sys_socketpair", "unix_pair_name", "sys_getsockname", "sys_getpeername"):
+    real += body("kernel/syscall/sys_socket.c", name)
+real += text("test/unix_seqpacket.h")
+real += r"""
 int main(void) {
+    test_seqpacket();
+    test_send_flags();
+    test_options();
     char buf[32]={0}, control[128]={0};
     k_iovec_t iov[2]={{buf,4},{buf+4,4}};
     k_msghdr_t msg={.msg_iov=iov,.msg_iovlen=1,.msg_control=control,
@@ -485,7 +720,7 @@ int main(void) {
     assert_rights(control);
 
     reset_real(); msg.msg_controllen=sizeof(control);
-    assert(unix_sock_write(1,"OLD!",4)==4); copy_hook=steal_readiness;
+    assert(unix_sock_write(1,"OLD!",4,0)==4); copy_hook=steal_readiness;
     assert(sys_recvmsg(0,(uintptr_t)&msg,0)==4 && waits==1);
     assert(!memcmp(buf,"DATA",4)); assert_rights(control);
 
@@ -509,7 +744,7 @@ int main(void) {
 
     /* Unsafe output aliases fail before dequeue, fd detach or any output. */
     for (int alias=0;alias<3;alias++) {
-        reset_real(); assert(unix_sock_write(1,"DATA",4)==4); stage_real(2);
+        reset_real(); assert(unix_sock_write(1,"DATA",4,0)==4); stage_real(2);
         msg=(k_msghdr_t){.msg_iov=iov,.msg_iovlen=1,.msg_control=control,
                          .msg_controllen=sizeof(control),.msg_flags=-1};
         iov[0]=(k_iovec_t){buf,4};
@@ -522,11 +757,11 @@ int main(void) {
     }
     /* Sequential payload aliases are legal; output may also overwrite the
      * snapshotted iovec array without changing the destination metadata. */
-    reset_real(); assert(unix_sock_write(1,"ABCDEFGH",8)==8);
+    reset_real(); assert(unix_sock_write(1,"ABCDEFGH",8,0)==8);
     iov[0]=(k_iovec_t){buf,4}; iov[1]=(k_iovec_t){buf+2,4};
     msg=(k_msghdr_t){.msg_iov=iov,.msg_iovlen=2};
     assert(sys_recvmsg(0,(uintptr_t)&msg,0)==8 && !memcmp(buf,"ABEFGH",6));
-    reset_real(); assert(unix_sock_write(1,"DATA",4)==4); stage_real(2);
+    reset_real(); assert(unix_sock_write(1,"DATA",4,0)==4); stage_real(2);
     union { k_iovec_t vec[4]; char bytes[64]; } alias_iov;
     alias_iov.vec[0]=(k_iovec_t){buf,4};
     msg=(k_msghdr_t){.msg_iov=alias_iov.vec,.msg_iovlen=1,
@@ -561,4 +796,4 @@ run(real)
 # Every direct copy in this owned syscall TU must consume its residual.
 for call in re.findall(r"(?m)^\s*copy_(?:to|from)_user\s*\([^;]*;", src):
     assert re.search(r"!=\s*0", call), call
-print("socket uaccess permission, residual, queue preflight and SCM_RIGHTS tests: PASS")
+print("socket uaccess, options, send flags, early TCP completion, queues, SOCK_SEQPACKET and SCM_RIGHTS: PASS")

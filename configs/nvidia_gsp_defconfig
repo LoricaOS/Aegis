@@ -1,0 +1,4 @@
+# Isolated QEMU development guest. Requires a secondary assigned RTX 5070.
+CONFIG_NVIDIA=y
+CONFIG_NVIDIA_FIRMWARE=y
+CONFIG_NVIDIA_GSP_TEST=y

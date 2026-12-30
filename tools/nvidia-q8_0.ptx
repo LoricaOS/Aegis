@@ -1,0 +1,122 @@
+// Q8_0 GEMV. A half warp reads a 34-byte GGML block, starting with
+// its FP16 scale and followed by 16 pairs of signed codes.
+.version 8.7
+.target sm_120
+.address_size 64
+
+.visible .entry aegis_q8_0(
+    .param .u64 lhs,
+    .param .u64 rhs,
+    .param .u64 dst,
+    .param .u32 m,
+    .param .u32 n,
+    .param .u32 k
+)
+.reqntid 128, 1, 1
+{
+    .reg .pred %outside, %more, %leader, %aligned;
+    .reg .u32 %thread, %cta, %row, %rows, %lane, %cols, %blocks, %bytes, %mask, %j;
+    .reg .s32 %pair, %high;
+    .reg .u64 %a, %w, %c, %ptr, %offset;
+    .reg .b16 %half;
+    .reg .f32 %d, %x0, %x1, %w0, %w1, %sum0, %sum1, %other;
+    mov.u32 %thread, %tid.x;
+    mov.u32 %cta, %ctaid.x;
+    shr.u32 %row, %thread, 4;
+    mad.lo.u32 %row, %cta, 8, %row;
+    ld.param.u32 %rows, [n];
+    // An odd final row has only the lower half of its warp.
+    setp.ge.u32 %outside, %row, %rows;
+    vote.sync.ballot.b32 %mask, !%outside, 0xffffffff;
+    @%outside ret;
+    and.b32 %lane, %thread, 15;
+    ld.param.u64 %a, [lhs];
+    ld.param.u64 %w, [rhs];
+    ld.param.u64 %c, [dst];
+    ld.param.u32 %cols, [k];
+    shr.u32 %blocks, %cols, 5;
+    mul.lo.u32 %bytes, %blocks, 34;
+    mad.wide.u32 %w, %row, %bytes, %w;
+    mad.wide.u32 %a, %lane, 8, %a;
+    mad.wide.u32 %c, %row, 4, %c;
+    mad.wide.u32 %ptr, %lane, 2, %w;
+    mov.f32 %sum0, 0f00000000;
+    mov.f32 %sum1, 0f00000000;
+    and.b64 %offset, %a, 7;
+    setp.eq.u64 %aligned, %offset, 0;
+    setp.ge.and.u32 %aligned, %blocks, 7, %aligned;
+    @!%aligned bra scalar;
+    // Unroll seven blocks to cover each 896-wide vocabulary row in
+    // four passes and reuse each activation pair across both rows.
+tile:
+    mov.u32 %j, 7;
+dot:
+    ld.global.b16 %half, [%w];
+    ld.global.s16 %pair, [%ptr+2];
+    ld.global.v2.f32 {%x0,%x1}, [%a];
+    cvt.f32.f16 %d, %half;
+    shr.s32 %high, %pair, 8;
+    cvt.rn.f32.s8 %w0, %pair;
+    cvt.rn.f32.s32 %w1, %high;
+    mul.rn.f32 %w0, %w0, %d;
+    mul.rn.f32 %w1, %w1, %d;
+    fma.rn.f32 %sum0, %w0, %x0, %sum0;
+    fma.rn.f32 %sum1, %w1, %x1, %sum1;
+    add.u64 %a, %a, 128;
+    add.u64 %w, %w, 34;
+    add.u64 %ptr, %ptr, 34;
+    sub.u32 %j, %j, 1;
+    setp.ne.u32 %more, %j, 0;
+    @%more bra dot;
+    sub.u32 %blocks, %blocks, 7;
+    setp.ge.u32 %more, %blocks, 7;
+    @%more bra tile;
+    setp.eq.u32 %more, %blocks, 0;
+    @%more bra reduce;
+
+scalar:
+    .pragma "nounroll";
+    // One to six remaining blocks or a four-byte-aligned input.
+    ld.global.b16 %half, [%w];
+    ld.global.s16 %pair, [%ptr+2];
+    ld.global.f32 %x0, [%a];
+    ld.global.f32 %x1, [%a+4];
+    cvt.f32.f16 %d, %half;
+    shr.s32 %high, %pair, 8;
+    cvt.rn.f32.s8 %w0, %pair;
+    cvt.rn.f32.s32 %w1, %high;
+    mul.rn.f32 %w0, %w0, %d;
+    mul.rn.f32 %w1, %w1, %d;
+    fma.rn.f32 %sum0, %w0, %x0, %sum0;
+    fma.rn.f32 %sum1, %w1, %x1, %sum1;
+    add.u64 %a, %a, 128;
+    add.u64 %w, %w, 34;
+    add.u64 %ptr, %ptr, 34;
+    sub.u32 %blocks, %blocks, 1;
+    setp.ne.u32 %more, %blocks, 0;
+    @%more bra scalar;
+
+reduce:
+    // Preserve the original reduction order. Lane j holds elements
+    // 2j and 2j+1. XORs 8,4,2,1 combine positions 16,8,4,2 apart.
+    shfl.sync.bfly.b32 %other, %sum0, 8, 31, %mask;
+    add.rn.f32 %sum0, %sum0, %other;
+    shfl.sync.bfly.b32 %other, %sum1, 8, 31, %mask;
+    add.rn.f32 %sum1, %sum1, %other;
+    shfl.sync.bfly.b32 %other, %sum0, 4, 31, %mask;
+    add.rn.f32 %sum0, %sum0, %other;
+    shfl.sync.bfly.b32 %other, %sum1, 4, 31, %mask;
+    add.rn.f32 %sum1, %sum1, %other;
+    shfl.sync.bfly.b32 %other, %sum0, 2, 31, %mask;
+    add.rn.f32 %sum0, %sum0, %other;
+    shfl.sync.bfly.b32 %other, %sum1, 2, 31, %mask;
+    add.rn.f32 %sum1, %sum1, %other;
+    shfl.sync.bfly.b32 %other, %sum0, 1, 31, %mask;
+    add.rn.f32 %sum0, %sum0, %other;
+    shfl.sync.bfly.b32 %other, %sum1, 1, 31, %mask;
+    add.rn.f32 %sum1, %sum1, %other;
+    add.rn.f32 %sum0, %sum0, %sum1;
+    setp.eq.u32 %leader, %lane, 0;
+    @%leader st.global.f32 [%c], %sum0;
+    ret;
+}

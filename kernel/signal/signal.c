@@ -4,25 +4,66 @@
 #include "printk.h"
 #include <stdint.h>
 
-/* Return 1 if the default disposition ignores the signal or stops the task. */
+/* Both return paths and interruptible waits must agree. In particular a
+ * terminal resize must not kill a foreground job or end its blocking read.
+ * A program that installs a SIGWINCH handler still receives the signal. */
 static int
-signal_handle_default(aegis_process_t *proc, int signum)
+signal_default_ignored(int signum)
 {
-    switch (signum) {
-    case SIGCHLD:
-    case SIGCONT:
-        return 1;
-    case SIGSTOP:
-    case SIGTSTP:
-    case SIGTTIN:
-    case SIGTTOU:
+    return signum == SIGCHLD || signum == SIGCONT || signum == SIGWINCH;
+}
+
+/* A fatal teardown must win over a pending stop or a stream of lower
+ * numbered signals, including while running a handler with a full mask. */
+static uint64_t
+signal_deliverable(const aegis_process_t *proc)
+{
+    uint64_t bits = __atomic_load_n(&proc->pending_signals, __ATOMIC_RELAXED);
+    if (bits & (1ULL << SIGKILL))
+        return 1ULL << SIGKILL;
+    return bits & ~proc->signal_mask;
+}
+
+/* waitpid needs the signal number as well as the conventional exit code. */
+static void
+signal_terminate(aegis_process_t *proc, int signum)
+{
+    printk("[SIGNAL] pid=%u %s killed by signal %d\n",
+           proc->pid, proc->exe_path, signum);
+    proc->term_signal = (uint32_t)signum;
+    proc->exit_status = 128 + (uint64_t)signum;
+    sched_exit();
+    __builtin_unreachable();
+}
+
+/* Job control must have the same semantics on every return to user mode.
+ * The caller has consumed the pending signal before we can yield. */
+static void
+signal_default_action(aegis_process_t *proc, int signum)
+{
+    if (signal_default_ignored(signum))
+        return;
+    if (signum == SIGTSTP || signum == SIGSTOP ||
+        signum == SIGTTIN || signum == SIGTTOU) {
         proc->stop_signum = (uint32_t)signum;
-        /* Publish the stop and notify the parent together under sched_lock. */
-        sched_stop(&proc->task);  /* returns when the task is resumed */
-        return 1;
-    default:
-        return 0;
+        /* sched_stop publishes the stop and notifies waiters under sched_lock. */
+        sched_stop(&proc->task);
+        if (signal_fatal_pending())
+            signal_terminate(proc, SIGKILL);
+        return;
     }
+    signal_terminate(proc, signum);
+}
+
+/* The task buffer can be stale until a switch and will be reused whenever
+ * a handler yields. Snapshot the live registers into the signal frame. */
+static void
+signal_save_fp(rt_sigframe_t *sf, aegis_task_t *task)
+{
+    _Static_assert(sizeof(sf->fp_state) <= sizeof(task->fpu_state),
+                   "signal FP state must fit the task save area");
+    fpu_state_save_live(task);
+    __builtin_memcpy(sf->fp_state, task->fpu_state, sizeof(sf->fp_state));
 }
 
 #ifdef __aarch64__
@@ -42,7 +83,7 @@ signal_deliver(cpu_state_t *s)
     if (!task || !task->is_user) return;
 
     aegis_process_t *proc = (aegis_process_t *)task;
-    uint64_t deliverable = proc->pending_signals & ~proc->signal_mask;
+    uint64_t deliverable = signal_deliverable(proc);
     if (!deliverable) return;
 
     /* Find lowest pending signal */
@@ -60,14 +101,10 @@ signal_deliver(cpu_state_t *s)
         return;
     }
 
-    /* SIG_DFL — terminate for most signals */
     if (sa->sa_handler == SIG_DFL) {
         (void)__atomic_and_fetch(&proc->pending_signals, ~(1ULL << signum), __ATOMIC_RELAXED);
-        if (signal_handle_default(proc, signum)) return;
-        proc->term_signal = (uint32_t)signum;
-        proc->exit_status = 128 + signum;
-        sched_exit();
-        __builtin_unreachable();
+        signal_default_action(proc, signum);
+        return;
     }
 
     /* Build signal frame on user stack — or the alternate signal stack if the
@@ -81,13 +118,9 @@ signal_deliver(cpu_state_t *s)
     }
     uint64_t new_sp = (user_sp - sizeof(rt_sigframe_t)) & ~0xFUL; /* 16-byte align */
 
-    /* Validate new_sp */
-    if (new_sp >= user_sp || new_sp > USER_ADDR_MAX || new_sp < 0x1000) {
-        proc->term_signal = (uint32_t)signum;
-        proc->exit_status = 128 + signum;
-        sched_exit();
-        __builtin_unreachable();
-    }
+    if (new_sp >= user_sp || new_sp < 0x1000 ||
+        !user_ptr_writable(new_sp, sizeof(rt_sigframe_t)))
+        signal_terminate(proc, signum);
 
     rt_sigframe_t sf;
     /* Zero the frame */
@@ -111,7 +144,9 @@ signal_deliver(cpu_state_t *s)
     sf.uc_sigmask = proc->signal_mask;
 
     /* Copy frame to user stack */
-    copy_to_user((void *)(uintptr_t)new_sp, &sf, sizeof(sf));
+    signal_save_fp(&sf, task);
+    if (copy_to_user((void *)(uintptr_t)new_sp, &sf, sizeof(sf)))
+        signal_terminate(proc, signum);
 
     /* Redirect execution to signal handler */
     s->elr    = (uint64_t)sa->sa_handler;
@@ -132,93 +167,6 @@ signal_deliver(cpu_state_t *s)
     (void)__atomic_and_fetch(&proc->pending_signals, ~(1ULL << signum), __ATOMIC_RELAXED);
 }
 
-int
-signal_deliver_sysret(syscall_frame_t *frame, uint64_t *saved_rdi_ptr)
-{
-    /* On ARM64, we only use the iretq-equivalent (ERET) path.
-     * The sysret path is x86-specific. Check for pending signals
-     * and deliver via the frame if needed. */
-    (void)saved_rdi_ptr;
-
-    aegis_task_t *task = sched_current();
-    if (!task || !task->is_user) return 0;
-
-    aegis_process_t *proc = (aegis_process_t *)task;
-    uint64_t deliverable = proc->pending_signals & ~proc->signal_mask;
-    if (!deliverable) return 0;
-
-    /* Find lowest pending signal */
-    int signum;
-    for (signum = 1; signum < 32; signum++) {
-        if (deliverable & (1ULL << signum)) break;
-    }
-    if (signum >= 32) return 0;
-
-    k_sigaction_t *sa = &proc->sigactions[signum];
-
-    if (sa->sa_handler == SIG_IGN) {
-        (void)__atomic_and_fetch(&proc->pending_signals, ~(1ULL << signum), __ATOMIC_RELAXED);
-        return 0;
-    }
-    if (sa->sa_handler == SIG_DFL) {
-        (void)__atomic_and_fetch(&proc->pending_signals, ~(1ULL << signum), __ATOMIC_RELAXED);
-        if (signal_handle_default(proc, signum)) return 0;
-        proc->term_signal = (uint32_t)signum;
-        proc->exit_status = 128 + signum;
-        sched_exit();
-        __builtin_unreachable();
-    }
-
-    /* Build frame on user stack — or the alternate signal stack if the handler
-     * is SA_ONSTACK, one is installed, and we are not already on it. */
-    uint64_t user_sp = frame->user_sp;
-    if ((sa->sa_flags & SA_ONSTACK) && proc->altstack_size != 0) {
-        uint64_t lo = proc->altstack_sp, hi = proc->altstack_sp + proc->altstack_size;
-        if (!(user_sp > lo && user_sp <= hi))
-            user_sp = hi;                       /* top of the alt stack (grows down) */
-    }
-    uint64_t new_sp = (user_sp - sizeof(rt_sigframe_t)) & ~0xFUL;
-
-    if (new_sp >= user_sp || new_sp > USER_ADDR_MAX || new_sp < 0x1000) {
-        proc->term_signal = (uint32_t)signum;
-        proc->exit_status = 128 + signum;
-        sched_exit();
-        __builtin_unreachable();
-    }
-
-    rt_sigframe_t sf;
-    {
-        uint8_t *p = (uint8_t *)&sf;
-        uint64_t i;
-        for (i = 0; i < sizeof(sf); i++) p[i] = 0;
-    }
-
-    /* Save registers from syscall frame */
-    {
-        int i;
-        for (i = 0; i < 31; i++)
-            sf.gregs[i] = (int64_t)frame->regs[i];
-        sf.gregs[REG_SP]     = (int64_t)frame->user_sp;
-        sf.gregs[REG_PC]     = (int64_t)frame->elr;
-        sf.gregs[REG_PSTATE] = (int64_t)frame->spsr;
-    }
-
-    sf.pretcode   = (uint64_t)sa->sa_restorer;
-    sf.uc_sigmask = proc->signal_mask;
-
-    copy_to_user((void *)(uintptr_t)new_sp, &sf, sizeof(sf));
-
-    FRAME_IP(frame) = (uint64_t)sa->sa_handler;
-    FRAME_SP(frame) = new_sp;
-    frame->regs[0]  = (uint64_t)signum;
-
-    proc->signal_mask |= sa->sa_mask | (1ULL << signum);
-    proc->signal_mask &= ~((1ULL << SIGKILL) | (1ULL << SIGSTOP));
-    (void)__atomic_and_fetch(&proc->pending_signals, ~(1ULL << signum), __ATOMIC_RELAXED);
-
-    return 1;
-}
-
 #else /* x86-64 */
 #include "arch.h"
 #include "uaccess.h"
@@ -227,23 +175,35 @@ signal_deliver_sysret(syscall_frame_t *frame, uint64_t *saved_rdi_ptr)
 #include "syscall.h"
 #include "vmm.h"
 
-/* signal_terminate — record the cause of death, then exit.
- * term_signal lets sys_waitpid encode WIFSIGNALED (wstatus = signum) so
- * parents see signal deaths as such instead of exit(0); exit_status keeps
- * the 128+signum convention for raw readers (matches the ARM64 path). */
-static void
-signal_terminate(aegis_process_t *proc, int signum)
+/* The interrupted function may have spilled live operands in the 128-byte
+ * SysV red zone below RSP. Keep the entire frame below it, including the
+ * FP snapshot at the top. A fresh alternate stack has no live red zone. */
+static uint64_t
+signal_frame_rsp(const aegis_process_t *proc, const k_sigaction_t *sa, uint64_t rsp,
+                 uint64_t bytes)
 {
-    /* Log the death — a fatal default-action signal used to kill a process
-     * with zero trace, which made "the desktop silently vanished" class bugs
-     * (e.g. a compositor SIGPIPE) undiagnosable in the field. One line, only
-     * on abnormal termination, mirroring Linux's segfault report. */
-    printk("[SIGNAL] pid=%u %s killed by signal %d\n",
-           proc->pid, proc->exe_path, signum);
-    proc->term_signal = (uint32_t)signum;
-    proc->exit_status = 128 + (uint64_t)signum;
-    sched_exit();
-    __builtin_unreachable();
+    uint64_t top = rsp - 128, floor = 0;
+    if (proc->altstack_size) {
+        uint64_t lo = proc->altstack_sp, hi = lo + proc->altstack_size;
+        if (rsp > lo && rsp <= hi) {
+            floor = lo;
+        } else if (sa->sa_flags & SA_ONSTACK) {
+            floor = lo;
+            top = hi;
+        }
+    }
+    uint64_t addr = ((top - bytes) & ~15ULL) - 8;
+    return addr < floor ? 0 : addr;
+}
+
+static int
+signal_write_frame(uint64_t rsp, const rt_sigframe_t *sf, const aegis_task_t *task)
+{
+    if (copy_to_user((void *)rsp, sf, sizeof(*sf)))
+        return -1;
+    uint64_t tail = x86_signal_tail(sf);
+    return tail && copy_to_user((void *)(rsp + sizeof(*sf)),
+                                task->fpu_state + XSTATE_AVX_BYTES, tail);
 }
 
 /*
@@ -264,7 +224,7 @@ signal_deliver(cpu_state_t *s)
     if (!task || !task->is_user) return;
     aegis_process_t *proc = (aegis_process_t *)task;
 
-    uint64_t deliverable = proc->pending_signals & ~proc->signal_mask;
+    uint64_t deliverable = signal_deliverable(proc);
     if (!deliverable) return;
 
     int signum = (int)__builtin_ctzll(deliverable);
@@ -273,8 +233,8 @@ signal_deliver(cpu_state_t *s)
     k_sigaction_t *sa = &proc->sigactions[signum];
 
     if (sa->sa_handler == SIG_DFL) {
-        if (signal_handle_default(proc, signum)) return;
-        signal_terminate(proc, signum);  /* all other SIG_DFL signals */
+        signal_default_action(proc, signum);
+        return;
     }
 
     if (sa->sa_handler == SIG_IGN) return;
@@ -288,17 +248,6 @@ signal_deliver(cpu_state_t *s)
     if (sa->sa_restorer && !user_ptr_valid((uint64_t)sa->sa_restorer, 1)) {
         signal_terminate(proc, signum);  /* bad restorer address */
     }
-
-    /* User handler: build rt_sigframe_t on user stack, redirect iretq to handler.
-     * SA_ONSTACK: use the alternate signal stack if installed and we are not
-     * already on it (so nested SA_ONSTACK handlers stack correctly). */
-    uint64_t user_rsp = s->rsp;  /* user RSP from the iretq frame */
-    if ((sa->sa_flags & SA_ONSTACK) && proc->altstack_size != 0) {
-        uint64_t lo = proc->altstack_sp, hi = proc->altstack_sp + proc->altstack_size;
-        if (!(user_rsp > lo && user_rsp <= hi))
-            user_rsp = hi;                      /* top of the alt stack (grows down) */
-    }
-    uint64_t new_rsp  = ((user_rsp - sizeof(rt_sigframe_t)) & ~15ULL) - 8;
 
     rt_sigframe_t sf;
     __builtin_memset(&sf, 0, sizeof(sf));
@@ -327,7 +276,10 @@ signal_deliver(cpu_state_t *s)
 
     /* Validate the destination before writing — terminate if the frame
      * address is not in user space (signal stack overflow or bad RSP). */
-    if (!user_ptr_valid(new_rsp, sizeof(sf))) {
+    signal_save_fp(&sf, task);
+    uint64_t bytes = sizeof(sf) + x86_signal_tail(&sf);
+    uint64_t new_rsp = signal_frame_rsp(proc, sa, s->rsp, bytes);
+    if (!new_rsp || !user_ptr_writable(new_rsp, bytes)) {
         signal_terminate(proc, signum);  /* bad sigframe address */
     }
 
@@ -339,8 +291,10 @@ signal_deliver(cpu_state_t *s)
      * kva-mapped objects.  isr_post_dispatch will restore the saved CR3
      * from the stack slot after this function returns. */
     vmm_switch_to(proc->pml4_phys);
-    copy_to_user((void *)new_rsp, &sf, sizeof(sf));
+    int uncopied = signal_write_frame(new_rsp, &sf, task);
     vmm_switch_to(vmm_get_master_pml4());
+    if (uncopied)
+        signal_terminate(proc, signum);
 
     /* Redirect iretq to handler */
     s->rip    = (uint64_t)sa->sa_handler;
@@ -360,7 +314,7 @@ signal_deliver(cpu_state_t *s)
  *                 so that `pop rdi` in syscall_entry.asm loads the signal number
  *                 as the first argument to the handler.
  *
- * Returns 0 if there is no signal or a nonfatal default action.
+ * Returns 0 if no signal or SIG_DFL action (sched_exit never returns for SIG_DFL).
  * Returns 1 if a user handler was installed (caller sets rax=0, does sysret).
  *
  * syscall_frame_t includes callee-saved registers (rbx, rbp, r12-r15)
@@ -379,7 +333,7 @@ signal_deliver_sysret(syscall_frame_t *frame, uint64_t *saved_rdi_ptr)
     if (!task || !task->is_user) return 0;
     aegis_process_t *proc = (aegis_process_t *)task;
 
-    uint64_t deliverable = proc->pending_signals & ~proc->signal_mask;
+    uint64_t deliverable = signal_deliverable(proc);
     if (!deliverable) return 0;
 
     int signum = (int)__builtin_ctzll(deliverable);
@@ -388,8 +342,8 @@ signal_deliver_sysret(syscall_frame_t *frame, uint64_t *saved_rdi_ptr)
     k_sigaction_t *sa = &proc->sigactions[signum];
 
     if (sa->sa_handler == SIG_DFL) {
-        if (signal_handle_default(proc, signum)) return 0;
-        signal_terminate(proc, signum);  /* never returns */
+        signal_default_action(proc, signum);
+        return 0;
     }
 
     if (sa->sa_handler == SIG_IGN) return 0;
@@ -403,16 +357,6 @@ signal_deliver_sysret(syscall_frame_t *frame, uint64_t *saved_rdi_ptr)
     if (sa->sa_restorer && !user_ptr_valid((uint64_t)sa->sa_restorer, 1)) {
         signal_terminate(proc, signum);  /* bad restorer address */
     }
-
-    /* User handler: build rt_sigframe_t on user stack (or the alternate signal
-     * stack if the handler is SA_ONSTACK and one is installed). */
-    uint64_t user_rsp = frame->user_rsp;
-    if ((sa->sa_flags & SA_ONSTACK) && proc->altstack_size != 0) {
-        uint64_t lo = proc->altstack_sp, hi = proc->altstack_sp + proc->altstack_size;
-        if (!(user_rsp > lo && user_rsp <= hi))
-            user_rsp = hi;                      /* top of the alt stack (grows down) */
-    }
-    uint64_t new_rsp  = ((user_rsp - sizeof(rt_sigframe_t)) & ~15ULL) - 8;
 
     rt_sigframe_t sf;
     __builtin_memset(&sf, 0, sizeof(sf));
@@ -444,11 +388,15 @@ signal_deliver_sysret(syscall_frame_t *frame, uint64_t *saved_rdi_ptr)
     sf.gregs[REG_RSP]    = (int64_t)frame->user_rsp;
     sf.uc_sigmask        = proc->signal_mask;
 
-    if (!user_ptr_valid(new_rsp, sizeof(sf))) {
+    signal_save_fp(&sf, task);
+    uint64_t bytes = sizeof(sf) + x86_signal_tail(&sf);
+    uint64_t new_rsp = signal_frame_rsp(proc, sa, frame->user_rsp, bytes);
+    if (!new_rsp || !user_ptr_writable(new_rsp, bytes)) {
         signal_terminate(proc, signum);  /* bad sigframe address */
     }
 
-    copy_to_user((void *)new_rsp, &sf, sizeof(sf));
+    if (signal_write_frame(new_rsp, &sf, task))
+        signal_terminate(proc, signum);
 
     /* Patch sysret frame: return to handler instead of original RIP */
     frame->rip      = (uint64_t)sa->sa_handler;
@@ -473,57 +421,24 @@ extern spinlock_t sched_lock;
 void
 signal_send_pid(uint32_t pid, int signum)
 {
-    if (pid == 0 || signum <= 0 || signum >= 64) return;
-
-    aegis_task_t *cur = sched_current();
-    if (!cur) return;
-
-    /* Walk under sched_lock.  The wake must use the _locked variant —
-     * calling sched_wake here would re-acquire the non-recursive
-     * sched_lock and self-deadlock.  Callers must NOT hold sched_lock
-     * (sched_exit uses signal_send_pid_locked instead). */
     irqflags_t fl = spin_lock_irqsave(&sched_lock);
-    aegis_task_t *t = cur;
-    do {
-        if (t->is_user) {
-            aegis_process_t *p = (aegis_process_t *)t;
-            if (p->pid == pid) {
-                /* SMP: RMW-atomic OR so a set on another CPU isn't lost. */
-                (void)__atomic_or_fetch(&p->pending_signals, (1ULL << (uint32_t)signum), __ATOMIC_RELAXED);
-                /* Mark a wake even if the target is RUNNING and not (yet) in a
-                 * blocking primitive. sys_rt_sigsuspend (and pause()) does
-                 * `mask = new; if (!pending_unmasked) sched_block();` — a signal
-                 * delivered from an ISR (e.g. Ctrl-C) in the window between that
-                 * check and sched_block() finds the task RUNNING, so the wake
-                 * below is skipped and wake_pending stays 0 → the task blocks
-                 * with the signal pending and no waker → missed/dropped signal.
-                 * Setting wake_pending makes the upcoming sched_block() return
-                 * immediately so the caller re-checks. Safe per the M4 contract:
-                 * every sched_block caller loops, so a spurious wake_pending on a
-                 * task that does not imminently block just costs one extra loop
-                 * iteration at its next block. */
-                t->wake_pending = 1;
-                /* A BLOCKED task wakes on any signal (its interruptible wait
-                 * loop re-checks via signal_check_pending). A STOPPED task —
-                 * stopped by kill(pid,SIGSTOP)/SIGTSTP, out of the run queue —
-                 * must be resumed ONLY by SIGCONT, or forced to die by SIGKILL.
-                 * Both were previously broken: signal_send_pid only woke
-                 * BLOCKED, so kill(pid,SIGCONT) and kill(pid,SIGKILL) to a
-                 * stopped process were no-ops (it stayed stopped forever). Other
-                 * signals must NOT continue a stopped process (POSIX) — they
-                 * stay pending until it is continued, so they do not wake it
-                 * here (a blanket STOPPED-wake would let an incoming SIGCHLD/etc.
-                 * prematurely resume a stopped job). */
-                if (t->state == TASK_BLOCKED ||
-                    (t->state == TASK_STOPPED &&
-                     (signum == SIGCONT || signum == SIGKILL)))
-                    sched_wake_locked(t);
-                break;
-            }
-        }
-        t = t->next;
-    } while (t != cur);
+    signal_send_pid_locked(pid, signum);
     spin_unlock_irqrestore(&sched_lock, fl);
+}
+
+void
+signal_enqueue_locked(struct aegis_task_t *task, int signum)
+{
+    aegis_process_t *p = (aegis_process_t *)task;
+    if (!task->is_user || task->state == TASK_ZOMBIE || signum <= 0 || signum >= 64)
+        return;
+    (void)__atomic_or_fetch(&p->pending_signals, 1ULL << signum, __ATOMIC_RELAXED);
+    /* Even a running task may be between testing a wait condition and
+     * sched_block(). Record that wake. Only CONT/KILL resume stopped jobs. */
+    task->wake_pending = 1;
+    if (task->state == TASK_BLOCKED ||
+        (task->state == TASK_STOPPED && (signum == SIGCONT || signum == SIGKILL)))
+        sched_wake_locked(task);
 }
 
 void
@@ -542,17 +457,7 @@ signal_send_pid_locked(uint32_t pid, int signum)
         if (t->is_user) {
             aegis_process_t *p = (aegis_process_t *)t;
             if (p->pid == pid) {
-                /* SMP: RMW-atomic OR so a set on another CPU isn't lost. */
-                (void)__atomic_or_fetch(&p->pending_signals, (1ULL << (uint32_t)signum), __ATOMIC_RELAXED);
-                /* wake_pending closes the sigsuspend check→block window — see
-                 * signal_send_pid for the full rationale. */
-                t->wake_pending = 1;
-                /* Wake BLOCKED on any signal; wake STOPPED only for SIGCONT/
-                 * SIGKILL — see signal_send_pid for the full rationale. */
-                if (t->state == TASK_BLOCKED ||
-                    (t->state == TASK_STOPPED &&
-                     (signum == SIGCONT || signum == SIGKILL)))
-                    sched_wake_locked(t);
+                signal_enqueue_locked(t, signum);
                 return;
             }
         }
@@ -580,21 +485,8 @@ signal_send_pgrp(uint32_t pgid, int signum)
     do {
         if (t->is_user) {
             aegis_process_t *p = (aegis_process_t *)t;
-            if (p->pgid == pgid && p->pid != 1) {
-                /* SMP: RMW-atomic OR so a set on another CPU isn't lost. */
-                (void)__atomic_or_fetch(&p->pending_signals, (1ULL << (uint32_t)signum), __ATOMIC_RELAXED);
-                /* wake_pending closes the sigsuspend check→block window — see
-                 * signal_send_pid for the full rationale. */
-                t->wake_pending = 1;
-                /* BLOCKED wakes on any signal; STOPPED only for SIGCONT/SIGKILL
-                 * (a stopped job must not be continued by an unrelated signal —
-                 * POSIX).  Ctrl-Z/Ctrl-C target a RUNNING foreground group, and
-                 * `fg` sends SIGCONT, so normal job control is unaffected. */
-                if (t->state == TASK_BLOCKED ||
-                    (t->state == TASK_STOPPED &&
-                     (signum == SIGCONT || signum == SIGKILL)))
-                    sched_wake_locked(t);
-            }
+            if (p->pgid == pgid && p->pid != 1)
+                signal_enqueue_locked(t, signum);
         }
         t = t->next;
     } while (t != cur);
@@ -612,20 +504,20 @@ signal_check_pending(void)
     /* A blocking syscall must only be interrupted by a signal that will
      * actually be ACTED ON — i.e. one that runs a handler or terminates
      * the process.  A signal whose disposition is SIG_IGN, or a
-     * default-ignored signal (SIGCHLD/SIGCONT under SIG_DFL), must be
+     * default-ignored signal under SIG_DFL, must be
      * invisible to the blocked task: it stays pending and the read
      * resumes.  Counting ignored signals here returned EINTR/EOF
      * spuriously — e.g. a background child exiting sent SIGCHLD (SIG_IGN
      * in the shell), which kicked the shell's readline out with EOF and
      * killed the session. */
-    uint64_t pending = proc->pending_signals & ~proc->signal_mask;
+    uint64_t pending = signal_deliverable(proc);
     while (pending) {
         int signum = (int)__builtin_ctzll(pending);
         pending &= ~(1ULL << (uint32_t)signum);
         void (*h)(int) = proc->sigactions[signum].sa_handler;
         if (h == SIG_IGN)
             continue;
-        if (h == SIG_DFL && (signum == SIGCHLD || signum == SIGCONT))
+        if (h == SIG_DFL && signal_default_ignored(signum))
             continue;   /* default action is "ignore" — no interrupt */
         return 1;       /* this one will be delivered */
     }

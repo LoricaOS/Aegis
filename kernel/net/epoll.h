@@ -6,6 +6,7 @@
 #include "vfs.h"
 #include "proc.h"
 #include "../lib/refcount.h"
+#include <stddef.h>
 #include <stdint.h>
 
 /* Audit availability chain: 8 global instances with no per-process accounting
@@ -40,13 +41,24 @@
 #define EPOLL_CTL_DEL 2
 #define EPOLL_CTL_MOD 3
 
+/* Linux packs epoll_event on x86-64. AArch64 aligns the 64-bit user
+ * cookie naturally. Name the gap so output always initialises those bytes. */
+#ifdef __aarch64__
+typedef struct {
+    uint32_t events;
+    uint32_t reserved;
+    uint64_t data;
+} k_epoll_event_t;
+_Static_assert(sizeof(k_epoll_event_t) == 16 && offsetof(k_epoll_event_t, data) == 8,
+               "AArch64 epoll_event ABI");
+#else
 typedef struct __attribute__((packed)) {
     uint32_t events;
-    uint64_t data;   /* user data (epoll_data_t union — we treat as uint64_t) */
+    uint64_t data;
 } k_epoll_event_t;
-
-_Static_assert(sizeof(k_epoll_event_t) == 12,
-    "k_epoll_event_t must be 12 bytes (packed, matching Linux ABI)");
+_Static_assert(sizeof(k_epoll_event_t) == 12 && offsetof(k_epoll_event_t, data) == 4,
+               "x86-64 epoll_event ABI");
+#endif
 
 typedef struct {
     uint32_t fd;
@@ -86,12 +98,12 @@ int epoll_ctl_impl(uint32_t epoll_id, int op, int fd, k_epoll_event_t *ev);
 /* epoll_notify: called from TCP/UDP when data or connection event occurs. */
 void epoll_notify(uint32_t sock_id, uint32_t events);
 
-/* epoll_wait_impl: wait for events. timeout_ticks: 0=non-blocking, UINT32_MAX=infinite. */
+/* Same timeout as poll: zero is nonblocking, UINT64_MAX waits indefinitely. */
 int epoll_wait_impl(uint32_t epoll_id, uint64_t events_uptr,
-                    int maxevents, uint32_t timeout_ticks);
+                    int maxevents, uint64_t timeout_ms);
 
-/* epoll_open_fd: create an fd for this epoll instance in proc->fd_table->fds[]. */
-int epoll_open_fd(uint32_t epoll_id, aegis_process_t *proc);
+/* Publish the descriptor and its close-on-exec bit together. */
+int epoll_open_fd(uint32_t epoll_id, aegis_process_t *proc, uint32_t flags);
 
 /* Extract the epoll id from a descriptor already stabilised by fd_table_pin. */
 uint32_t epoll_id_from_file(const vfs_file_t *file);

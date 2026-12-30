@@ -29,9 +29,10 @@ typedef struct __attribute__((packed)) {
     ip4_addr_t tpa;          /* target protocol address */
 } arp_pkt_t;
 
-/* Initialize the ARP table (zero all entries).
- * Called from eth_init() which is called from net_init(). */
+/* Initialization and carrier-change invalidation (including pending entries). */
 void eth_init(void);
+void arp_clear(void);
+void arp_clear_device(netdev_t *dev);
 
 /* eth_send: build a 14-byte Ethernet header + payload and transmit via dev->send.
  * Uses a file-scope static 1514-byte TX buffer — callers are sequential.
@@ -46,11 +47,9 @@ int eth_send(netdev_t *dev, const mac_addr_t *dst_mac,
  *   other  → drop */
 void eth_rx(netdev_t *dev, const void *frame, uint16_t len);
 
-/* arp_resolve: look up ip in the ARP cache; if missing, send an ARP REQUEST
- * and busy-poll the NIC for up to 1000 PIT ticks (~100 ms) with interrupts
- * disabled to prevent concurrent virtio_net_poll() advancement of rx_last_used.
- * Writes the resolved MAC into *mac_out on success.
- * Returns 0 on success, -1 on timeout (EHOSTUNREACH). */
+/* On a cache miss, send a request and wait for RX only in task context.
+ * Returns 0 and writes *mac_out on success, -1 on deferral, eviction or
+ * timeout. A waiting task must not act as another NIC ring consumer. */
 int arp_resolve(netdev_t *dev, ip4_addr_t ip, mac_addr_t *mac_out);
 
 #endif /* ETH_H */

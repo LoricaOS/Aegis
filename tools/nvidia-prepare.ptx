@@ -1,0 +1,89 @@
+// Qwen prompt setup. Fuse bias, NeoX rotation, and the KV append.
+// One thread per component pair. Each row of dst reserves (M+5)*N
+// floats, with N interleaved cosine/sine values at the end. cache
+// already points to the first writable [K0,K1,V0,V1] slot.
+.version 8.7
+.target sm_120
+.address_size 64
+
+.visible .entry aegis_prepare(
+    .param .u64 lhs,
+    .param .u64 rhs,
+    .param .u64 dst,
+    .param .u32 m,
+    .param .u32 n,
+    .param .u32 k,
+    .param .u32 rows,
+    .param .u64 cache
+)
+.reqntid 128, 1, 1
+{
+    .reg .pred %outside, %is_value, %is_kv;
+    .reg .u32 %thread, %cta, %row, %heads, %width, %half, %dim;
+    .reg .u32 %i, %lane, %index, %pitch, %raw, %mask;
+    .reg .u64 %a, %b, %c, %kv, %phase, %step;
+    .reg .f32 %x, %y, %dx, %dy, %cos, %sin, %r, %s;
+
+    ld.param.u32 %heads, [m];
+    ld.param.u32 %width, [n];
+    mov.u32 %thread, %tid.x;
+    mov.u32 %cta, %ctaid.x;
+    mov.u32 %row, %ctaid.y;
+    mad.lo.u32 %i, %cta, 128, %thread;
+    shr.u32 %half, %width, 1;
+    sub.u32 %mask, %half, 1;
+    and.b32 %lane, %i, %mask;
+    // Insert the skipped half head between successive lane groups.
+    shl.b32 %i, %i, 1;
+    sub.u32 %i, %i, %lane;
+    mul.lo.u32 %dim, %heads, %width;
+    mad.lo.u32 %raw, %width, 4, %dim;
+    setp.ge.u32 %outside, %i, %raw;
+    @%outside ret;
+
+    ld.param.u64 %a, [lhs];
+    ld.param.u64 %b, [rhs];
+    ld.param.u64 %c, [dst];
+    ld.param.u64 %kv, [cache];
+    mad.lo.u32 %index, %row, %raw, %i;
+    mad.wide.u32 %a, %index, 4, %a;
+    mad.wide.u32 %b, %i, 4, %b;
+    mul.wide.u32 %step, %half, 4;
+    ld.global.f32 %x, [%a];
+    ld.global.f32 %dx, [%b];
+    add.u64 %a, %a, %step;
+    add.u64 %b, %b, %step;
+    ld.global.f32 %y, [%a];
+    ld.global.f32 %dy, [%b];
+    add.rn.f32 %x, %x, %dx;
+    add.rn.f32 %y, %y, %dy;
+
+    add.u32 %pitch, %raw, %width;
+    mul.lo.u32 %index, %row, %pitch;
+    mad.wide.u32 %c, %index, 4, %c;
+    mad.lo.u32 %index, %width, 2, %dim;
+    setp.ge.u32 %is_value, %i, %index;
+    @%is_value bra write;
+    mad.lo.u32 %index, %lane, 2, %raw;
+    mad.wide.u32 %phase, %index, 4, %c;
+    ld.global.f32 %cos, [%phase];
+    ld.global.f32 %sin, [%phase+4];
+    mul.rn.f32 %r, %y, %sin;
+    mul.rn.f32 %s, %y, %cos;
+    neg.f32 %r, %r;
+    fma.rn.f32 %y, %x, %sin, %s;
+    fma.rn.f32 %x, %x, %cos, %r;
+
+write:
+    setp.ge.u32 %is_kv, %i, %dim;
+    mad.wide.u32 %c, %i, 4, %c;
+    shl.b32 %pitch, %width, 2;
+    sub.u32 %i, %i, %dim;
+    mad.lo.u32 %index, %row, %pitch, %i;
+    mad.wide.u32 %kv, %index, 4, %kv;
+    selp.u64 %c, %kv, %c, %is_kv;
+    st.global.f32 [%c], %x;
+    add.u64 %c, %c, %step;
+    st.global.f32 [%c], %y;
+    ret;
+}

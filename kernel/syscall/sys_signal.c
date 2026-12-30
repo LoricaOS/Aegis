@@ -193,6 +193,35 @@ sys_rt_sigreturn(syscall_frame_t *frame)
         __builtin_unreachable();
     }
 
+#ifdef __x86_64__
+    /* FXRSTOR/XRSTOR require a supported MXCSR and XRSTOR also needs
+     * a valid standard-format header. Obtain this CPU's MXCSR_MASK from
+     * FXSAVE, ignoring the user's copy. Zero means the architectural
+     * fallback (no denormals-are-zero bit). */
+    uint32_t mxcsr, mask;
+    __asm__ volatile("fxsave %0" : "=m"(proc->task.fpu_state));
+    __builtin_memcpy(&mask, proc->task.fpu_state + 28, sizeof(mask));
+    __builtin_memcpy(&mxcsr, sf.fp_state + 24, sizeof(mxcsr));
+    if (mxcsr & ~(mask ? mask : 0xffbfU)) {
+        sched_exit();
+        __builtin_unreachable();
+    }
+    /* Rebuild a standard header using only components enabled on every
+     * CPU. Absent components reset to their initial values on XRSTOR. */
+    uint8_t present = sf.fp_state[512] & g_xsave_mask;
+    __builtin_memset(sf.fp_state + 512, 0, 64);
+    sf.fp_state[512] = present;
+    uint64_t tail = x86_signal_tail(&sf);
+    if (tail && (!user_ptr_valid(sigframe_addr, sizeof(sf) + tail) ||
+                 copy_from_user(proc->task.fpu_state + XSTATE_AVX_BYTES,
+                                (const void *)(sigframe_addr + sizeof(sf)), tail))) {
+        sched_exit();
+        __builtin_unreachable();
+    }
+#endif
+    __builtin_memcpy(proc->task.fpu_state, sf.fp_state, sizeof(sf.fp_state));
+    fpu_state_restore_live(&proc->task);
+
     /* Restore interrupted execution context */
 #ifdef __aarch64__
     /* Full GPR restore: signal_deliver saved x0-x30 into gregs[0..30];

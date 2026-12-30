@@ -11,7 +11,7 @@
 /* Mouse event delivered to userspace via /dev/mouse read().
  * 7 bytes packed — userspace reads in multiples of sizeof(mouse_event_t). */
 typedef struct __attribute__((packed)) {
-    uint8_t  buttons;   /* bit 0=left, bit 1=right, bit 2=middle */
+    uint8_t  buttons;   /* 0..2 left/right/middle, 6 Ctrl and 7 Shift with K_POINTER_MODS */
     int16_t  dx;        /* X delta (positive = right) */
     int16_t  dy;        /* Y delta (positive = down) */
     int16_t  scroll;    /* wheel delta (+up/−down); 0 if no wheel */

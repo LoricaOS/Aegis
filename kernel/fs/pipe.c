@@ -5,7 +5,6 @@
 #include "proc.h"
 #include "signal.h"
 #include "kva.h"
-#include "uaccess.h"
 #include "../lib/ringbuf.h"
 #include "../include/aegis_errno.h"
 #include <stdint.h>
@@ -106,6 +105,8 @@ pipe_read_fn(void *priv, void *buf, uint64_t off, uint64_t len)
 {
     pipe_t *p = (pipe_t *)priv;
     (void)off;
+    if (!len)
+        return 0;
 
     /* Pin the read end across the (possibly blocking) read. pipe_t is kva-freed
      * when both ends hit zero refs; without this pin, a sibling thread closing
@@ -180,24 +181,13 @@ pipe_read_fn(void *priv, void *buf, uint64_t off, uint64_t len)
     }
 }
 
-/*
- * pipe_write_fn — write up to len bytes from user buf into the pipe.
- *
- * buf is a USER virtual address (from sys_write after user_ptr_valid check).
- * Uses copy_from_user + staging buffer for SMAP correctness.
- *
- * Stack: staging[PIPE_BUF_SIZE] = 4040 bytes on kernel stack.
- * Call chain: sys_write -> pipe_write_fn. Total depth ~4400 bytes.
- * Kernel stack is 4 pages (16 KB) — within budget.
- * DO NOT add further large locals to this call chain.
- *
- * Returns n bytes written (partial write allowed; sys_write caller loops).
- */
+/* write_user_chunk already copied the payload into a kernel buffer. */
 static int
 pipe_write_fn(void *priv, const void *buf, uint64_t len)
 {
     pipe_t *p = (pipe_t *)priv;
-    char staging[PIPE_BUF_SIZE];
+    if (!len)
+        return 0;
 
     /* Pin the write end across the (possibly blocking) write — see pipe_read_fn.
      * A sibling closing this same write fd while we are parked would drop
@@ -230,17 +220,15 @@ pipe_write_fn(void *priv, const void *buf, uint64_t len)
             }
             return (pipe_write_close_fn(priv), -EPIPE);   /* all readers gone */
         }
-        if (p->count == PIPE_BUF_SIZE) {
-            /* Full. O_NONBLOCK (per-task write_nonblock, set by sys_write from
-             * the fd flags): return EAGAIN instead of blocking — without this an
-             * O_NONBLOCK pipe write on a full pipe hangs forever. Only when NO
-             * bytes have been written this call; a partial write returns its
-             * count from the normal path below. (sys_write returns the partial
-             * total and suppresses the EAGAIN if total>0, per POSIX.) */
-            if (sched_current()->write_nonblock) {
-                spin_unlock_irqrestore(&p->lock, fl);
-                return (pipe_write_close_fn(priv), -EAGAIN);
-            }
+        /* A nonblocking write that fits in an empty pipe must fit in full.
+         * Larger requests may make partial progress whenever space exists. */
+        uint32_t avail = PIPE_BUF_SIZE - p->count;
+        if (sched_current()->write_nonblock &&
+            (!avail || (len <= PIPE_BUF_SIZE && len > avail))) {
+            spin_unlock_irqrestore(&p->lock, fl);
+            return (pipe_write_close_fn(priv), -EAGAIN);
+        }
+        if (!avail) {
             /* Block until a reader drains space or closes the read end. Drop
              * the lock; wait_event re-validates under p->lock at the top of the
              * loop.  Uninterruptible, matching historical semantics. */
@@ -254,29 +242,10 @@ pipe_write_fn(void *priv, const void *buf, uint64_t len)
             continue;
         }
 
-        /* Compute how many bytes we can accept this call. */
-        uint32_t avail = PIPE_BUF_SIZE - p->count;
-        uint32_t n = (uint32_t)len;
-        if (n > avail) n = avail;
-
-        /* Copy n bytes from user space via staging buffer (SMAP guard).
-         * n is already clamped to avail above, so copy_from_user never stages
-         * more than the ring can take. */
-        /* A faulting copy must NOT push the staging buffer: it still holds
-         * uninitialised kernel stack, which rb_push_n would deposit into the
-         * ring for the reader to collect. Nothing has been pushed yet this
-         * call (the ring update is below), so EFAULT is the whole answer. */
-        if (copy_from_user(staging, buf, n) != 0) {
-            spin_unlock_irqrestore(&p->lock, fl);
-            return (pipe_write_close_fn(priv), -EFAULT);
-        }
-
-        /* Push the staged bytes through the modulo view (head = write_pos /
-         * producer, tail = read_pos / consumer); rb_push_n handles the wrap
-         * split.  n <= avail, so it accepts all n. */
+        uint32_t n = len > avail ? avail : (uint32_t)len;
         ringbuf_t rb;
         rb_init(&rb, p->buf, PIPE_BUF_SIZE, p->write_pos, p->read_pos, p->count);
-        n = rb_push_n(&rb, (const uint8_t *)staging, n);
+        n = rb_push_n(&rb, buf, n);
         p->write_pos = rb.head;   /* write back producer index + count */
         p->count     = rb.count;
         spin_unlock_irqrestore(&p->lock, fl);

@@ -45,8 +45,12 @@
 #define RNDIS_MSG_QUERY_C  0x80000004u
 #define RNDIS_MSG_SET      0x00000005u
 #define RNDIS_MSG_SET_C    0x80000005u
+#define RNDIS_MSG_INDICATE 0x00000007u
 #define RNDIS_STATUS_SUCCESS 0x00000000u
+#define RNDIS_STATUS_MEDIA_CONNECT    0x4001000Bu
+#define RNDIS_STATUS_MEDIA_DISCONNECT 0x4001000Cu
 #define OID_GEN_CURRENT_PACKET_FILTER 0x0001010Eu
+#define OID_GEN_MEDIA_CONNECT_STATUS  0x00010114u
 #define OID_802_3_PERMANENT_ADDRESS   0x01010101u
 #define RNDIS_FILTER (0x01u | 0x08u | 0x04u)   /* DIRECTED | BROADCAST | ALL_MULTICAST */
 
@@ -94,6 +98,14 @@ static uint32_t  s_rndis_req = 1;
 static spinlock_t s_tx_lock;
 static netdev_t  s_nd;
 static int       s_up;
+/* VMBus running (s_up) does not imply that the virtual cable is present. */
+static uint8_t   s_carrier;
+
+static int netvsc_link_state(netdev_t *dev)
+{
+    (void)dev;
+    return __atomic_load_n(&s_carrier, __ATOMIC_ACQUIRE);
+}
 
 /* control-response capture (set by the RX path during a control request) */
 static volatile uint32_t s_wait_req;
@@ -152,6 +164,14 @@ netvsc_consume_rndis(uint32_t offset, uint32_t length)
         if (rp->data_len > 0 && rp->data_len <= 2048u &&
             rp->data_len <= length - hdrs)
             netdev_rx_deliver(&s_nd, s_recv_buf + fo, (uint16_t)rp->data_len);
+    } else if (rh->type == RNDIS_MSG_INDICATE) {
+        /* Status, buffer length and offset. Only the status is needed. */
+        if (rh->len < sizeof(*rh) + 12u || rh->len > length) return;
+        uint32_t status;
+        kmemcpy(&status, rh + 1, sizeof(status));
+        if (status == RNDIS_STATUS_MEDIA_CONNECT || status == RNDIS_STATUS_MEDIA_DISCONNECT)
+            __atomic_store_n(&s_carrier, status == RNDIS_STATUS_MEDIA_CONNECT ?
+                             NET_LINK_UP : NET_LINK_DOWN, __ATOMIC_RELEASE);
     } else {
         /* control completion (INIT_C / QUERY_C / SET_C): req_id is first body word */
         if (length < sizeof(rndis_hdr_t) + sizeof(uint32_t)) return;
@@ -218,6 +238,25 @@ rndis_control(void *rmsg, uint32_t rlen, uint32_t req_id, void *resp, uint32_t r
         arch_pause();
     }
     return -1;
+}
+
+/* Only used during setup. Never send a synchronous query from link_state.
+ * RNDIS query offsets are relative to the body, not the message header. */
+static int rndis_query(uint32_t oid, void *out, uint32_t size)
+{
+    uint32_t req = s_rndis_req++;
+    uint32_t query[] = { RNDIS_MSG_QUERY, 28, req, oid, 0, 20, 0 };
+    uint32_t reply[32] = {0};
+    if (rndis_control(query, sizeof(query), req, reply, sizeof(reply)) ||
+        reply[0] != RNDIS_MSG_QUERY_C || reply[1] < 24 || reply[1] > sizeof(reply) ||
+        reply[1] > s_ctrl_len || reply[2] != req || reply[3] != RNDIS_STATUS_SUCCESS)
+        return -1;
+    uint32_t length = reply[4], offset = reply[5];
+    uint32_t body = reply[1] - sizeof(rndis_hdr_t);
+    if (offset < 16 || offset > body || length < size || length > body - offset)
+        return -1;
+    kmemcpy(out, (uint8_t *)(reply + 2) + offset, size);
+    return 0;
 }
 
 static int
@@ -322,25 +361,13 @@ netvsc_init(void)
         printk("[NETVSC] RNDIS init ok\n");
     }
 
-    /* RNDIS QUERY OID_802_3_PERMANENT_ADDRESS → MAC. */
-    {
-        uint8_t r[64]; kmemset(r, 0, sizeof(r));
-        rndis_hdr_t *h = (rndis_hdr_t *)r;
-        uint32_t *b = (uint32_t *)(r + sizeof(rndis_hdr_t));  /* req_id, oid, infolen, infooff, devvc */
-        uint32_t req = s_rndis_req++;
-        b[0] = req; b[1] = OID_802_3_PERMANENT_ADDRESS; b[2] = 0; b[3] = 20; b[4] = 0;
-        h->type = RNDIS_MSG_QUERY; h->len = sizeof(rndis_hdr_t) + 20u;
-        uint8_t resp[128];
-        if (rndis_control(r, h->len, req, resp, sizeof(resp)) != 0) {
-            printk("[NETVSC] RNDIS QUERY MAC no response\n"); return; }
-        /* query_complete: req_id,status,info_buflen,info_buf_offset; MAC at hdr+8+off */
-        uint32_t *qc = (uint32_t *)(resp + sizeof(rndis_hdr_t));
-        uint32_t infolen = qc[2], infooff = qc[3];
-        if (infolen >= 6) {
-            uint8_t *mac = resp + sizeof(rndis_hdr_t) + infooff;
-            for (int i = 0; i < 6; i++) s_nd.mac[i] = mac[i];
-        }
+    if (rndis_query(OID_802_3_PERMANENT_ADDRESS, s_nd.mac, sizeof(s_nd.mac))) {
+        printk("[NETVSC] RNDIS QUERY MAC failed\n");
+        return;
     }
+    uint32_t media;
+    if (!rndis_query(OID_GEN_MEDIA_CONNECT_STATUS, &media, sizeof(media)) && media <= 1)
+        __atomic_store_n(&s_carrier, media ? NET_LINK_DOWN : NET_LINK_UP, __ATOMIC_RELEASE);
 
     /* RNDIS SET OID_GEN_CURRENT_PACKET_FILTER. */
     {
@@ -359,6 +386,7 @@ netvsc_init(void)
     s_nd.name[0]='e'; s_nd.name[1]='t'; s_nd.name[2]='h'; s_nd.name[3]='0'; s_nd.name[4]='\0';
     s_nd.send = netvsc_send;
     s_nd.poll = netvsc_poll;
+    s_nd.link_state = netvsc_link_state;
     netdev_register(&s_nd);
     s_up = 1;
     printk("[NETVSC] OK: eth0 mac=%x:%x:%x:%x:%x:%x\n",

@@ -12,7 +12,6 @@
 #include "uaccess.h"
 #include "spinlock.h"
 #include "../lib/refcount.h"
-#include "../fs/fd_resolve.h"
 #include "../include/aegis_errno.h"
 #include <stdint.h>
 #include <stddef.h>
@@ -148,14 +147,10 @@ static int sock_vfs_read(void *priv, void *buf, uint64_t off, uint64_t len)
     return -ENOSYS;  /* UDP via read() — use recvfrom */
 }
 
-/* sock_stream_send — blocking TCP send.  Chunk a user buffer through
- * tcp_conn_send (one MSS each); when the retransmit ring fills (a write larger
- * than TCP_SBUF_SIZE), block on the socket's poll_waiters until ACKs drain it,
- * then continue — so large writes are segmented over time instead of truncated
- * at ~8 KB.  Honors O_NONBLOCK (EAGAIN).  `ubuf` is a user pointer.
- * Returns bytes sent (>=0) or -errno.  Shared by sock_vfs_write (write()) and
- * sys_send (send()/sendto()). */
-int64_t sock_stream_send(sock_t *s, uint64_t ubuf, uint64_t len)
+/* Send user data one segment at a time. When the retransmit ring fills,
+ * wait for ACKs unless O_NONBLOCK or MSG_DONTWAIT requests a short count
+ * (EAGAIN if nothing was sent). Shared by write() and send()/sendto(). */
+int64_t sock_stream_send(sock_t *s, uint64_t ubuf, uint64_t len, int force_nb)
 {
     uint8_t sndbuf[1460];
     uint64_t sent = 0;
@@ -174,7 +169,7 @@ int64_t sock_stream_send(sock_t *s, uint64_t ubuf, uint64_t len)
         if (n > 0) { sent += (uint64_t)n; continue; }
         if (n < 0) return sent > 0 ? (int64_t)sent : n;       /* EPIPE etc. */
         /* n == 0: send ring full (would-block). */
-        if (s->nonblocking) return sent > 0 ? (int64_t)sent : -EAGAIN;
+        if (force_nb || s->nonblocking) return sent > 0 ? (int64_t)sent : -EAGAIN;
         int rc = 0;
         wait_event_interruptible(&s->poll_waiters,
                                  tcp_conn_send_ready(s->sock_id, s->tcp_conn_id) != 0, rc);
@@ -198,7 +193,7 @@ static int sock_vfs_write(void *priv, const void *buf, uint64_t len)
          * can't free the slot / re-init s->poll_waiters while we're parked in
          * sock_stream_send. See sock_vfs_read. */
         sock_vfs_dup(priv);
-        int r = (int)sock_stream_send(s, (uint64_t)(uintptr_t)buf, len);
+        int r = (int)sock_stream_send(s, (uint64_t)(uintptr_t)buf, len, 0);
         sock_vfs_close(priv);
         return r;
     }
@@ -458,23 +453,7 @@ int sock_open_fd(uint32_t sock_id, aegis_process_t *proc, uint32_t flags)
         .flags = VFS_O_RDWR | flags,
         .kflags = 0,
     };
-    irqflags_t fl = spin_lock_irqsave(&proc->fd_table->lock);
-    uint32_t fd;
-    for (fd = 0; fd < PROC_MAX_FDS; fd++) {
-        if (!proc->fd_table->fds[fd].ops) {
-            proc->fd_table->fds[fd] = file;
-            spin_unlock_irqrestore(&proc->fd_table->lock, fl);
-            return (int)fd;
-        }
-    }
-    spin_unlock_irqrestore(&proc->fd_table->lock, fl);
-    return -1;  /* EMFILE */
-}
-
-uint32_t sock_id_from_fd(int fd, aegis_process_t *proc)
-{
-    vfs_file_t *f = fd_resolve(proc, fd, &s_sock_ops);
-    return f ? (uint32_t)(uintptr_t)f->priv : SOCK_NONE;
+    return fd_table_install(proc->fd_table, &file);
 }
 
 uint32_t sock_id_from_file(const vfs_file_t *file)

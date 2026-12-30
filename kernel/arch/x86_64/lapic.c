@@ -9,6 +9,7 @@
 
 #include "lapic.h"
 #include "arch.h"
+#include "sched.h"
 #include "vmm.h"
 #include "kva.h"
 #include "printk.h"
@@ -178,6 +179,30 @@ lapic_send_ipi(uint8_t dest_apic_id, uint8_t vector)
     lapic_write(LAPIC_ICR_LOW, (uint32_t)vector);
 }
 
+/* An idle task waits in STI/HLT. Wake it for newly queued work without
+ * waiting on the ICR under sched_lock. A missed hint costs at most the
+ * next scheduling tick. Mask local interrupts across both halves of ICR. */
+void
+arch_wake_idle_cpu(unsigned cpu)
+{
+    if (!s_active || !g_ap_sched_enabled || !sched_is_ready() ||
+        cpu >= MAX_CPUS || !g_ap_online[cpu])
+        return;
+
+    percpu_t *to = &g_percpu[cpu];
+    uint8_t dest = cpu ? to->lapic_id : g_bsp_apic_id;
+    if (dest == 0xff || !to->idle_task || to->current_task != to->idle_task)
+        return; /* 0xff is xAPIC physical broadcast */
+
+    unsigned long flags = arch_irq_save();
+    if (cpu != percpu_self()->cpu_id &&
+        !(lapic_read(LAPIC_ICR_LOW) & ICR_DELIVERY_STATUS)) {
+        lapic_write(LAPIC_ICR_HIGH, (uint32_t)dest << 24);
+        lapic_write(LAPIC_ICR_LOW, LAPIC_IDLE_WAKE_VECTOR);
+    }
+    arch_irq_restore(flags);
+}
+
 static void
 lapic_startup_write(uint8_t dest_apic_id, uint32_t command)
 {
@@ -258,9 +283,6 @@ lapic_active(void)
  * per CPU: the PIT (vector 0x20, BSP) does timekeeping + polling only.
  * -------------------------------------------------------------------------- */
 
-/* Forward declaration — avoid circular header include */
-extern void sched_tick(void);
-
 /*
  * lapic_timer_init — calibrate and start the LAPIC timer in periodic mode.
  */
@@ -318,9 +340,8 @@ lapic_timer_calibrate(void)
         elapsed = 0xFFFFFFFF - lapic_read(LAPIC_TIMER_CCR);
     }
 
-    /* Calibrate the TSC-based monotonic clock against the same 10 ms window
-     * (arch_tsc_calibrate gates on invariant TSC + sanity, so this is a no-op
-     * on CPUs without an invariant TSC). */
+    /* Use the same 10 ms sample for the monotonic clock. Calibration
+     * falls back to interrupt ticks if the measured rate is implausible. */
     arch_tsc_calibrate(arch_get_cycles() - tsc_c0);
 
     s_lapic_timer_ticks = elapsed;

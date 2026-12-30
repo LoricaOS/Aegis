@@ -9,6 +9,7 @@
  */
 #include "procfs.h"
 #include "fs_ops.h"
+#include "mount.h"
 #include "vfs.h"
 #include "proc.h"
 #include "sched.h"
@@ -22,15 +23,20 @@
 #include "trace.h"      /* trace_dump — /proc/trace */
 #include "fd_table.h"
 #include "arch.h"
+#include "fb.h"
+#include "virtio_gpu.h"
+#ifdef CONFIG_NVIDIA
+#include "nvidia/nvidia.h"
+#endif
 #include "../include/aegis_errno.h"
-#ifdef __x86_64__
 #include "kbd.h"   /* kbd_stats_get — /proc/kbdstat input diagnostics */
+#ifdef __x86_64__
 #include "xhci.h"  /* xhci_usbnet_diag — /proc/usbnet USB-ethernet diagnostics */
 #include "nvme.h"  /* nvme_smart_info — /proc/smart NVMe SMART/health        */
 #include "hda.h"   /* hda_dump — /proc/hda codec graph                       */
 #endif
 
-/* Build-time version from the Makefile (git describe); see gen_version. */
+/* tools/version.mk combines VERSION and the optional PRERELEASE suffix. */
 #ifndef AEGIS_VERSION
 #define AEGIS_VERSION "untracked"
 #endif
@@ -51,51 +57,78 @@ pfs_streq(const char *a, const char *b)
     return *a == *b;
 }
 
+/* All text appends stop before end, reserving the last byte for NUL.
+ * A zero-sized buffer has no room for even the terminator. */
 static char *
-pfs_strcpy(char *dst, const char *src)
+pfs_end(char *buf, uint32_t bufsz)
 {
-    while (*src)
-        *dst++ = *src++;
-    return dst;
+    return bufsz ? buf + (bufsz - 1) : buf;
+}
+
+static uint32_t
+pfs_finish(char *buf, uint32_t bufsz, char *p)
+{
+    if (!bufsz)
+        return 0;
+    *p = '\0';
+    return (uint32_t)(p - buf);
 }
 
 static char *
-pfs_u64_dec(char *buf, uint64_t val)
+pfs_bput(char *p, char *end, char c)
 {
-    if (val == 0) {
-        *buf++ = '0';
-        return buf;
-    }
-    char tmp[20];
-    int i = 0;
-    while (val > 0) {
-        tmp[i++] = '0' + (char)(val % 10);
-        val /= 10;
-    }
-    while (i > 0)
-        *buf++ = tmp[--i];
-    return buf;
+    if (p != end)
+        *p++ = c;
+    return p;
+}
+
+/* Keep one copy of the append loop across the many fields in /proc. */
+__attribute__((noinline))
+static char *
+pfs_bstr(char *p, char *end, const char *src)
+{
+    while (p != end && *src)
+        *p++ = *src++;
+    return p;
 }
 
 static char *
-pfs_u64_hex(char *buf, uint64_t val, int min_digits)
+pfs_bnum(char *p, char *end, uint64_t val, unsigned base, unsigned width)
 {
-    static const char hex[] = "0123456789abcdef";
-    char tmp[16];
-    int i = 0;
-    if (val == 0) {
-        tmp[i++] = '0';
-    } else {
-        while (val > 0) {
-            tmp[i++] = hex[val & 0xF];
-            val >>= 4;
-        }
-    }
-    while (i < min_digits)
-        tmp[i++] = '0';
-    while (i > 0)
-        *buf++ = tmp[--i];
-    return buf;
+    static const char digits[] = "0123456789abcdef";
+    char tmp[20]; /* uint64_t needs at most 20 decimal or 16 hex digits */
+    unsigned n = 0;
+    if (p == end)
+        return p;
+    do {
+        tmp[n++] = digits[val % base];
+        val /= base;
+    } while (val && n < sizeof(tmp));
+    while (n < width && n < sizeof(tmp))
+        tmp[n++] = '0';
+    while (n && p != end)
+        *p++ = tmp[--n];
+    return p;
+}
+
+static char *
+pfs_bdec(char *p, char *end, uint64_t val)
+{
+    return pfs_bnum(p, end, val, 10, 0);
+}
+
+static char *
+pfs_bhex(char *p, char *end, uint64_t val, unsigned width)
+{
+    return pfs_bnum(p, end, val, 16, width);
+}
+
+static uint32_t
+pfs_line(char *buf, uint32_t bufsz, const char *text)
+{
+    char *end = pfs_end(buf, bufsz);
+    char *p = pfs_bstr(buf, end, text);
+    return pfs_finish(buf, bufsz, pfs_bput(p, end, '\n'));
 }
 
 /* ── priv structures ───────────────────────────────────────────────────── */
@@ -118,154 +151,46 @@ typedef struct {
 static uint32_t
 gen_maps(char *buf, uint32_t bufsz, aegis_process_t *proc)
 {
-    /*
-     * Largest single record this function can emit, worst case:
-     *   start hex (16) + '-' (1) + end hex (16) + ' ' (1)
-     *   + perms "rwxp" (4) + ' ' (1) + "00000000 00:00 0" (16)
-     *   + 9 padding spaces (9) + path == exe_path[256] minus NUL = 255
-     *   + '\n' (1) + the trailing '\0' written after the loop (1)
-     * = 321 bytes. Round up for slack so the guard is provably safe.
-     */
-    enum { MAPS_MAX_RECORD = 350 };
     char *p = buf;
-    char *end = buf + bufsz - 1;
-    uint32_t i;
-
+    char *end = pfs_end(buf, bufsz);
     vma_entry_t maps[128];
     uint32_t count = vma_snapshot(proc, maps, 128);
-    for (i = 0; i < count && (end - p) >= MAPS_MAX_RECORD; i++) {
+    for (uint32_t i = 0; i < count && p != end; i++) {
         vma_entry_t *v = &maps[i];
-        uint64_t vstart = v->base;
-        uint64_t vend = v->base + v->len;
-
-        /* start-end */
-        p = pfs_u64_hex(p, vstart, 8);
-        *p++ = '-';
-        p = pfs_u64_hex(p, vend, 8);
-        *p++ = ' ';
-
-        /* perms: rwxp */
-        *p++ = (v->prot & 1) ? 'r' : '-'; /* PROT_READ  = 1 */
-        *p++ = (v->prot & 2) ? 'w' : '-'; /* PROT_WRITE = 2 */
-        *p++ = (v->prot & 4) ? 'x' : '-'; /* PROT_EXEC  = 4 */
-        *p++ = 'p';
-        *p++ = ' ';
-
-        /* offset dev inode */
-        p = pfs_strcpy(p, "00000000 00:00 0");
-
-        /* padding + name */
+        const char *name = NULL;
+        char sharing = 'p';
         switch (v->type) {
         case VMA_ELF_TEXT:
-        case VMA_ELF_DATA:
-            *p++ = ' '; *p++ = ' '; *p++ = ' '; *p++ = ' ';
-            *p++ = ' '; *p++ = ' '; *p++ = ' '; *p++ = ' '; *p++ = ' ';
-            p = pfs_strcpy(p, proc->exe_path);
-            break;
-        case VMA_HEAP:
-            *p++ = ' '; *p++ = ' '; *p++ = ' '; *p++ = ' ';
-            *p++ = ' '; *p++ = ' '; *p++ = ' '; *p++ = ' '; *p++ = ' ';
-            p = pfs_strcpy(p, "[heap]");
-            break;
-        case VMA_STACK:
-            *p++ = ' '; *p++ = ' '; *p++ = ' '; *p++ = ' ';
-            *p++ = ' '; *p++ = ' '; *p++ = ' '; *p++ = ' '; *p++ = ' ';
-            p = pfs_strcpy(p, "[stack]");
-            break;
-        case VMA_GUARD:
-            *p++ = ' '; *p++ = ' '; *p++ = ' '; *p++ = ' ';
-            *p++ = ' '; *p++ = ' '; *p++ = ' '; *p++ = ' '; *p++ = ' ';
-            p = pfs_strcpy(p, "[guard]");
-            break;
-        case VMA_THREAD_STACK:
-            *p++ = ' '; *p++ = ' '; *p++ = ' '; *p++ = ' ';
-            *p++ = ' '; *p++ = ' '; *p++ = ' '; *p++ = ' '; *p++ = ' ';
-            p = pfs_strcpy(p, "[thread_stack]");
-            break;
-        default:
-            break;
+        case VMA_ELF_DATA:     name = proc->exe_path; break;
+        case VMA_HEAP:         name = "[heap]"; break;
+        case VMA_STACK:        name = "[stack]"; break;
+        case VMA_GUARD:        name = "[guard]"; break;
+        case VMA_THREAD_STACK: name = "[thread_stack]"; break;
+        case VMA_SHARED:
+        case VMA_SHARED_RO:
+        case VMA_SHARED_ANON:  sharing = 's'; break;
+        default: break;
         }
-        *p++ = '\n';
-    }
 
-    *p = '\0';
-    return (uint32_t)(p - buf);
-}
-
-/* ── bounded append helpers ─────────────────────────────────────────────
- * gen_status emits a linear sequence of small fields, so unlike the
- * loop-based generators (gen_maps/gen_mounts) it cannot use a single
- * "(end - p) >= MAX_RECORD" guard before each iteration.  These helpers
- * make every append respect the buffer end: a write that would not fit
- * (including its NUL room) is dropped, truncating cleanly instead of
- * running past `end`.  `end` points at the last writable byte (reserved
- * for the terminating '\0'), matching the gen_maps/gen_mounts convention
- * (`end = buf + bufsz - 1`).  Each helper returns the advanced cursor. */
-
-static char *
-pfs_bput(char *p, char *end, char c)
-{
-    if (p < end)
-        *p++ = c;
-    return p;
-}
-
-static char *
-pfs_bstr(char *p, char *end, const char *src)
-{
-    while (*src && p < end)
-        *p++ = *src++;
-    return p;
-}
-
-static char *
-pfs_bdec(char *p, char *end, uint64_t val)
-{
-    /* Render into a local scratch then copy only what fits, so a partial
-     * number is never emitted past `end`. Max 20 digits for uint64. */
-    char tmp[20];
-    int i = 0;
-    if (val == 0) {
-        tmp[i++] = '0';
-    } else {
-        while (val > 0) {
-            tmp[i++] = '0' + (char)(val % 10);
-            val /= 10;
+        /* Commit only complete records, including the newline. */
+        char *q = pfs_bhex(p, end, v->base, 8);
+        q = pfs_bput(q, end, '-');
+        q = pfs_bhex(q, end, v->base + v->len, 8);
+        q = pfs_bput(q, end, ' ');
+        q = pfs_bput(q, end, (v->prot & 1) ? 'r' : '-');
+        q = pfs_bput(q, end, (v->prot & 2) ? 'w' : '-');
+        q = pfs_bput(q, end, (v->prot & 4) ? 'x' : '-');
+        q = pfs_bput(q, end, sharing);
+        q = pfs_bstr(q, end, " 00000000 00:00 0");
+        if (name) {
+            q = pfs_bstr(q, end, "         ");
+            q = pfs_bstr(q, end, name);
         }
+        if (q == end)
+            break;
+        p = pfs_bput(q, end, '\n');
     }
-    /* digits are in tmp[0..i) least-significant first; emit reversed */
-    while (i > 0 && p < end)
-        *p++ = tmp[--i];
-    return p;
-}
-
-/* Bounded counterpart of pfs_u64_hex — same rendering, never writes past
- * `end`. Max 16 hex digits for uint64.
- *
- * Its only caller is gen_usbnet, whose body is #ifdef __x86_64__ (xHCI), so on
- * arm64 this is legitimately unused — mark it so rather than duplicating the
- * arch guard here and having the two drift. */
-static char *pfs_bhex(char *p, char *end, uint64_t val, int min_digits)
-    __attribute__((unused));
-static char *
-pfs_bhex(char *p, char *end, uint64_t val, int min_digits)
-{
-    static const char hex[] = "0123456789abcdef";
-    char tmp[16];
-    int i = 0;
-    if (val == 0) {
-        tmp[i++] = '0';
-    } else {
-        while (val > 0) {
-            tmp[i++] = hex[val & 0xF];
-            val >>= 4;
-        }
-    }
-    while (i < min_digits && i < (int)sizeof(tmp))
-        tmp[i++] = '0';
-    while (i > 0 && p < end)
-        *p++ = tmp[--i];
-    return p;
+    return pfs_finish(buf, bufsz, p);
 }
 
 /* basename helper — return pointer to last component after '/' */
@@ -281,143 +206,245 @@ pfs_basename(const char *path)
     return last;
 }
 
+/* stat uses the first character of the state printed in status. */
+static const char *
+pfs_state(const aegis_process_t *proc)
+{
+    switch (proc->task.state) {
+    case TASK_RUNNING: return "R (running)";
+    case TASK_BLOCKED: return "S (sleeping)";
+    case TASK_ZOMBIE:  return "Z (zombie)";
+    case TASK_STOPPED: return "T (stopped)";
+    default:           return "? (unknown)";
+    }
+}
+
+/* procfs_open_file holds sched_lock. Count live members from any thread,
+ * since the leader's cached count can be stale after group teardown. */
+static uint32_t
+pfs_threads_locked(const aegis_process_t *proc)
+{
+    uint32_t count = 0;
+    const aegis_task_t *t = &proc->task;
+    do {
+        if (t->is_user && t->state != TASK_ZOMBIE &&
+            ((const aegis_process_t *)t)->tgid == proc->tgid)
+            count++;
+        t = t->next;
+    } while (t != &proc->task);
+    return count;
+}
+
 static uint32_t
 gen_status(char *buf, uint32_t bufsz, aegis_process_t *proc)
 {
-    /* Every append goes through the pfs_b* bounded helpers so no write can
-     * pass `end` (the last byte, reserved for the terminating '\0').  The
-     * worst-case content (Name field bounded by exe_path[256] plus the fixed
-     * fields) fits a 4096-byte page with room to spare, so truncation should
-     * never trigger in practice — the guard is defense-in-depth against a
-     * future larger field or a smaller buffer, matching gen_maps/gen_mounts. */
-    char *p = buf;
-    char *end = buf + bufsz - 1;
-
-    p = pfs_bstr(p, end, "Name:\t");
+    char *end = pfs_end(buf, bufsz);
+    char *p = pfs_bstr(buf, end, "Name:\t");
     p = pfs_bstr(p, end, pfs_basename(proc->exe_path));
-    p = pfs_bput(p, end, '\n');
-
-    p = pfs_bstr(p, end, "State:\t");
-    switch (proc->task.state) {
-    case TASK_RUNNING: p = pfs_bstr(p, end, "R (running)"); break;
-    case TASK_BLOCKED: p = pfs_bstr(p, end, "S (sleeping)"); break;
-    case TASK_ZOMBIE:  p = pfs_bstr(p, end, "Z (zombie)"); break;
-    case TASK_STOPPED: p = pfs_bstr(p, end, "T (stopped)"); break;
-    default:           p = pfs_bstr(p, end, "? (unknown)"); break;
-    }
-    p = pfs_bput(p, end, '\n');
-
-    p = pfs_bstr(p, end, "Tgid:\t");
+    p = pfs_bstr(p, end, "\nState:\t");
+    p = pfs_bstr(p, end, pfs_state(proc));
+    p = pfs_bstr(p, end, "\nTgid:\t");
     p = pfs_bdec(p, end, proc->tgid);
-    p = pfs_bput(p, end, '\n');
-
-    p = pfs_bstr(p, end, "Pid:\t");
+    p = pfs_bstr(p, end, "\nPid:\t");
     p = pfs_bdec(p, end, proc->pid);
-    p = pfs_bput(p, end, '\n');
-
-    p = pfs_bstr(p, end, "PPid:\t");
+    p = pfs_bstr(p, end, "\nPPid:\t");
     p = pfs_bdec(p, end, proc->ppid);
-    p = pfs_bput(p, end, '\n');
-
-    p = pfs_bstr(p, end, "Uid:\t");
+    p = pfs_bstr(p, end, "\nUid:\t");
     p = pfs_bdec(p, end, proc->uid);
-    p = pfs_bput(p, end, '\n');
-
-    p = pfs_bstr(p, end, "Gid:\t");
+    p = pfs_bstr(p, end, "\nGid:\t");
     p = pfs_bdec(p, end, proc->gid);
+    p = pfs_bstr(p, end, "\nVmSize:\t");
+    p = pfs_bdec(p, end, vma_size_bytes(proc) / 1024);
+    p = pfs_bstr(p, end, " kB\nThreads:\t");
+    p = pfs_bdec(p, end, pfs_threads_locked(proc));
     p = pfs_bput(p, end, '\n');
-
-    /* VmSize: sum of VMA lengths in kB */
-    p = pfs_bstr(p, end, "VmSize:\t");
-    {
-        uint64_t total = vma_size_bytes(proc);
-        p = pfs_bdec(p, end, total / 1024);
-    }
-    p = pfs_bstr(p, end, " kB\n");
-
-    *p = '\0';
-    return (uint32_t)(p - buf);
+    return pfs_finish(buf, bufsz, p);
 }
 
 static uint32_t
 gen_stat(char *buf, uint32_t bufsz, aegis_process_t *proc)
 {
-    char *p = buf;
-    (void)bufsz;
-
-    /* pid (comm) state ppid pgid sid tty_nr tpgid ... */
-    p = pfs_u64_dec(p, proc->pid);
-    *p++ = ' ';
-    *p++ = '(';
-    p = pfs_strcpy(p, pfs_basename(proc->exe_path));
-    *p++ = ')';
-    *p++ = ' ';
-
-    switch (proc->task.state) {
-    case TASK_RUNNING: *p++ = 'R'; break;
-    case TASK_BLOCKED: *p++ = 'S'; break;
-    case TASK_ZOMBIE:  *p++ = 'Z'; break;
-    case TASK_STOPPED: *p++ = 'T'; break;
-    default:           *p++ = '?'; break;
+    char *end = pfs_end(buf, bufsz);
+    char *p = pfs_bdec(buf, end, proc->pid);
+    p = pfs_bstr(p, end, " (");
+    p = pfs_bstr(p, end, pfs_basename(proc->exe_path));
+    p = pfs_bstr(p, end, ") ");
+    p = pfs_bput(p, end, pfs_state(proc)[0]);
+    p = pfs_bput(p, end, ' ');
+    p = pfs_bdec(p, end, proc->ppid);
+    p = pfs_bput(p, end, ' ');
+    p = pfs_bdec(p, end, proc->pgid);
+    p = pfs_bput(p, end, ' ');
+    p = pfs_bdec(p, end, proc->sid);
+    /* Preserve the 51 fields. Unreported values, including tty_nr and
+     * the terminal's foreground process group (tpgid), stay zero. */
+    for (unsigned field = 7; field <= 51 && p != end; field++) {
+        p = pfs_bput(p, end, ' ');
+        if (field == 20)
+            p = pfs_bdec(p, end, pfs_threads_locked(proc));
+        else if (field == 23)
+            p = pfs_bdec(p, end, vma_size_bytes(proc));
+        else
+            p = pfs_bput(p, end, '0');
     }
-    *p++ = ' ';
-
-    p = pfs_u64_dec(p, proc->ppid);
-    *p++ = ' ';
-    p = pfs_u64_dec(p, proc->pgid);
-    *p++ = ' ';
-    /* sid=0 tty_nr=0 tpgid=0 flags=0 ... pad with zeros for remaining fields */
-    p = pfs_strcpy(p, "0 0 ");
-    p = pfs_u64_dec(p, proc->tgid);
-    p = pfs_strcpy(p, " 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n");
-
-    *p = '\0';
-    return (uint32_t)(p - buf);
+    p = pfs_bput(p, end, '\n');
+    return pfs_finish(buf, bufsz, p);
 }
 
 static uint32_t
 gen_exe(char *buf, uint32_t bufsz, aegis_process_t *proc)
 {
-    char *p = buf;
-    (void)bufsz;
-    p = pfs_strcpy(p, proc->exe_path);
-    *p++ = '\n';
-    *p = '\0';
-    return (uint32_t)(p - buf);
+    return pfs_line(buf, bufsz, proc->exe_path);
 }
 
 static uint32_t
 gen_cmdline(char *buf, uint32_t bufsz, aegis_process_t *proc)
 {
-    char *p = buf;
-    (void)bufsz;
-    p = pfs_strcpy(p, proc->exe_path);
-    *p++ = '\0'; /* NUL-terminated argv[0] */
-    return (uint32_t)(p - buf);
+    /* The terminating NUL belongs to argv[0] and counts towards file size. */
+    char *p = pfs_bstr(buf, pfs_end(buf, bufsz), proc->exe_path);
+    return pfs_finish(buf, bufsz, p) + (bufsz != 0);
+}
+
+#ifdef CONFIG_NVIDIA
+static char *
+display_timing(char *p, char *end, const struct nvidia_info *s)
+{
+    p = pfs_bstr(p, end, "refresh_millihz ");
+    p = pfs_bdec(p, end, s->refresh_millihz);
+    p = pfs_bstr(p, end, "\nvblank_ns ");
+    p = pfs_bdec(p, end, s->vblank_ns);
+    return pfs_bput(p, end, '\n');
+}
+
+static uint32_t
+gen_nvidia(char *buf, uint32_t bufsz)
+{
+    struct nvidia_info s;
+    if (!nvidia_read(&s))
+        return pfs_line(buf, bufsz, "device none");
+    char *end = pfs_end(buf, bufsz);
+    char *p = pfs_bstr(buf, end, "device GeForce RTX 5070 GB205\npci 10de:2f04 ");
+    p = pfs_bhex(p, end, s.bus, 2);
+    p = pfs_bput(p, end, ':');
+    p = pfs_bhex(p, end, s.dev, 2);
+    p = pfs_bput(p, end, '.');
+    p = pfs_bhex(p, end, s.fn, 1);
+    p = pfs_bstr(p, end, "\nsubsystem ");
+    p = pfs_bhex(p, end, s.subsystem & 0xffffu, 4);
+    p = pfs_bput(p, end, ':');
+    p = pfs_bhex(p, end, s.subsystem >> 16, 4);
+    p = pfs_bstr(p, end, "\nboot0 ");
+    p = pfs_bhex(p, end, s.boot0, 8);
+    if (s.timer_running) {
+        p = pfs_bstr(p, end, "\nptimer ");
+        p = pfs_bdec(p, end, s.timer);
+    } else {
+        p = pfs_bstr(p, end, "\nptimer unavailable");
+    }
+    p = pfs_bstr(p, end, s.framebuffer ? "\nfirmware_fb yes\n" : "\nfirmware_fb no\n");
+    if (s.timing) {
+        p = pfs_bstr(p, end, "head ");
+        p = pfs_bdec(p, end, s.head);
+        p = pfs_bstr(p, end, "\nmode ");
+        p = pfs_bdec(p, end, s.width);
+        p = pfs_bput(p, end, 'x');
+        p = pfs_bdec(p, end, s.height);
+        p = pfs_bstr(p, end, "\nscanline ");
+        p = pfs_bdec(p, end, s.scanline);
+        p = display_timing(pfs_bput(p, end, '\n'), end, &s);
+    } else {
+        p = pfs_bstr(p, end, "timing unavailable\n");
+    }
+#ifdef CONFIG_NVIDIA_PERSISTENT
+    struct nvidia_progress ce;
+    nvidia_progress_read(&ce);
+    p = pfs_bstr(p, end, "copy_engine ");
+    p = pfs_bstr(p, end, ce.failed ? "failed" : ce.running ? "active" : "offline");
+    p = pfs_bstr(p, end, "\ncopy_issued ");
+    p = pfs_bdec(p, end, ce.issued);
+    p = pfs_bstr(p, end, "\ncopy_retired ");
+    p = pfs_bdec(p, end, ce.retired);
+    p = pfs_bstr(p, end, "\ncopy_fences ");
+    p = pfs_bdec(p, end, ce.fences);
+    p = pfs_bstr(p, end, "\ncopy_verified_bursts ");
+    p = pfs_bdec(p, end, ce.bursts);
+#ifdef CONFIG_NVIDIA_COMPUTE_LIVE
+    p = pfs_bstr(p, end, "\ncompute_issued ");
+    p = pfs_bdec(p, end, ce.compute_issued);
+    p = pfs_bstr(p, end, "\ncompute_retired ");
+    p = pfs_bdec(p, end, ce.compute_retired);
+    /* A verified batch always retires four grids of each program. */
+    p = pfs_bstr(p, end, "\nfp32_add_grids ");
+    p = pfs_bdec(p, end, ce.compute_retired / 2);
+    p = pfs_bstr(p, end, "\nmatmul_grids ");
+    p = pfs_bdec(p, end, ce.compute_retired / 2);
+#endif
+#ifdef CONFIG_NVIDIA_TENSOR_TEST
+    /* Count all five grids only after their complete round passes. */
+    p = pfs_bstr(p, end, "\ntensor_rounds ");
+    p = pfs_bdec(p, end, ce.tensor_rounds);
+    p = pfs_bstr(p, end, "\ntiled_grids ");
+    p = pfs_bdec(p, end, ce.tensor_rounds * 2);
+    p = pfs_bstr(p, end, "\nhmma_grids ");
+    p = pfs_bdec(p, end, ce.tensor_rounds);
+    p = pfs_bstr(p, end, "\nq4_grids ");
+    p = pfs_bdec(p, end, ce.tensor_rounds * 2);
+#endif
+    p = pfs_bput(p, end, '\n');
+#endif
+    return pfs_finish(buf, bufsz, p);
+}
+#endif
+
+static uint32_t
+gen_display(char *buf, uint32_t bufsz)
+{
+    uint32_t w, h, pitch;
+    uint64_t phys;
+    int gpu = virtio_gpu_framebuffer(&w, &h, &pitch) != NULL;
+    if (!gpu && !fb_get_phys_info(&phys, &w, &h, &pitch))
+        return 0;
+    struct fb_stats stats;
+    fb_stats_read(&stats);
+    char *end = pfs_end(buf, bufsz);
+    char *p = pfs_bstr(buf, end, gpu ? "backend virtio-gpu\nwidth " :
+                                        "backend framebuffer\nwidth ");
+    p = pfs_bdec(p, end, w);
+    p = pfs_bstr(p, end, "\nheight ");
+    p = pfs_bdec(p, end, h);
+    p = pfs_bstr(p, end, stats.device_cursor ? "\ncursor device\n" : "\ncursor software\n");
+    const struct { const char *key; uint64_t value; } fields[] = {
+        {"frames ", stats.frames}, {"full_frames ", stats.full_frames},
+        {"bytes ", stats.bytes}, {"present_ns ", stats.present_ns},
+        {"cursor_moves ", stats.cursor_moves}, {"errors ", stats.errors}
+    };
+    for (unsigned i = 0; i < sizeof(fields)/sizeof(*fields); ++i) {
+        p = pfs_bstr(p, end, fields[i].key);
+        p = pfs_bdec(p, end, fields[i].value);
+        p = pfs_bstr(p, end, "\n");
+    }
+#ifdef CONFIG_NVIDIA
+    struct nvidia_info s;
+    if (!gpu && nvidia_read(&s) && s.timing)
+        p = display_timing(p, end, &s);
+#endif
+    return pfs_finish(buf, bufsz, p);
 }
 
 static uint32_t
 gen_meminfo(char *buf, uint32_t bufsz)
 {
-    char *p = buf;
-    (void)bufsz;
-    uint64_t total_kb = pmm_total_pages() * 4;
-    uint64_t free_kb  = pmm_free_pages()  * 4;
-
-    p = pfs_strcpy(p, "MemTotal:       ");
-    p = pfs_u64_dec(p, total_kb);
-    p = pfs_strcpy(p, " kB\n");
-
-    p = pfs_strcpy(p, "MemFree:        ");
-    p = pfs_u64_dec(p, free_kb);
-    p = pfs_strcpy(p, " kB\n");
-
-    p = pfs_strcpy(p, "MemAvailable:   ");
-    p = pfs_u64_dec(p, free_kb);
-    p = pfs_strcpy(p, " kB\n");
-
-    *p = '\0';
-    return (uint32_t)(p - buf);
+    uint64_t total_kb = pmm_total_pages() * (PAGE_SIZE / 1024);
+    uint64_t free_kb  = pmm_free_pages()  * (PAGE_SIZE / 1024);
+    char *end = pfs_end(buf, bufsz);
+    char *p = pfs_bstr(buf, end, "MemTotal:       ");
+    p = pfs_bdec(p, end, total_kb);
+    p = pfs_bstr(p, end, " kB\nMemFree:        ");
+    p = pfs_bdec(p, end, free_kb);
+    p = pfs_bstr(p, end, " kB\nMemAvailable:   ");
+    p = pfs_bdec(p, end, free_kb);
+    p = pfs_bstr(p, end, " kB\n");
+    return pfs_finish(buf, bufsz, p);
 }
 
 /* /proc/uptime — seconds since boot, derived from the 100 Hz tick counter.
@@ -428,36 +455,28 @@ static uint32_t
 gen_uptime(char *buf, uint32_t bufsz)
 {
     char *p = buf;
-    (void)bufsz;
-    uint64_t ticks = arch_get_ticks();      /* 100 Hz */
-    uint64_t sec   = ticks / 100;
-    uint64_t cs    = ticks % 100;            /* centiseconds */
-
-    p = pfs_u64_dec(p, sec);
-    *p++ = '.';
-    if (cs < 10) *p++ = '0';
-    p = pfs_u64_dec(p, cs);
-    *p++ = ' ';
-    p = pfs_u64_dec(p, sec);
-    *p++ = '.';
-    if (cs < 10) *p++ = '0';
-    p = pfs_u64_dec(p, cs);
-    *p++ = '\n';
-    *p = '\0';
-    return (uint32_t)(p - buf);
+    char *end = pfs_end(buf, bufsz);
+    uint64_t ticks = arch_get_ticks();
+    for (int i = 0; i < 2; i++) {
+        p = pfs_bdec(p, end, ticks / 100);
+        p = pfs_bput(p, end, '.');
+        p = pfs_bnum(p, end, ticks % 100, 10, 2);
+        p = pfs_bput(p, end, i ? '\n' : ' ');
+    }
+    return pfs_finish(buf, bufsz, p);
 }
 
 /* /proc/cpuinfo — processor brand + logical CPU count.  Deliberately minimal:
  * the Settings app reads "model name" and "cpus" out of this.  On x86 the
  * brand string comes from CPUID leaves 0x80000002..4 (48 bytes); the vendor
- * from leaf 0.  Non-x86 emits a generic line. */
+ * from leaf 0. On ARM64 both come from MIDR_EL1. */
 extern uint32_t g_cpu_count;   /* defined per-arch in smp.c / stubs.c */
 
 static uint32_t
 gen_cpuinfo(char *buf, uint32_t bufsz)
 {
     char *p = buf;
-    (void)bufsz;
+    char *end = pfs_end(buf, bufsz);
 
     char vendor[13] = {0};
     char brand[49]  = {0};
@@ -510,7 +529,7 @@ gen_cpuinfo(char *buf, uint32_t bufsz)
         case 0x61: vname = "Apple";     break;
         case 0xC0: vname = "Ampere";    break;
         }
-        pfs_strcpy(vendor, vname);
+        pfs_bstr(vendor, pfs_end(vendor, sizeof(vendor)), vname);
 
         /* ARM-designed cores (impl 0x41). The Raspberry Pi line is in here:
          * Pi 3 = A53, Pi 4 = A72, Pi 5 (BCM2712) = A76. */
@@ -533,14 +552,15 @@ gen_cpuinfo(char *buf, uint32_t bufsz)
             case 0xD4F: core = "Arm Neoverse-V2";    break;
             }
         }
+        char *brand_end = pfs_end(brand, sizeof(brand));
         if (core) {
-            pfs_strcpy(brand, core);
+            pfs_bstr(brand, brand_end, core);
         } else {
             /* e.g. "CPU impl 0x41 part 0xd4b" — still identifies the silicon. */
-            char *q = pfs_strcpy(brand, "CPU impl 0x");
-            q = pfs_u64_hex(q, impl, 2);
-            q = pfs_strcpy(q, " part 0x");
-            q = pfs_u64_hex(q, part, 3);
+            char *q = pfs_bstr(brand, brand_end, "CPU impl 0x");
+            q = pfs_bhex(q, brand_end, impl, 2);
+            q = pfs_bstr(q, brand_end, " part 0x");
+            q = pfs_bhex(q, brand_end, part, 3);
             *q = '\0';
         }
     }
@@ -550,20 +570,14 @@ gen_cpuinfo(char *buf, uint32_t bufsz)
     const char *bs = brand;
     while (*bs == ' ') bs++;
 
-    p = pfs_strcpy(p, "vendor_id\t: ");
-    p = pfs_strcpy(p, vendor[0] ? vendor : "unknown");
-    *p++ = '\n';
-
-    p = pfs_strcpy(p, "model name\t: ");
-    p = pfs_strcpy(p, bs[0] ? bs : "Unknown Processor");
-    *p++ = '\n';
-
-    p = pfs_strcpy(p, "cpus\t\t: ");
-    p = pfs_u64_dec(p, g_cpu_count ? g_cpu_count : 1);
-    *p++ = '\n';
-
-    *p = '\0';
-    return (uint32_t)(p - buf);
+    p = pfs_bstr(p, end, "vendor_id\t: ");
+    p = pfs_bstr(p, end, vendor[0] ? vendor : "unknown");
+    p = pfs_bstr(p, end, "\nmodel name\t: ");
+    p = pfs_bstr(p, end, bs[0] ? bs : "Unknown Processor");
+    p = pfs_bstr(p, end, "\ncpus\t\t: ");
+    p = pfs_bdec(p, end, g_cpu_count ? g_cpu_count : 1);
+    p = pfs_bput(p, end, '\n');
+    return pfs_finish(buf, bufsz, p);
 }
 
 /* /proc/smart — NVMe SMART/health (key: value lines). "device: none" when no
@@ -571,37 +585,32 @@ gen_cpuinfo(char *buf, uint32_t bufsz)
 static uint32_t
 gen_smart(char *buf, uint32_t bufsz)
 {
-    char *p = buf;
-    (void)bufsz;
 #ifdef __x86_64__
     nvme_smart_t s;
     if (nvme_smart_info(&s) == 0) {
-        p = pfs_strcpy(p, "device: nvme0\n");
-        p = pfs_strcpy(p, "health: ");
-        p = pfs_strcpy(p, s.critical_warning ? "WARNING" : "OK");
-        p = pfs_strcpy(p, "\ntemperature: ");
-        if (s.temp_c < 0) {
-            *p++ = '-';
-            p = pfs_u64_dec(p, (uint64_t)(-s.temp_c));
-        } else {
-            p = pfs_u64_dec(p, (uint64_t)s.temp_c);
+        char *end = pfs_end(buf, bufsz);
+        char *p = pfs_bstr(buf, end, "device: nvme0\nhealth: ");
+        p = pfs_bstr(p, end, s.critical_warning ? "WARNING" : "OK");
+        p = pfs_bstr(p, end, "\ntemperature: ");
+        int64_t temp = s.temp_c;
+        if (temp < 0) {
+            p = pfs_bput(p, end, '-');
+            temp = -temp;
         }
-        p = pfs_strcpy(p, "\nspare: ");
-        p = pfs_u64_dec(p, s.avail_spare);
-        p = pfs_strcpy(p, "\nused: ");
-        p = pfs_u64_dec(p, s.pct_used);
-        p = pfs_strcpy(p, "\npoweronhours: ");
-        p = pfs_u64_dec(p, s.power_on_hours);
-        p = pfs_strcpy(p, "\npowercycles: ");
-        p = pfs_u64_dec(p, s.power_cycles);
-        *p++ = '\n';
-        *p = '\0';
-        return (uint32_t)(p - buf);
+        p = pfs_bdec(p, end, temp);
+        p = pfs_bstr(p, end, "\nspare: ");
+        p = pfs_bdec(p, end, s.avail_spare);
+        p = pfs_bstr(p, end, "\nused: ");
+        p = pfs_bdec(p, end, s.pct_used);
+        p = pfs_bstr(p, end, "\npoweronhours: ");
+        p = pfs_bdec(p, end, s.power_on_hours);
+        p = pfs_bstr(p, end, "\npowercycles: ");
+        p = pfs_bdec(p, end, s.power_cycles);
+        p = pfs_bput(p, end, '\n');
+        return pfs_finish(buf, bufsz, p);
     }
 #endif
-    p = pfs_strcpy(p, "device: none\n");
-    *p = '\0';
-    return (uint32_t)(p - buf);
+    return pfs_line(buf, bufsz, "device: none");
 }
 
 /* /proc/hda — Intel HD Audio codec widget graph (pins + config-defaults +
@@ -611,15 +620,20 @@ static uint32_t
 gen_hda(char *buf, uint32_t bufsz)
 {
 #ifdef __x86_64__
-    int n = hda_dump(buf, (int)bufsz);
-    if (n > 0)
-        return (uint32_t)n;
-#else
-    (void)bufsz;   /* no HDA driver on this arch */
+    /* hda_dump reserves 96 bytes for its last line. */
+    char header[96];
+    if (bufsz < sizeof(header)) {
+        if (hda_dump(header, sizeof(header)) > 0) {
+            char *p = pfs_bstr(buf, pfs_end(buf, bufsz), header);
+            return pfs_finish(buf, bufsz, p);
+        }
+    } else {
+        int n = hda_dump(buf, (int)bufsz);
+        if (n > 0)
+            return (uint32_t)n;
+    }
 #endif
-    char *p = pfs_strcpy(buf, "no HDA codec\n");
-    *p = '\0';
-    return (uint32_t)(p - buf);
+    return pfs_line(buf, bufsz, "no HDA codec");
 }
 
 /* /proc/kbdstat — input-source event counters.  The bastion greeter
@@ -631,17 +645,15 @@ static uint32_t
 gen_kbdstat(char *buf, uint32_t bufsz)
 {
     char *p = buf;
-    (void)bufsz;
-    uint32_t ps2 = 0, usb = 0, serial = 0;
-    p = pfs_strcpy(p, "ps2=");
-#ifdef __x86_64__
+    char *end = pfs_end(buf, bufsz);
+    uint32_t ps2, usb, serial;
     kbd_stats_get(&ps2, &usb, &serial);
-#endif
-    p = pfs_u64_dec(p, ps2);
-    p = pfs_strcpy(p, " usb=");
-    p = pfs_u64_dec(p, usb);
-    p = pfs_strcpy(p, " serial=");
-    p = pfs_u64_dec(p, serial);
+    p = pfs_bstr(p, end, "ps2=");
+    p = pfs_bdec(p, end, ps2);
+    p = pfs_bstr(p, end, " usb=");
+    p = pfs_bdec(p, end, usb);
+    p = pfs_bstr(p, end, " serial=");
+    p = pfs_bdec(p, end, serial);
 #ifdef __x86_64__
     {
         /* i8042 bring-up outcome: cfg byte + what the device said.
@@ -652,49 +664,32 @@ gen_kbdstat(char *buf, uint32_t bufsz)
         };
         uint8_t cfg = 0, st = 0;
         kbd_i8042_get(&cfg, &st);
-        p = pfs_strcpy(p, "  8042: cfg=0x");
-        p = pfs_u64_hex(p, cfg, 2);
-        p = pfs_strcpy(p, " ");
-        p = pfs_strcpy(p, (st < 5) ? st_name[st] : "?");
+        p = pfs_bstr(p, end, "  8042: cfg=0x");
+        p = pfs_bhex(p, end, cfg, 2);
+        p = pfs_bstr(p, end, " ");
+        p = pfs_bstr(p, end, (st < 5) ? st_name[st] : "?");
     }
 #endif
-    *p++ = '\n';
-    *p = '\0';
-    return (uint32_t)(p - buf);
+    p = pfs_bput(p, end, '\n');
+    return pfs_finish(buf, bufsz, p);
 }
 
 static uint32_t
 gen_version(char *buf, uint32_t bufsz)
 {
-    char *p = buf;
-    (void)bufsz;
-    /* AEGIS_VERSION is injected by the Makefile from git (exact tag on
-     * release builds, dev-<hash> otherwise); string-literal concat. */
-    p = pfs_strcpy(p, "Aegis " AEGIS_VERSION "\n");
-    *p = '\0';
-    return (uint32_t)(p - buf);
+    return pfs_line(buf, bufsz, "Aegis " AEGIS_VERSION);
 }
 
 static uint32_t
 gen_kcmdline(char *buf, uint32_t bufsz)
 {
-    const char *cmdline = arch_get_cmdline();
-    char *p = buf;
-    (void)bufsz;
-    p = pfs_strcpy(p, cmdline);
-    *p++ = '\n';
-    *p = '\0';
-    return (uint32_t)(p - buf);
+    return pfs_line(buf, bufsz, arch_get_cmdline());
 }
 
 static uint32_t
 gen_scheduler(char *buf, uint32_t bufsz)
 {
-    (void)bufsz;
-    char *p = pfs_strcpy(buf, sched_policy_name());
-    *p++ = '\n';
-    *p = '\0';
-    return (uint32_t)(p - buf);
+    return pfs_line(buf, bufsz, sched_policy_name());
 }
 
 /* /proc/dmesg — kernel log ring buffer (printk history).
@@ -710,6 +705,8 @@ gen_scheduler(char *buf, uint32_t bufsz)
 static uint32_t
 gen_dmesg(char *buf, uint32_t bufsz)
 {
+    if (!bufsz)
+        return 0;
     uint32_t cap = bufsz - 1;
     uint32_t len = klog_read(buf, cap);
 
@@ -733,46 +730,100 @@ gen_dmesg(char *buf, uint32_t bufsz)
     return len;
 }
 
-/* /proc/mounts — "<device> <mountpoint> <fstype> <total_kb> <free_kb>".
- * The ext2 root line comes from the in-memory superblock via ext2_statfs.
- * The ramfs mounts (/tmp, /run) are static instances private to vfs.c
- * with no size accessor, so they get placeholder "0 0" totals — readers
- * (df) must treat total 0 as "unknown".  The initrd / underlay is
- * intentionally skipped (not a real mount, no meaningful totals). */
+/* /proc/volumes adds generation and mode to the five fields of /proc/mounts
+ * and omits mounts without a media generation. */
+static char *
+pfs_dynamic_mounts(char *p, char *end, int volumes)
+{
+    for (unsigned i = 0; i < MOUNT_MAX && p != end; i++) {
+        mount_info_t info;
+        if (!mount_info(i, &info) || (volumes && !info.generation))
+            continue;
+
+        char *q = pfs_bstr(p, end, info.source);
+        q = pfs_bput(q, end, ' ');
+        q = pfs_bstr(q, end, info.target);
+        q = pfs_bput(q, end, ' ');
+        q = pfs_bstr(q, end, info.type);
+        q = pfs_bput(q, end, ' ');
+        if (volumes) {
+            q = pfs_bdec(q, end, info.generation);
+            q = pfs_bput(q, end, ' ');
+            q = pfs_bstr(q, end, info.offline ? "offline" : info.writable ? "rw" : "ro");
+            q = pfs_bput(q, end, ' ');
+        }
+        q = pfs_bdec(q, end, info.total_kb);
+        q = pfs_bput(q, end, ' ');
+        q = pfs_bdec(q, end, info.free_kb);
+        if (q == end)
+            break;
+        p = pfs_bput(q, end, '\n');
+    }
+    return p;
+}
+
+static uint32_t
+gen_volumes(char *buf, uint32_t bufsz)
+{
+    char *p = pfs_dynamic_mounts(buf, pfs_end(buf, bufsz), 1);
+    return pfs_finish(buf, bufsz, p);
+}
+
+/* The root line comes from the active filesystem. Built-in ramfs mounts
+ * have no size accessor, so df treats their zero totals as unknown. */
 static uint32_t
 gen_mounts(char *buf, uint32_t bufsz)
 {
-    /* Largest single line, worst case:
-     *   device name (15, blkdev_t.name[16]) + ' ' (1)
-     *   + mountpoint (4) + ' ' (1) + fstype (5) + ' ' (1)
-     *   + 2 × u64 decimal (20 each) + ' ' (1) + '\n' (1)
-     *   + the trailing '\0' written after the loop (1)
-     * = 70 bytes.  Round up for slack so the guard is provably safe. */
-    enum { MOUNTS_MAX_LINE = 96 };
     char *p = buf;
-    char *end = buf + bufsz - 1;
-    uint64_t total_kb = 0;
-    uint64_t free_kb = 0;
-
-    if (g_rootfs->statfs(&total_kb, &free_kb) == 0 &&
-        (end - p) >= MOUNTS_MAX_LINE) {
+    char *end = pfs_end(buf, bufsz);
+    uint64_t total_kb = 0, free_kb = 0;
+    if (g_rootfs->statfs(&total_kb, &free_kb) == 0) {
         const char *dev = g_rootfs->devname();
-        p = pfs_strcpy(p, dev ? dev : "ext2root");
-        p = pfs_strcpy(p, " / ext2 ");
-        p = pfs_u64_dec(p, total_kb);
-        *p++ = ' ';
-        p = pfs_u64_dec(p, free_kb);
-        *p++ = '\n';
+        const char *type = g_rootfs->name;
+#ifdef CONFIG_FS_EXT2
+        if (ext2_root_journaled())
+            type = "ext3";
+#endif
+        char *q = pfs_bstr(p, end, dev ? dev : "ext2root");
+        q = pfs_bstr(q, end, " / ");
+        q = pfs_bstr(q, end, type);
+        q = pfs_bput(q, end, ' ');
+        q = pfs_bdec(q, end, total_kb);
+        q = pfs_bput(q, end, ' ');
+        q = pfs_bdec(q, end, free_kb);
+        if (q == end)
+            return pfs_finish(buf, bufsz, p);
+        p = pfs_bput(q, end, '\n');
     }
 
-    if ((end - p) >= MOUNTS_MAX_LINE)
-        p = pfs_strcpy(p, "ramfs /tmp ramfs 0 0\n");
-    if ((end - p) >= MOUNTS_MAX_LINE)
-        p = pfs_strcpy(p, "ramfs /run ramfs 0 0\n");
-
-    *p = '\0';
-    return (uint32_t)(p - buf);
+    static const char *ramfs[] = {"ramfs /tmp ramfs 0 0", "ramfs /run ramfs 0 0"};
+    for (unsigned i = 0; i < sizeof(ramfs) / sizeof(ramfs[0]); i++) {
+        char *q = pfs_bstr(p, end, ramfs[i]);
+        if (q == end)
+            return pfs_finish(buf, bufsz, p);
+        p = pfs_bput(q, end, '\n');
+    }
+    p = pfs_dynamic_mounts(p, end, 0);
+    return pfs_finish(buf, bufsz, p);
 }
+
+/* A UI hint for hotplug, independent of the privileged disk inventory.
+ * Fixed rows of slot number and opaque connection event. No hardware I/O. */
+#ifdef __x86_64__
+static uint32_t
+gen_usb_events(char *buf, uint32_t bufsz)
+{
+    char *p=buf, *end=pfs_end(buf,bufsz);
+    for (unsigned i=0; i<XHCI_MSC_MAX; ++i) {
+        char *q=pfs_bdec(p,end,i);
+        q=pfs_bput(q,end,' ');
+        q=pfs_bdec(q,end,xhci_storage_event(i));
+        if (q==end) break;
+        p=pfs_bput(q,end,'\n');
+    }
+    return pfs_finish(buf,bufsz,p);
+}
+#endif
 
 /* /proc/usbnet — live USB-ethernet (AX88179) bring-up diagnostics. The driver
  * detects the adapter and arms bulk RX but does not yet register a netdev, so
@@ -783,14 +834,7 @@ static uint32_t
 gen_usbnet(char *buf, uint32_t bufsz)
 {
     char *p = buf;
-    /* audit H7: bufsz used to be DISCARDED here, and every append below
-     * went through the unbounded pfs_* helpers. The per-port loop emits
-     * ~130 bytes per port with no ceiling, so a host controller reporting
-     * many ports walked straight off the single 4096-byte kva page this
-     * is generated into. Every write now goes through the end-bounded
-     * pfs_b* helpers, as gen_status already did. One byte is reserved for
-     * the terminating NUL stored after the loop. */
-    char *end = buf + bufsz - 1;
+    char *end = pfs_end(buf, bufsz);
 #ifdef __x86_64__
     xhci_usbnet_diag_t d;
     xhci_host_diag_t   h;
@@ -987,8 +1031,7 @@ gen_usbnet(char *buf, uint32_t bufsz)
 #else
     p = pfs_bstr(p, end, "device:     n/a (no xHCI on this architecture)\n");
 #endif
-    *p = '\0';
-    return (uint32_t)(p - buf);
+    return pfs_finish(buf, bufsz, p);
 }
 
 /* ── capability check ──────────────────────────────────────────────────── */
@@ -1084,30 +1127,33 @@ static uint32_t
 gen_tasks(char *buf, uint32_t bufsz)
 {
     char *p = buf;
-    char *end = buf + bufsz - 400;   /* per-task margin (name <=255 + fields) */
+    char *end = pfs_end(buf, bufsz);
     aegis_task_t *cur = sched_current();
-    if (!cur) { *p = '\0'; return 0; }
+    if (!cur)
+        return pfs_finish(buf, bufsz, p);
+
     irqflags_t fl = spin_lock_irqsave(&sched_lock);
     aegis_task_t *t = cur;
     do {
-        if (t->is_user && p < end) {
+        if (t->is_user) {
             aegis_process_t *proc = (aegis_process_t *)t;
-            p = pfs_u64_dec(p, proc->pid);
-            *p++ = ' ';
-            p = pfs_strcpy(p, pfs_basename(proc->exe_path));
-            p = pfs_strcpy(p, " st=");
-            p = pfs_u64_dec(p, t->state);
-            p = pfs_strcpy(p, " sc=");
-            p = pfs_u64_dec(p, t->last_syscall);
-            p = pfs_strcpy(p, " wait=");
-            p = pfs_u64_dec(p, t->waiting_for);
-            *p++ = '\n';
+            char *q = pfs_bdec(p, end, proc->pid);
+            q = pfs_bput(q, end, ' ');
+            q = pfs_bstr(q, end, pfs_basename(proc->exe_path));
+            q = pfs_bstr(q, end, " st=");
+            q = pfs_bdec(q, end, t->state);
+            q = pfs_bstr(q, end, " sc=");
+            q = pfs_bdec(q, end, t->last_syscall);
+            q = pfs_bstr(q, end, " wait=");
+            q = pfs_bdec(q, end, t->waiting_for);
+            if (q == end)
+                break;
+            p = pfs_bput(q, end, '\n');
         }
         t = t->next;
-    } while (t != cur);
+    } while (t != cur && p != end);
     spin_unlock_irqrestore(&sched_lock, fl);
-    *p = '\0';
-    return (uint32_t)(p - buf);
+    return pfs_finish(buf, bufsz, p);
 }
 
 typedef struct {
@@ -1130,10 +1176,8 @@ typedef struct {
 static uint32_t
 gen_stackshot(char *buf, uint32_t bufsz)
 {
-    (void)bufsz;
     dump_all_tasks("/proc/stackshot", 1 /* blocking — see stackshot.h */);
-    char *p = pfs_strcpy(buf, "stackshot written to kernel log (see serial / dmesg)\n");
-    return (uint32_t)(p - buf);
+    return pfs_line(buf, bufsz, "stackshot written to kernel log (see serial / dmesg)");
 }
 
 /* /proc/trace — reading it dumps the lockless trace ring (kbd inject/consume
@@ -1141,14 +1185,13 @@ gen_stackshot(char *buf, uint32_t bufsz)
 static uint32_t
 gen_trace(char *buf, uint32_t bufsz)
 {
-    (void)bufsz;
     trace_dump("/proc/trace");
-    char *p = pfs_strcpy(buf, "trace ring written to kernel log (see serial / dmesg)\n");
-    return (uint32_t)(p - buf);
+    return pfs_line(buf, bufsz, "trace ring written to kernel log (see serial / dmesg)");
 }
 
 static const procfs_root_node_t s_proc_root[] = {
     { "self",    4, S_IFDIR | 0555, (void *)0,     CAP_KIND_NULL },
+    { "display", 8, S_IFREG | 0444, gen_display,   CAP_KIND_NULL },
     { "meminfo", 8, S_IFREG | 0444, gen_meminfo,   CAP_KIND_NULL },
     { "version", 8, S_IFREG | 0444, gen_version,   CAP_KIND_NULL },
     { "cmdline", 8, S_IFREG | 0444, gen_kcmdline,  CAP_KIND_NULL },
@@ -1156,7 +1199,11 @@ static const procfs_root_node_t s_proc_root[] = {
     { "kbdstat", 8, S_IFREG | 0444, gen_kbdstat,   CAP_KIND_NULL },
     { "dmesg",   8, S_IFREG | 0440, gen_dmesg,     CAP_KIND_PROC_READ },
     { "mounts",  8, S_IFREG | 0444, gen_mounts,    CAP_KIND_NULL },
+    { "volumes",  8, S_IFREG | 0444, gen_volumes,   CAP_KIND_NULL },
     { "usbnet",  8, S_IFREG | 0444, gen_usbnet,    CAP_KIND_NULL },
+#ifdef __x86_64__
+    { "usb-events", 8, S_IFREG | 0444, gen_usb_events, CAP_KIND_NULL },
+#endif
     { "uptime",  8, S_IFREG | 0444, gen_uptime,    CAP_KIND_NULL },
     { "cpuinfo", 8, S_IFREG | 0444, gen_cpuinfo,   CAP_KIND_NULL },
     { "smart",   8, S_IFREG | 0444, gen_smart,     CAP_KIND_NULL },
@@ -1168,6 +1215,9 @@ static const procfs_root_node_t s_proc_root[] = {
      * address leak — PROC_READ, same authority as reading another task. */
     { "stackshot", 8, S_IFREG | 0440, gen_stackshot, CAP_KIND_PROC_READ },
     { "trace",   8, S_IFREG | 0440, gen_trace,     CAP_KIND_PROC_READ },
+#ifdef CONFIG_NVIDIA
+    { "nvidia",  8, S_IFREG | 0444, gen_nvidia,    CAP_KIND_NULL },
+#endif
 };
 #define PROCFS_NROOT (sizeof(s_proc_root) / sizeof(s_proc_root[0]))
 
@@ -1177,6 +1227,7 @@ static int
 procfs_dir_readdir(void *priv, uint64_t index, char *name_out, uint8_t *type_out)
 {
     procfs_dir_priv_t *dp = (procfs_dir_priv_t *)priv;
+    char *end = pfs_end(name_out, 256); /* vfs_ops_t.readdir contract */
 
     if (dp->is_fd) {
         /* /proc/[pid]/fd/ — enumerate open fds */
@@ -1204,7 +1255,7 @@ procfs_dir_readdir(void *priv, uint64_t index, char *name_out, uint8_t *type_out
         if (hit < 0)
             return -1;
         {   /* write decimal fd number into name_out */
-            char *p = pfs_u64_dec(name_out, (uint64_t)hit);
+            char *p = pfs_bdec(name_out, end, (uint64_t)hit);
             *p = '\0';
             *type_out = 8; /* DT_REG */
         }
@@ -1220,7 +1271,7 @@ procfs_dir_readdir(void *priv, uint64_t index, char *name_out, uint8_t *type_out
             8, 8, 8, 8, 8, 4  /* DT_REG=8, DT_DIR=4 */
         };
         if (index < 6) {
-            char *p = pfs_strcpy(name_out, entries[index]);
+            char *p = pfs_bstr(name_out, end, entries[index]);
             *p = '\0';
             *type_out = types[index];
             return 0;
@@ -1230,7 +1281,7 @@ procfs_dir_readdir(void *priv, uint64_t index, char *name_out, uint8_t *type_out
 
     /* /proc/ root — fixed nodes from the registry, then live PIDs. */
     if (index < PROCFS_NROOT) {
-        char *p = pfs_strcpy(name_out, s_proc_root[index].name);
+        char *p = pfs_bstr(name_out, end, s_proc_root[index].name);
         *p = '\0';
         *type_out = s_proc_root[index].dtype;
         return 0;
@@ -1250,7 +1301,7 @@ procfs_dir_readdir(void *priv, uint64_t index, char *name_out, uint8_t *type_out
         if (t->is_user && procfs_check_access(((aegis_process_t *)t)->pid) == 0) {
             if (found == pidx) {
                 aegis_process_t *proc = (aegis_process_t *)t;
-                char *p = pfs_u64_dec(name_out, proc->pid);
+                char *p = pfs_bdec(name_out, end, proc->pid);
                 *p = '\0';
                 *type_out = 4; /* DT_DIR */
                 spin_unlock_irqrestore(&sched_lock, fl);
@@ -1362,7 +1413,7 @@ procfs_open_file(uint32_t (*gen)(char *, uint32_t, aegis_process_t *),
         kva_free_pages(fp, 1);
         return -ENOENT;
     }
-    fp->len = gen(buf, 4096, proc);
+    fp->len = gen(buf, PAGE_SIZE, proc);
     spin_unlock_irqrestore(&sched_lock, fl);
     fp->refs = 1;
 
@@ -1387,7 +1438,7 @@ procfs_open_global(uint32_t (*gen)(char *, uint32_t), vfs_file_t *out)
         return -ENOMEM;
     }
     fp->buf = buf;
-    fp->len = gen(buf, 4096);
+    fp->len = gen(buf, PAGE_SIZE);
     fp->refs = 1;
 
     out->ops    = &s_procfs_file_ops;
@@ -1548,10 +1599,7 @@ procfs_stat(const char *path, k_stat_t *out)
     if (*rel == '/')
         rel++;
 
-    /* Root nodes (registry-driven — files AND the "self" directory). Sharing
-     * the one table with readdir/open means stat can never drift out of sync
-     * again: "usbnet" was missing from this list (stat ENOENT'd while open
-     * worked), and "cmdline" was too from Phase 31 until 1.2.0. */
+    /* Use the same root entries as readdir and open, including "self". */
     for (uint32_t i = 0; i < PROCFS_NROOT; i++) {
         if (pfs_streq(rel, s_proc_root[i].name)) {
             /* Same gate open() applies, so stat cannot describe a node the

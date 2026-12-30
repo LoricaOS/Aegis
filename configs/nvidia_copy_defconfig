@@ -1,0 +1,3 @@
+# QEMU diagnostic with a host-provisioned RTX 5070 copy channel.
+CONFIG_NVIDIA=y
+CONFIG_NVIDIA_COPY_TEST=y

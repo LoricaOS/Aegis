@@ -1,0 +1,37 @@
+// Aegis GB205 smoke test. Each thread writes one uint32_t sum modulo 2^32.
+.version 8.7
+.target sm_120
+.address_size 64
+
+.visible .entry aegis_add(
+    .param .u64 lhs,
+    .param .u64 rhs,
+    .param .u64 dst,
+    .param .u32 count
+)
+.reqntid 128, 1, 1
+{
+    .reg .pred %outside;
+    .reg .u32 %lane, %block, %index, %size, %x, %y, %sum;
+    .reg .u64 %a, %b, %c, %offset;
+
+    mov.u32 %lane, %tid.x;
+    mov.u32 %block, %ctaid.x;
+    mad.lo.u32 %index, %block, 128, %lane;
+    ld.param.u32 %size, [count];
+    setp.ge.u32 %outside, %index, %size;
+    @%outside ret;
+
+    ld.param.u64 %a, [lhs];
+    ld.param.u64 %b, [rhs];
+    ld.param.u64 %c, [dst];
+    mul.wide.u32 %offset, %index, 4;
+    add.u64 %a, %a, %offset;
+    add.u64 %b, %b, %offset;
+    add.u64 %c, %c, %offset;
+    ld.global.u32 %x, [%a];
+    ld.global.u32 %y, [%b];
+    add.u32 %sum, %x, %y;
+    st.global.u32 [%c], %sum;
+    ret;
+}

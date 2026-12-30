@@ -26,9 +26,12 @@
 #define FB_MAX_HEIGHT  16384u
 #define FB_MAX_PITCH   (FB_MAX_WIDTH * 4u)   /* 65536 bytes/scanline */
 
-/* fb_init — detect framebuffer from arch_get_fb_info(), map it, clear screen.
+/* fb_init — map the framebuffer and clear it or paint the initial sunrise.
  * No-op (silent) if no framebuffer was provided by GRUB. */
-void fb_init(void);
+void fb_init(int sunrise);
+/* Boot only. Replace the entire screen without claiming it from the console. */
+void fb_sunrise(int risen);
+void fb_sunrise_poll(void);
 
 /* fb_putchar — render one ASCII character to the framebuffer terminal.
  * IRQ/SMP-safe, serializes the complete cursor/parser/scroll transition.
@@ -51,6 +54,14 @@ void fb_check_amd(void);
 /* fb_available — set to 1 by fb_init() on success; 0 otherwise.
  * Checked by printk() before calling fb_write_string(). */
 extern int fb_available;
+
+/* Counters since boot. A present is one completed submission, regardless
+ * of how many rectangles it contains. Direct scanout performs no upload. */
+struct fb_stats {
+    uint64_t frames, full_frames, bytes, present_ns, cursor_moves, errors;
+    int device_cursor;
+};
+void fb_stats_read(struct fb_stats *out);
 
 /* fb_get_phys_info — return framebuffer physical address, width, height, pitch.
  * Returns 1 on success, 0 if no framebuffer available.
@@ -83,7 +94,7 @@ void fb_boot_splash_end(void);
 void panic_halt(const char *msg);
 
 /* panic_bluescreen — take over the framebuffer and display a panic screen.
- * Draws a blue background with Terminus font showing exception details.
+ * Draws exception details in Lorica Pixel on a blue background.
  * Halts the CPU (arch_disable_irq + arch_halt). Never returns.
  * Safe to call from ISR context with IRQs disabled.
  *

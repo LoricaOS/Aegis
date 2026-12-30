@@ -428,6 +428,7 @@ nvme_create_io_sq(uint16_t qid, uint64_t sq_phys, uint16_t depth,
 /* -------------------------------------------------------------------------
  * blkdev read/write callbacks — forward declarations
  * ---------------------------------------------------------------------- */
+static int nvme_flush(struct blkdev *dev);
 static int nvme_blkdev_read(struct blkdev *dev, uint64_t lba, uint32_t count,
                             void *buf);
 static int nvme_blkdev_write(struct blkdev *dev, uint64_t lba, uint32_t count,
@@ -643,6 +644,7 @@ nvme_init(void)
             s_nvme0.lba_offset  = 0;
             s_nvme0.read        = nvme_blkdev_read;
             s_nvme0.write       = nvme_blkdev_write;
+            s_nvme0.flush       = nvme_flush;
             s_nvme0.priv        = NULL;
             blkdev_register(&s_nvme0);
         }
@@ -792,13 +794,13 @@ nvme_blkdev_read(struct blkdev *dev, uint64_t lba, uint32_t count, void *buf)
  * drives that means volatile cache, which a reboot-time controller reset
  * is not guaranteed to preserve.  QEMU never loses it (host page cache),
  * so only bare metal sees the difference.  No-op when no NVMe is present. */
-void
-nvme_flush(void)
+static int
+nvme_flush(struct blkdev *dev)
 {
     nvme_sqe_t *sqe;
-
+    (void)dev;
     if (s_iosq == NULL)
-        return;
+        return -1;
 
     irqflags_t fl = spin_lock_irqsave(&nvme_lock);
     uint16_t cid = s_cid++;
@@ -815,11 +817,12 @@ nvme_flush(void)
     arch_wmb();
     *doorbell(1u, 0) = s_iosq_tail;
 
-    if (poll_cqe(s_iocq, NVME_IO_QUEUE_DEPTH,
-                 &s_iocq_head, &s_iocq_phase,
-                 doorbell(1u, 1), 1u, cid) != 0)
+    int rc = poll_cqe(s_iocq, NVME_IO_QUEUE_DEPTH, &s_iocq_head, &s_iocq_phase,
+                      doorbell(1u, 1), 1u, cid);
+    if (rc != 0)
         printk("[NVME] WARN: flush failed\n");
     spin_unlock_irqrestore(&nvme_lock, fl);
+    return rc;
 }
 
 /* nvme_write_one — write up to s_max_xfer bytes (one PRP-list command) from buf

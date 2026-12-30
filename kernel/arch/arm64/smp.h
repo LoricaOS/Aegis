@@ -38,7 +38,7 @@ extern int g_hwwatch;
 void hwwatch_arm_local(void);
 
 void smp_percpu_init_bsp(void);
-void smp_start_aps(void);      /* ponytail: BSP-only v1; PSCI CPU_ON later */
+void smp_start_aps(void);      /* Start secondary CPUs with PSCI CPU_ON. */
 
 static inline percpu_t *
 percpu_self(void)

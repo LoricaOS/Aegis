@@ -28,6 +28,7 @@ int kbd_poll(char *out);
 /* Non-destructive check: returns 1 if the keyboard ring buffer has data,
  * 0 if empty. Does NOT consume the character. Used by VFS .poll(). */
 int kbd_has_data(void);
+void kbd_flush_input(void);
 
 /* Register the foreground process group for signal delivery.
  * Called by the shell via sys_setfg (syscall 360) before waitpid.

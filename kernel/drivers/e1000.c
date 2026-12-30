@@ -69,6 +69,7 @@ static const uint16_t e1000_ids[] = {
 #define CTRL_LRST     0x00000008u
 #define CTRL_PHY_RST  0x80000000u
 #define CTRL_RST      0x04000000u
+#define STATUS_LU     0x00000002u   /* actual link, not CTRL.SLU */
 /* RCTL */
 #define RCTL_EN       0x00000002u
 #define RCTL_UPE      0x00000008u   /* unicast promiscuous */
@@ -131,19 +132,18 @@ static uint32_t  s_tx_drops;
 
 static netdev_t  s_dev;
 
-static void
-_memcpy(void *dst, const void *src, uint32_t n)
-{
-    uint8_t *d = dst;
-    const uint8_t *s = src;
-    while (n--)
-        *d++ = *s++;
-}
-
 static inline uint32_t
 e1000_read(uint32_t reg)
 {
     return *(volatile uint32_t *)(s_mmio + reg);
+}
+
+static int e1000_link_state(netdev_t *dev)
+{
+    (void)dev;
+    uint32_t status = e1000_read(E1000_STATUS);
+    if (status == UINT32_MAX) return NET_LINK_UNKNOWN;
+    return status & STATUS_LU ? NET_LINK_UP : NET_LINK_DOWN;
 }
 
 static inline void
@@ -311,6 +311,7 @@ e1000_init(void)
     s_dev.mtu  = 1500;
     s_dev.send = e1000_send;
     s_dev.poll = e1000_poll;
+    s_dev.link_state = e1000_link_state;
     s_dev.priv = NULL;
     netdev_register(&s_dev);
 
@@ -345,7 +346,7 @@ e1000_send(netdev_t *dev, const void *pkt, uint16_t len)
         }
     }
 
-    _memcpy(s_tx_buf[idx], pkt, len);
+    __builtin_memcpy(s_tx_buf[idx], pkt, len);
     s_tx_ring[idx].addr    = s_tx_buf_pa[idx];
     s_tx_ring[idx].length  = len;
     s_tx_ring[idx].cso     = 0;
@@ -387,7 +388,7 @@ e1000_poll(netdev_t *dev)
          * matching virtio-net, which has no hardware error field at all. */
         if ((st & RXD_STAT_EOP) && len >= 14u && len <= E1000_BUF_SIZE) {
             dlen = len;
-            _memcpy(rx_copy, s_rx_buf[s_rx_cur], dlen);
+            __builtin_memcpy(rx_copy, s_rx_buf[s_rx_cur], dlen);
         }
 
         /* Recycle the descriptor BEFORE delivering (delivery may TX a reply). */

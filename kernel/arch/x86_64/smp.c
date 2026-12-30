@@ -86,8 +86,8 @@ smp_percpu_init_bsp(void)
 
     /* The BSP counts as online: tlb_shootdown builds its IPI target mask
      * from g_ap_online[], so without this bit a shootdown initiated on an
-     * AP would never IPI the BSP, leaving stale TLB entries there (audit
-     * fix; latent while APs only idle).  Safe w.r.t. smp_start_aps — its
+     * AP would never IPI the BSP, leaving stale TLB entries there.
+     * Safe w.r.t. smp_start_aps — its
      * per-AP loop skips the BSP before touching g_ap_online[]. */
     g_ap_online[0] = 1;
 
@@ -208,6 +208,7 @@ smp_start_aps(void)
         }
     }
 
+    arch_xstate_activate();
     printk("[SMP] OK: %u CPUs online\n", g_cpu_count);
 
     /* Now that more than one CPU may run concurrently, tag every kernel printk
@@ -256,16 +257,11 @@ ap_entry(void)
     arch_tss_init_ap(me->cpu_id);
     arch_gdt_init_ap(me->cpu_id, arch_tss_get_base_ap(me->cpu_id));
 
-    /* Configure SYSCALL/SYSRET MSRs — per-CPU, needed for user tasks.
-     * Call the shared init function; it prints [SYSCALL] OK which is fine
-     * during AP bringup (boot oracle only runs on -machine pc with 1 CPU). */
+    /* Configure the per-CPU SYSCALL/SYSRET MSRs before running user tasks. */
     arch_syscall_init();
 
-    /* Enable SSE + FXSAVE/FXRSTOR on this AP (per-CPU CR0/CR4 bits:
-     * CR0.EM=0, CR0.MP=1, CR4.OSFXSR, CR4.OSXMMEXCPT — same call the BSP
-     * makes in kernel_main).  APs only halt today, but if SMP scheduling
-     * ever runs tasks here, ctx_switch's fxsave/fxrstor and user SSE code
-     * must not fault.  arch_sse_init prints nothing (boot oracle safe). */
+    /* SSE and FXSAVE/FXRSTOR require per-CPU CR0/CR4 setup before this AP
+     * can switch tasks or run user code. */
     arch_sse_init();
 
     /* Enable SMAP + SMEP on this AP (per-CPU CR4 bits).
@@ -314,11 +310,12 @@ ap_entry(void)
         __asm__ volatile("pause" ::: "memory");
     }
 
+    arch_xstate_activate();
+
     /* Adopt this CPU's pre-spawned idle task as our current task and switch
      * into it, mirroring sched_start on the BSP.  The idle task's body is the
      * sti/hlt loop; once we are running it, this AP's LAPIC timer drives
-     * sched_tick, which pulls runnable work off the shared run list (skipping
-     * tasks already executing on another CPU). */
+     * sched_tick, which selects runnable work under the active policy. */
     aegis_task_t *idle = (aegis_task_t *)g_percpu[my_idx].idle_task;
     if (!idle) {
         /* BSP did not pre-spawn our idle (g_cpu_count mismatch) — stay parked

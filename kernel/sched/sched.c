@@ -1,6 +1,7 @@
 #include "sched.h"
 #include "fs_ops.h"
 #include "arch.h"
+#include "cmdline.h"
 #include "kva.h"
 #include "pmm.h"
 #include "printk.h"
@@ -35,12 +36,12 @@ _Static_assert(offsetof(aegis_task_t, on_cpu) == 8,
  * 64-aligned. */
 _Static_assert(offsetof(aegis_task_t, fpu_state) == 64,
     "fpu_state must be at offset 64 — FPU_STATE_OFF in ctx_switch.asm");
-_Static_assert(sizeof(((aegis_task_t *)0)->fpu_state) == 1024,
-    "fpu_state must be the 1024-byte XSAVE area size");
+_Static_assert(sizeof(aegis_task_t) <= 4096,
+    "kernel task must fit in one TCB page");
 /* ctx_switch.asm hardcodes IS_USER_OFF to skip the FPU save/restore for
  * kernel tasks (-mno-sse: they never own live FPU state). */
-_Static_assert(offsetof(aegis_task_t, is_user) == 1108,
-    "is_user must be at offset 1108 — IS_USER_OFF in ctx_switch.asm");
+_Static_assert(offsetof(aegis_task_t, is_user) == 13,
+    "is_user must be at offset 13 — IS_USER_OFF in ctx_switch.asm");
 #endif
 
 #ifdef __aarch64__
@@ -58,6 +59,18 @@ _Static_assert(offsetof(aegis_task_t, fs_base) == 592,
 /* 16KB per task; values single-sourced in limits.h (shared with proc.c). */
 #define STACK_PAGES  AEGIS_STACK_PAGES
 #define STACK_SIZE   AEGIS_STACK_SIZE
+
+/* From saved SP upwards, in ctx_switch restore order. The first switch
+ * into a kernel thread and stackshots of suspended tasks use this layout. */
+struct switch_frame {
+#ifdef __aarch64__
+    _Alignas(16) uint64_t fp;   /* x29 */
+    uint64_t pc;                /* x30 */
+    uint64_t x27, x28, x25, x26, x23, x24, x21, x22, x19, x20;
+#else
+    uint64_t r15, r14, r13, r12, fp, rbx, pc;
+#endif
+};
 
 static uint32_t      s_next_tid = 0;
 static uint32_t      s_task_count = 0;
@@ -352,6 +365,21 @@ fair_update_min_locked(uint32_t cpu)
         rq->min_vruntime = rq->head->sched_vruntime;
 }
 
+/* Each CPU's frontier advances only as it runs work. After uneven load
+ * their absolute values can differ by hours. Carry only the service ahead
+ * of the old frontier across CPUs, including on wake and fork placement.
+ * last_cpu tracks the current time base even if stopped before dispatch. */
+static uint64_t
+fair_vruntime_on_cpu_locked(const aegis_task_t *task, uint32_t cpu)
+{
+    int prev = task->last_cpu;
+    if (prev < 0 || prev == (int)cpu)
+        return task->sched_vruntime;
+    uint64_t base = s_fair_rq[prev].min_vruntime;
+    uint64_t ahead = task->sched_vruntime > base ? task->sched_vruntime - base : 0;
+    return s_fair_rq[cpu].min_vruntime + ahead;
+}
+
 static void
 fair_insert_cpu_locked(aegis_task_t *task, uint32_t cpu)
 {
@@ -361,6 +389,8 @@ fair_insert_cpu_locked(aegis_task_t *task, uint32_t cpu)
 
     /* A fresh or long-sleeping task starts at this CPU's fairness frontier,
      * never at zero, so fork/sleep loops cannot mint extra CPU service. */
+    task->sched_vruntime = fair_vruntime_on_cpu_locked(task, cpu);
+    task->last_cpu = (int16_t)cpu;
     if (task->sched_vruntime < rq->min_vruntime)
         task->sched_vruntime = rq->min_vruntime;
 
@@ -427,7 +457,7 @@ fair_remove_locked(aegis_task_t *task)
 }
 
 static uint32_t
-fair_select_cpu_locked(aegis_task_t *task)
+fair_select_cpu_locked(aegis_task_t *task, int peer)
 {
     uint32_t best = 0;
     uint32_t best_load = fair_cpu_load(0);
@@ -443,8 +473,11 @@ fair_select_cpu_locked(aegis_task_t *task)
     }
 
     int prev = task->last_cpu;
+    /* Keep serial fork/exec locality. When one thread wakes another,
+     * prefer a free CPU over lining up behind the running thread. */
+    uint32_t slack = peer && !best_load ? 0 : 1;
     if (prev >= 0 && fair_cpu_online((uint32_t)prev) &&
-        fair_cpu_load((uint32_t)prev) <= best_load + 1)
+        fair_cpu_load((uint32_t)prev) <= best_load + slack)
         return (uint32_t)prev;
     return best;
 }
@@ -454,7 +487,20 @@ fair_enqueue_locked(aegis_task_t *task)
 {
     if (task->state != TASK_RUNNING || task->is_idle || task->sched_queued)
         return;
-    fair_insert_cpu_locked(task, fair_select_cpu_locked(task));
+    int peer = 0;
+#ifdef __x86_64__
+    aegis_task_t *cur = g_percpu[percpu_self()->cpu_id].current_task;
+    peer = task->on_cpu < 0 && task->is_user && cur && cur->is_user &&
+           ((aegis_process_t *)cur)->tgid == ((aegis_process_t *)task)->tgid;
+#endif
+    uint32_t cpu = fair_select_cpu_locked(task, peer);
+    fair_insert_cpu_locked(task, cpu);
+#ifdef __x86_64__
+    /* A short parallel job can finish before the next scheduler tick.
+     * Notify just the first arrival on an idle CPU's empty run queue. */
+    if (peer && s_fair_rq[cpu].nr_queued == 1)
+        arch_wake_idle_cpu(cpu);
+#endif
 }
 
 static void
@@ -463,9 +509,20 @@ fair_put_prev_locked(aegis_task_t *task)
     fair_account_current_locked(task);
     if (!task || task->state != TASK_RUNNING || task->is_idle)
         return;
+    fair_insert_cpu_locked(task, percpu_self()->cpu_id);
+}
+
+static void
+fair_take_locked(aegis_task_t *task)
+{
     uint32_t cpu = percpu_self()->cpu_id;
+    /* Snapshot before removal advances the source frontier. Removal must
+     * still see the source value when it takes the last queued task. */
+    uint64_t vruntime = fair_vruntime_on_cpu_locked(task, cpu);
+    fair_remove_locked(task);
+    task->sched_vruntime = vruntime;
     task->last_cpu = (int16_t)cpu;
-    fair_insert_cpu_locked(task, cpu);
+    task->sched_exec_start = arch_clock_mono_ns();
 }
 
 static aegis_task_t *
@@ -500,42 +557,14 @@ fair_pick_next_locked(aegis_task_t *cur)
                 most = s_fair_rq[cpu].nr_queued;
             }
         }
-        if (busiest != MAX_CPUS) {
+        if (busiest != MAX_CPUS)
             next = fair_pick_from_cpu_locked(busiest, (int)me);
-            if (next) {
-                uint64_t lag = next->sched_vruntime >= s_fair_rq[busiest].min_vruntime
-                             ? next->sched_vruntime - s_fair_rq[busiest].min_vruntime
-                             : 0;
-                next->sched_vruntime = s_fair_rq[me].min_vruntime + lag;
-            }
-        }
     }
 
     if (!next)
         return this_cpu_idle();
-    fair_remove_locked(next);
-    next->last_cpu = (int16_t)me;
-    next->sched_exec_start = arch_clock_mono_ns();
+    fair_take_locked(next);
     return next;
-}
-
-static int
-cmdline_sched_is(const char *wanted)
-{
-    const char *p = arch_get_cmdline();
-    while (p && *p) {
-        while (*p == ' ') p++;
-        const char *start = p;
-        while (*p && *p != ' ') p++;
-        const char prefix[] = "sched=";
-        uint32_t n = (uint32_t)(p - start);
-        uint32_t wlen = 0;
-        while (wanted[wlen]) wlen++;
-        if (n == 6 + wlen && __builtin_memcmp(start, prefix, 6) == 0 &&
-            __builtin_memcmp(start + 6, wanted, wlen) == 0)
-            return 1;
-    }
-    return 0;
 }
 
 const char *
@@ -582,17 +611,14 @@ sched_put_prev_locked(aegis_task_t *task)
 static void
 sched_take_locked(aegis_task_t *task)
 {
-    if (s_sched_policy == SCHED_POLICY_FAIR) {
-        fair_remove_locked(task);
-        task->last_cpu = (int16_t)percpu_self()->cpu_id;
-        task->sched_exec_start = arch_clock_mono_ns();
-    }
+    if (s_sched_policy == SCHED_POLICY_FAIR)
+        fair_take_locked(task);
 }
 
 void
 sched_init(void)
 {
-    if (cmdline_sched_is("rr"))
+    if (cmdline_has(arch_get_cmdline(), "sched=rr"))
         s_sched_policy = SCHED_POLICY_RR;
     else
         s_sched_policy = SCHED_POLICY_FAIR; /* default; sched=fair is explicit too */
@@ -624,50 +650,14 @@ sched_spawn_task_locked(void (*fn)(void))
     if (!task)
         return NULL;
 
-    /* Allocate stack: STACK_PAGES usable pages plus one unmapped guard page
-     * at the bottom.  Stack grows downward; the guard page causes a #PF on
-     * overflow instead of silently corrupting adjacent KVA allocations.
-     * The guard VA is permanently abandoned (bump allocator does not rewind). */
-    uint8_t *stack_region = kva_alloc_pages(STACK_PAGES + 1);
-    if (!stack_region) {
+    uint8_t *stack = kva_alloc_stack(STACK_PAGES);
+    if (!stack) {
         kva_free_pages(task, 1);
         return NULL;
     }
-    uint64_t guard_phys   = kva_page_phys(stack_region);
-    vmm_unmap_page((uint64_t)(uintptr_t)stack_region);
-    pmm_free_page(guard_phys);
-    /* Usable stack starts one page above the (now-unmapped) guard page. */
-    uint8_t *stack = stack_region + 4096UL;
 
-    /* Set up the stack to look like ctx_switch already ran.
-     * The frame layout must match the push/pop order in ctx_switch.asm/S. */
-    uint64_t *sp = (uint64_t *)(stack + STACK_SIZE);
-#ifdef __aarch64__
-    /* ARM64 ctx_switch pushes 6 pairs via stp (x19/x20 ... x29/x30).
-     * x30 (lr) = fn. Build from high to low matching ldp order:
-     * [x19][x20] [x21][x22] [x23][x24] [x25][x26] [x27][x28] [x29][x30] */
-    *--sp = 0;                          /* x20 */
-    *--sp = 0;                          /* x19 */
-    *--sp = 0;                          /* x22 */
-    *--sp = 0;                          /* x21 */
-    *--sp = 0;                          /* x24 */
-    *--sp = 0;                          /* x23 */
-    *--sp = 0;                          /* x26 */
-    *--sp = 0;                          /* x25 */
-    *--sp = 0;                          /* x28 */
-    *--sp = 0;                          /* x27 */
-    *--sp = (uint64_t)(uintptr_t)fn;   /* x30 (lr) — ret jumps here */
-    *--sp = 0;                          /* x29 (fp) */
-#else
-    /* x86-64 ctx_switch pops: r15, r14, r13, r12, rbp, rbx, then ret → fn. */
-    *--sp = (uint64_t)(uintptr_t)fn;   /* return address */
-    *--sp = 0;                          /* rbx */
-    *--sp = 0;                          /* rbp */
-    *--sp = 0;                          /* r12 */
-    *--sp = 0;                          /* r13 */
-    *--sp = 0;                          /* r14 */
-    *--sp = 0;                          /* r15 */
-#endif
+    struct switch_frame *sp = (struct switch_frame *)(stack + STACK_SIZE) - 1;
+    *sp = (struct switch_frame){ .pc = (uintptr_t)fn };
 
     task->sp               = (uint64_t)(uintptr_t)sp;
     task->stack_base       = stack;
@@ -681,6 +671,7 @@ sched_spawn_task_locked(void (*fn)(void))
     task->state            = TASK_RUNNING;
     task->wake_pending     = 0;
     task->waiting_for      = 0;
+    task->sleep_deadline   = 0;
     task->on_cpu           = -1;   /* not running on any CPU yet */
     task->last_cpu         = -1;   /* scheduler affinity: no home core yet */
     task->is_idle          = 0;
@@ -707,7 +698,7 @@ sched_spawn_task_locked(void (*fn)(void))
     return task;
 }
 
-void
+int
 sched_spawn(void (*fn)(void))
 {
     irqflags_t fl = spin_lock_irqsave(&sched_lock);
@@ -716,13 +707,14 @@ sched_spawn(void (*fn)(void))
     if (!task) {
         spin_unlock_irqrestore(&sched_lock, fl);
         printk("[SCHED] FAIL: out of memory spawning kernel task\n");
-        return;
+        return 0;
     }
 
     /* Insert into the RUNNING-only run queue. */
     run_list_insert_locked(task);
 
     spin_unlock_irqrestore(&sched_lock, fl);
+    return 1;
 }
 
 void
@@ -798,6 +790,15 @@ sched_add(aegis_task_t *task)
     if (cur && cur->is_user && task->is_user) {
         aegis_process_t *child = (aegis_process_t *)task;
         aegis_process_t *creator = (aegis_process_t *)cur;
+        /* All creation routes publish here. Either the scope scan sees
+         * this child or the child observes the stop while still private.
+         * Only the supervisor's special fork seeds a scope from outside. */
+        if (creator->login_scope) {
+            child->login_scope = creator->login_scope;
+            child->login_stop = creator->login_stop;
+            if (child->login_stop)
+                signal_enqueue_locked(task, child->login_stop);
+        }
         /* Reparenting may have changed the creator's parent while clone
          * allocated the unpublished thread. Refresh under the same lock as
          * adoption, so a new sibling cannot retain an already-dead parent. */
@@ -924,6 +925,13 @@ notify_stopped_parent_locked(aegis_task_t *task)
     }
 }
 
+/* Assembly and signal exits use the ordinary last-user shutdown rule. */
+void
+sched_exit(void)
+{
+    sched_exit_task(0);
+}
+
 /* Deferred cleanup: dying task's resources cannot be freed before ctx_switch
  * (ctx_switch writes dying->sp; the dying stack is live until the stack pointer switches).
  * Recorded in percpu_t (prev_dying_tcb/stack/stack_pages) and freed at the
@@ -931,7 +939,7 @@ notify_stopped_parent_locked(aegis_task_t *task)
  * exiting tasks simultaneously from overwriting each other's dying state. */
 
 void
-sched_exit(void)
+sched_exit_task(int init_exit)
 {
     {
         aegis_task_t *t = sched_current();
@@ -976,12 +984,12 @@ sched_exit(void)
      * on any CPU.  The prev_dying_* fields are per-CPU (only this CPU reads or
      * writes them) so no lock guards them.
      *
-     * MUST run OUTSIDE sched_lock: kva_free_pages now triggers a cross-CPU TLB
-     * shootdown (vmm_unmap_page → tlb_shootdown_kernel) which spins for every
-     * other CPU to ack the IPI.  A CPU spinning for sched_lock with IF=0 cannot
-     * ack until it gets the lock — which this CPU won't release until the
-     * shootdown completes → deadlock.  Capture the pointers under a brief
-     * irq-save (keeps percpu_self stable), then free with the lock not held. */
+     * Keep this outside sched_lock. kva_free_pages waits for every online
+     * CPU to acknowledge a TLB shootdown. Ticket waiters can acknowledge
+     * with IRQs off, but holding sched_lock throughout the broadcast
+     * would still stall scheduling on all CPUs. Capture the pointers
+     * under a brief irq-save (keeps percpu_self stable), then free with
+     * the lock released. */
     irqflags_t dfl = arch_irq_save();
     percpu_t *pc = percpu_self();
     void    *dying_stack = pc->prev_dying_stack;
@@ -992,7 +1000,7 @@ sched_exit(void)
     pc->prev_dying_tcb = NULL;
     arch_irq_restore(dfl);
     if (dying_tcb) {
-        kva_free_pages(dying_stack, dying_stack_pages);
+        kva_free_stack(dying_stack, dying_stack_pages);
         kva_free_pages(dying_tcb, dying_tcb_pages);
     }
 
@@ -1087,8 +1095,14 @@ sched_exit(void)
                 live_users = 1;
             t = t->next;
         }
-        if (!live_users) {
-            g_rootfs->sync();    /* flush dirty blocks to NVMe before exit */
+        /* A timer interrupt can power off the machine as soon as the
+         * request is visible. Finish the flush and diagnostics first. */
+        if (init_exit)
+            printk("[INIT] PID 1 exited with status %u — halting\n",
+                   (uint32_t)dying->exit_status);
+        if (init_exit || !live_users) {
+            if (g_rootfs->sync() != 0)
+                printk("[VFS] FAIL: root filesystem sync on exit\n");
             printk("[AEGIS] System halted.\n");
             arch_request_shutdown();
         }
@@ -1369,6 +1383,12 @@ sched_stop(aegis_task_t *task)
 {
     irqflags_t fl = spin_lock_irqsave(&sched_lock);
 
+    /* A kill between selecting the stop and taking sched_lock must not
+     * leave this task asleep after the last wake. */
+    if (task->is_user && (((aegis_process_t *)task)->pending_signals & (1ULL << SIGKILL))) {
+        spin_unlock_irqrestore(&sched_lock, fl);
+        return;
+    }
     aegis_task_t *cur = sched_current();
     if (task != cur) {
         /* Stopping a different task: flip state and remove from run list. */
@@ -1517,11 +1537,9 @@ sched_start(void)
      * handles the PML4 switch before iretq (same as the timer-preemption
      * first-entry path). */
 
-    /* dummy is outgoing-only: ctx_switch writes dummy.sp and fxsaves the
-     * live FPU state into dummy.fpu_state (x86), both immediately abandoned.
-     * The compiler 16-byte-aligns the local because the fpu_state member's
-     * alignment propagates to the struct — FXSAVE requires it. */
+    /* The first switch has no outgoing user register file to save. */
     aegis_task_t dummy;
+    dummy.is_user = 0;
     ctx_switch(&dummy, first);
     __builtin_unreachable();
 }
@@ -1633,6 +1651,24 @@ sched_tick(void)
     }
 }
 
+static void
+dump_saved_stack(const aegis_task_t *t)
+{
+    uint64_t sp = t->sp;
+    uint64_t base = (uintptr_t)t->stack_base;
+    uint64_t top = t->kernel_stack_top;
+    if (base < ARCH_KERNEL_VIRT_BASE || sp < base || sp >= top ||
+        sp % _Alignof(struct switch_frame) || top - sp < sizeof(struct switch_frame)) {
+        printk("    [no saved frame: sp=0x%lx]\n", sp);
+        return;
+    }
+
+    const struct switch_frame *saved = (const struct switch_frame *)sp;
+    if (saved->pc >= ARCH_KERNEL_VIRT_BASE)
+        printk("    [resume] 0x%lx\n", saved->pc);
+    print_backtrace_in_stack(saved->fp, 12, sp + sizeof(*saved), top);
+}
+
 /* dump_all_tasks — stackshot.  Walk the circular all-task list and print each
  * task's identity/state plus a kernel backtrace.  See stackshot.h for what
  * `blocking` selects and why the trylock mode is panic-path-only. */
@@ -1677,38 +1713,19 @@ dump_all_tasks(const char *reason, int blocking)
             tgid = proc->tgid;
         }
         const char *mark = (t == cur) ? " <== current" : "";
-        /* printk has no %d; on_cpu is int32 (-1 when not running on any CPU). */
-        if (t->on_cpu < 0)
-            printk("[STACKSHOT] pid=%u ppid=%u tgid=%u %s state=%u on_cpu=-1 "
-                   "sc=%u wait=%u%s\n",
-                   pid, ppid, tgid, name, t->state, t->last_syscall,
-                   t->waiting_for, mark);
-        else
-            printk("[STACKSHOT] pid=%u ppid=%u tgid=%u %s state=%u on_cpu=%u "
-                   "sc=%u wait=%u%s\n",
-                   pid, ppid, tgid, name, t->state, (uint32_t)t->on_cpu,
-                   t->last_syscall, t->waiting_for, mark);
+        int on_cpu = __atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE);
+        printk("[STACKSHOT] pid=%u ppid=%u tgid=%u %s state=%u on_cpu=%d "
+               "sc=%u wait=%u%s\n",
+               pid, ppid, tgid, name, t->state, on_cpu,
+               t->last_syscall, t->waiting_for, mark);
 
         if (t == cur) {
             print_backtrace_from((uint64_t)__builtin_frame_address(0), 12);
-        } else if (t->on_cpu >= 0) {
+        } else if (on_cpu >= 0) {
             printk("    [running on cpu%u - live stack elsewhere]\n",
-                   (uint32_t)t->on_cpu);
+                   (uint32_t)on_cpu);
         } else {
-            /* Saved ctx_switch frame.  ctx_switch pushes rbx,rbp,r12,r13,r14,r15
-             * then stores rsp into ->sp, so from the saved sp:
-             *   [+0]=r15 [+8]=r14 [+16]=r13 [+24]=r12 [+32]=rbp [+40]=rbx
-             *   [+48]=return address. */
-            uint64_t sp = t->sp;
-            if (sp >= 0xFFFFFFFF80000000ULL && !(sp & 7ULL)) {
-                uint64_t *s = (uint64_t *)sp;
-                uint64_t resume = s[6];
-                if (resume >= 0xFFFFFFFF80000000ULL)
-                    printk("    [resume] 0x%lx\n", resume);
-                print_backtrace_from(s[4], 12);
-            } else {
-                printk("    [no saved frame: sp=0x%lx]\n", sp);
-            }
+            dump_saved_stack(t);
         }
         t = t->next;
     } while (t != cur && ++n < 256);

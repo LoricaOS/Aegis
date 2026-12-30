@@ -36,6 +36,18 @@ arm64_copy_from_user:
     msr     pan, #0
     isb
 4:
+    // Futex comparisons need a single aligned word load.
+    cmp     x2, #4
+    b.ne    7f
+    orr     x3, x0, x1
+    tst     x3, #3
+    b.ne    1f
+.Luf_load4:
+    ldr     w3, [x1]
+.Luf_store4:
+    str     w3, [x0]
+    b       2f
+7:
     cmp     x2, #8
     b.lo    1f                  // short copy → byte loop only
 3:                              // 8-byte main loop
@@ -85,6 +97,18 @@ arm64_copy_to_user:
     msr     pan, #0
     isb
 4:
+    // Publish clear_child_tid to a joining thread with one word store.
+    cmp     x2, #4
+    b.ne    7f
+    orr     x3, x0, x1
+    tst     x3, #3
+    b.ne    1f
+.Lut_load4:
+    ldr     w3, [x1]
+.Lut_store4:
+    str     w3, [x0]
+    b       2f
+7:
     cmp     x2, #8
     b.lo    1f
 3:
@@ -127,10 +151,14 @@ arm64_copy_to_user:
      * __ex_table between __start_ex_table / __stop_ex_table (linker-arm64.ld). */
     .pushsection __ex_table, "a"
     .align 3
+    .quad .Luf_load4,  .Luf_fixup
+    .quad .Luf_store4, .Luf_fixup
     .quad .Luf_load8,  .Luf_fixup
     .quad .Luf_store8, .Luf_fixup
     .quad .Luf_load,   .Luf_fixup
     .quad .Luf_store,  .Luf_fixup
+    .quad .Lut_load4,  .Lut_fixup
+    .quad .Lut_store4, .Lut_fixup
     .quad .Lut_load8,  .Lut_fixup
     .quad .Lut_store8, .Lut_fixup
     .quad .Lut_load,   .Lut_fixup

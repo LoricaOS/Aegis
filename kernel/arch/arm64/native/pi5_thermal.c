@@ -43,7 +43,9 @@ pi5_thermal_report(void)
         pr_dbg("[TEMP] SoC sensor not ready\n");
         return;
     }
-    pr_dbg("[TEMP] SoC %d.%d C\n", m / 1000, (m % 1000) / 100);
+    /* Keep the sign even when the whole degrees truncate to zero. */
+    int tenths = (m < 0 ? -m : m) / 100;
+    pr_dbg("[TEMP] SoC %s%d.%d C\n", m < 0 ? "-" : "", tenths / 10, tenths % 10);
 }
 
 /* rp1_fan_set — native/rp1.c: fan speed, per-mille (0 = off .. 1000 = full). */
@@ -91,7 +93,8 @@ pi5_fan_governor(void)
     static int s_last_step = -1;
     if (s_fan_step != s_last_step) {
         s_last_step = s_fan_step;
-        printk("[FAN] SoC %d.%d C -> step %d duty %u%%\n",
-               t / 1000, (t % 1000) / 100, s_fan_step, pm / 10);
+        int tenths = (t < 0 ? -t : t) / 100;
+        printk("[FAN] SoC %s%d.%d C -> step %d duty %u%%\n",
+               t < 0 ? "-" : "", tenths / 10, tenths % 10, s_fan_step, pm / 10);
     }
 }

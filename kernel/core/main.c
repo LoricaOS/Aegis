@@ -14,6 +14,7 @@
 #endif
 
 #include "arch.h"
+#include "cmdline.h"
 #include "early_trap.h"
 #include "fs_ops.h"
 #include "printk.h"
@@ -48,9 +49,15 @@
 #include "ext2.h"
 #include "gpt.h"
 #include "xhci.h"
+#ifdef CONFIG_USB_DEBUG
+#include "usb_debug.h"
+#endif
 #include "ps2_mouse.h"
 #include "virtio_net.h"
 #include "virtio_gpu.h"
+#ifdef CONFIG_NVIDIA
+#include "nvidia/nvidia.h"
+#endif
 #include "rtl8169.h"
 #include "rtl8139.h"
 #include "e1000.h"
@@ -131,6 +138,11 @@ static int g_bootprof;   /* `bootprof` cmdline → print the per-phase [BOOTPROF
 static void
 bph(const char *name)
 {
+#if defined(CONFIG_USB_DEBUG) && !defined(CONFIG_USB_DEBUG_FTDI)
+    /* Before interrupts, give the native link a chance to send the
+     * previous driver's messages even if the next driver hangs. */
+    usb_debug_drain(2);
+#endif
     if (s_bph_n < BOOT_NPHASE) {
         s_bph[s_bph_n].name = name;
         s_bph[s_bph_n].tsc  = arch_get_cycles();
@@ -166,150 +178,44 @@ kernel_main(uint32_t mb_magic, void *mb_info)
     arch_pat_init();        /* PAT MSR: PA1=WC for framebuffer mapping       */
     early_trap_stage("arch_mm_init");
     arch_mm_init(mb_info);  /* parse multiboot2 memory map + cmdline         */
-    /* Parse boot mode + quiet flag from kernel cmdline.
-     * boot=text  → text console, no splash, printk writes to FB normally.
-     * boot=graphical quiet → splash, printk suppressed on FB. */
-    int text_mode = 0;
-    {
-        const char *cmdline = arch_get_cmdline();
-        const char *p = cmdline;
-        while (*p) {
-            if (p[0]=='b' && p[1]=='o' && p[2]=='o' && p[3]=='t' &&
-                p[4]=='=' && p[5]=='t' && p[6]=='e' && p[7]=='x' && p[8]=='t')
-                { text_mode = 1; break; }
-            p++;
-        }
-        if (!text_mode) {
-            p = cmdline;
-            while (*p) {
-                if (p[0]=='q' && p[1]=='u' && p[2]=='i' && p[3]=='e' && p[4]=='t')
-                    { printk_set_quiet(1); break; }
-                p++;
-            }
-        }
-        /* Multi-core scheduling is ON by default (APs run the scheduler).
-         * `nosmp_sched` forces it off (APs halt, BSP-only) as a safety escape
-         * hatch.  Matched as a distinct token so it does NOT collide with a
-         * bare `smp_sched` substring. */
-        {
-            const char *q = cmdline;
-            while (*q) {
-                if (q[0]=='n'&&q[1]=='o'&&q[2]=='s'&&q[3]=='m'&&q[4]=='p'&&
-                    q[5]=='_'&&q[6]=='s'&&q[7]=='c'&&q[8]=='h'&&q[9]=='e'&&q[10]=='d')
-                    { g_ap_sched_enabled = 0; break; }
-                q++;
-            }
-        }
-        /* Opt-in process-lifecycle tracing: `proc_trace` emits a [PROC] line on
-         * every fork/exec/exit.  Default off so boot output / the oracle are
-         * unchanged.  Useful for watching a multi-process app's spawn sequence. */
-        {
-            const char *q = cmdline;
-            while (*q) {
-                if (q[0]=='p'&&q[1]=='r'&&q[2]=='o'&&q[3]=='c'&&q[4]=='_'&&
-                    q[5]=='t'&&q[6]=='r'&&q[7]=='a'&&q[8]=='c'&&q[9]=='e')
-                    { g_proc_trace = 1; break; }
-                q++;
-            }
-        }
-        /* Copy-on-write fork is DEFAULT-ON. The graphical+installed-NVMe
-         * corruption that previously kept it off was root-caused (2026-06-28):
-         * sys_fb_map published the GPU's WB system-RAM framebuffer backing into
-         * every process WITHOUT marking it VMM_FLAG_SHARED, so COW fork copied
-         * it and process teardown freed it — recycling the live scanout into a
-         * kernel stack (the random #GP / reserved-bit faults). Fixed by exempting
-         * VMM_FLAG_SHARED frames from COW and teardown (see research/cow-mm/03
-         * deep-dive 7 + vmm.h). `nocow` forces the eager full-page-copy fork. */
-        {
-            const char *q = cmdline;
-            while (*q) {
-                if (q[0]=='n'&&q[1]=='o'&&q[2]=='c'&&q[3]=='o'&&q[4]=='w')
-                    { g_cow_fork = 0; break; }
-                q++;
-            }
-        }
-        /* Perf instrumentation: `perfbench_mm` prints a [PERFMM] line per fork
-         * with the address-space duplication cycle cost + page count. Default
-         * off (oracle-safe). */
-        {
-            const char *q = cmdline;
-            while (*q) {
-                if (q[0]=='p'&&q[1]=='e'&&q[2]=='r'&&q[3]=='f'&&q[4]=='b'&&
-                    q[5]=='e'&&q[6]=='n'&&q[7]=='c'&&q[8]=='h'&&q[9]=='_'&&
-                    q[10]=='m'&&q[11]=='m')
-                    { g_perfbench_mm = 1; break; }
-                q++;
-            }
-        }
-        /* `bootprof` — print the per-phase boot timing table ([BOOTPROF] lines).
-         * Off by default (the one-line [BOOT] total is always printed). */
-        {
-            const char *q = cmdline;
-            while (*q) {
-                if (q[0]=='b'&&q[1]=='o'&&q[2]=='o'&&q[3]=='t'&&q[4]=='p'&&
-                    q[5]=='r'&&q[6]=='o'&&q[7]=='f')
-                    { g_bootprof = 1; break; }
-                q++;
-            }
-        }
-        /* Demand-paged file-backed mmap is the DEFAULT (g_lazyfile=1): a
-         * MAP_PRIVATE ext2 file mapping records inode+offset and populates per
-         * page on fault instead of eager-copying the whole file at mmap time.
-         * `nolazyfile` forces the legacy eager path (A/B / safety escape).
-         * Validated reading libs from a real NVMe device (installed boot). */
-        {
-            const char *q = cmdline;
-            while (*q) {
-                if (q[0]=='n'&&q[1]=='o'&&q[2]=='l'&&q[3]=='a'&&q[4]=='z'&&
-                    q[5]=='y'&&q[6]=='f'&&q[7]=='i'&&q[8]=='l'&&q[9]=='e')
-                    { g_lazyfile = 0; break; }
-                q++;
-            }
-        }
-        /* DIAG: `hwwatch` arms DR0-3 on every CPU to trap wild writes to
-         * g_percpu[].self (SMP corruption hunt).  Default off. */
-        {
-            const char *q = cmdline;
-            while (*q) {
-                if (q[0]=='h'&&q[1]=='w'&&q[2]=='w'&&q[3]=='a'&&q[4]=='t'&&
-                    q[5]=='c'&&q[6]=='h')
-                    { g_hwwatch = 1; break; }
-                q++;
-            }
-        }
-        /* DIAG: `pmm_debug` turns on the PMM double-free sentinel — a symbolized
-         * backtrace on any free of a managed-RAM page that is already free (a
-         * double-free, a wrong-physical-frame producer). Default off so the
-         * exact-match boot oracle is unaffected. Wire this into the SMP amplifier
-         * runs (alongside smp_stress) to make the corruption class self-diagnosing.
-         * Applied after pmm_init() below (the setter just flips a flag). */
-        {
-            const char *q = cmdline;
-            while (*q) {
-                if (q[0]=='p'&&q[1]=='m'&&q[2]=='m'&&q[3]=='_'&&q[4]=='d'&&
-                    q[5]=='e'&&q[6]=='b'&&q[7]=='u'&&q[8]=='g')
-                    { pmm_set_debug(1); break; }
-                q++;
-            }
-        }
-        /* DIAG: `pmm_acct` turns on the PMM ref/unref accounting ledger
-         * (improve-mm T1) — a per-teardown scoreboard for the COW-fork
-         * refcount-under-count hunt. Default off (oracle-safe). Applied after
-         * pmm_init() (the setter just flips a flag). */
-        {
-            const char *q = cmdline;
-            while (*q) {
-                if (q[0]=='p'&&q[1]=='m'&&q[2]=='m'&&q[3]=='_'&&q[4]=='a'&&
-                    q[5]=='c'&&q[6]=='c'&&q[7]=='t')
-                    { pmm_set_acct(1); break; }
-                q++;
-            }
-        }
-        if (cmdline[0])
-            printk("[CMDLINE] OK: %s\n", cmdline);
-        else
-            printk("[CMDLINE] OK: (none)\n");
-    }
+    /* Identify the actual handoff, independently of the boot entry name. */
+    printk("[BOOT] protocol: %s\n", g_boot_limine ? "Limine" :
+           mb_magic == PVH_BOOT_MAGIC ? "PVH" :
+           mb_magic == 0x36d76289u ? "Multiboot2" : "unknown");
+    const char *cmdline = arch_get_cmdline();
+    /* Text mode always keeps the console visible, even with quiet. */
+    int text_mode = cmdline_has(cmdline, "boot=text");
+    int sunrise = !text_mode && cmdline_has(cmdline, "quiet") &&
+                  cmdline_has(cmdline, "splash=sunrise");
+    if (!text_mode && cmdline_has(cmdline, "quiet"))
+        printk_set_quiet(1);
+
+    /* AP scheduling, COW fork and demand-paged file mappings default on. */
+    if (cmdline_has(cmdline, "nosmp_sched"))
+        g_ap_sched_enabled = 0;
+    if (cmdline_has(cmdline, "nocow"))
+        g_cow_fork = 0;
+    if (cmdline_has(cmdline, "nolazyfile"))
+        g_lazyfile = 0;
+
+    /* Opt-in diagnostics must leave normal boot output unchanged. */
+    if (cmdline_has(cmdline, "proc_trace"))
+        g_proc_trace = 1;       /* [PROC] fork/exec/exit events */
+    if (cmdline_has(cmdline, "perfbench_mm"))
+        g_perfbench_mm = 1;     /* [PERFMM] fork address-space duplication cycles */
+    if (cmdline_has(cmdline, "bootprof"))
+        g_bootprof = 1;         /* [BOOTPROF] per-phase timings */
+    if (cmdline_has(cmdline, "hwwatch"))
+        g_hwwatch = 1;          /* trap writes to g_percpu[].self */
+    if (cmdline_has(cmdline, "pmm_debug"))
+        pmm_set_debug(1);       /* double-free sentinel */
+    if (cmdline_has(cmdline, "pmm_acct"))
+        pmm_set_acct(1);        /* page ref/unref ledger */
+
+    if (cmdline && *cmdline)
+        printk("[CMDLINE] OK: %s\n", cmdline);
+    else
+        printk("[CMDLINE] OK: (none)\n");
     early_trap_stage("pmm_init");
     pmm_init();             /* bitmap allocator — [PMM] OK                   */
     early_trap_stage("vmm_init");
@@ -319,23 +225,17 @@ kernel_main(uint32_t mb_magic, void *mb_info)
     kasan_init();           /* [KASAN] OK (KASAN=1 build only; else no-op)    */
 #ifdef KASAN
     /* `kasantest` cmdline token: prove the instrumentation catches an OOB. */
-    {
+    if (cmdline_has(cmdline, "kasantest")) {
         extern void kasan_selftest(void);
-        const char *q = arch_get_cmdline();
-        for (; *q; q++)
-            if (q[0]=='k'&&q[1]=='a'&&q[2]=='s'&&q[3]=='a'&&q[4]=='n'&&
-                q[5]=='t'&&q[6]=='e'&&q[7]=='s'&&q[8]=='t') { kasan_selftest(); break; }
+        kasan_selftest();
     }
 #endif
     ubsan_init();           /* [UBSAN] OK (UBSAN=1 build only; else no-op)    */
 #ifdef UBSAN
     /* `ubsantest` cmdline token: prove the instrumentation catches UB. */
-    {
+    if (cmdline_has(cmdline, "ubsantest")) {
         extern void ubsan_selftest(void);
-        const char *q = arch_get_cmdline();
-        for (; *q; q++)
-            if (q[0]=='u'&&q[1]=='b'&&q[2]=='s'&&q[3]=='a'&&q[4]=='n'&&
-                q[5]=='t'&&q[6]=='e'&&q[7]=='s'&&q[8]=='t') { ubsan_selftest(); break; }
+        ubsan_selftest();
     }
 #endif
     bph("mem");
@@ -348,9 +248,9 @@ kernel_main(uint32_t mb_magic, void *mb_info)
      * pool stays available for device DMA. No-op on a <=4GB machine. */
     pmm_set_alloc_high_pref(1);
     arch_set_master_pml4(vmm_get_master_pml4()); /* store master PML4 for ISR/SYSCALL */
-    fb_init();              /* linear framebuffer — [FB] OK or silent        */
+    fb_init(sunrise);       /* replace firmware output in one blit          */
     bph("fb");
-    if (!text_mode)
+    if (!text_mode && !sunrise)
         fb_boot_splash();   /* draw logo immediately (graphical boot only)   */
     cap_init();             /* capability stub — [CAP] OK                    */
     smp_percpu_init_bsp();  /* per-CPU data — [SMP] OK                       */
@@ -364,6 +264,8 @@ kernel_main(uint32_t mb_magic, void *mb_info)
     pic_init();             /* remap 8259A — [PIC] OK                        */
     pit_init();             /* 100 Hz timer — [PIT] OK                       */
     poll_sources_init();    /* register per-tick device pollers (silent)     */
+    if (sunrise && fb_available)
+        poll_source_register(fb_sunrise_poll, POLL_PRIO_CONSOLE, "sunrise");
     kbd_init();             /* PS/2 keyboard — [KBD] OK                      */
     ps2_mouse_init();       /* PS/2 mouse — [MOUSE] OK                       */
     arch_gdt_init();        /* ring-3 GDT + TSS descriptors — [GDT] OK       */
@@ -382,6 +284,10 @@ kernel_main(uint32_t mb_magic, void *mb_info)
         uint64_t mod3_phys = 0, mod3_size = 0;
         arch_get_module(&mod_phys, &mod_size);
         ramdisk_init(mod_phys, mod_size);    /* ramdisk0 = rootfs */
+        /* A supplied live image must survive the copy. If it failed, stop
+         * before starting persistent hardware or probing an installed OS. */
+        if (mod_size && !blkdev_get("ramdisk0"))
+            panic_halt("[BOOT] could not load supplied root filesystem");
         arch_get_module2(&mod2_phys, &mod2_size);
         ramdisk_init2(mod2_phys, mod2_size); /* ramdisk1 = ESP image */
         arch_get_module3(&mod3_phys, &mod3_size);
@@ -403,29 +309,20 @@ kernel_main(uint32_t mb_magic, void *mb_info)
         }
     }
 
-    vfs_init();             /* [VFS] OK + [INITRD] OK                        */
+    vfs_init();
     console_init();         /* register stdout device (silent)               */
     /* `mounttest` cmdline: exercise the mount table + VFS routing end to end. */
-    {
+    if (cmdline_has(cmdline, "mounttest")) {
         extern void mount_selftest(void);
-        const char *q = arch_get_cmdline();
-        for (; *q; q++)
-            if (q[0]=='m'&&q[1]=='o'&&q[2]=='u'&&q[3]=='n'&&q[4]=='t'&&
-                q[5]=='t'&&q[6]=='e'&&q[7]=='s'&&q[8]=='t') { mount_selftest(); break; }
+        mount_selftest();
     }
-    /* `socktest` cmdline: prove the lazy UDP-ring alloc/free contract. */
-    {
-        extern void sock_selftest(void);
-        const char *q = arch_get_cmdline();
-        for (; *q; q++)
-            if (q[0]=='s'&&q[1]=='o'&&q[2]=='c'&&q[3]=='k'&&q[4]=='t'&&
-                q[5]=='e'&&q[6]=='s'&&q[7]=='t') {
 #ifdef CONFIG_NET
-                    sock_selftest();
-#endif
-                    break;
-                }
+    /* `socktest` cmdline: prove the lazy UDP-ring alloc/free contract. */
+    if (cmdline_has(cmdline, "socktest")) {
+        extern void sock_selftest(void);
+        sock_selftest();
     }
+#endif
     bph("fs-base");
     acpi_init();            /* parse MCFG+MADT — [ACPI] OK                   */
     bph("acpi");
@@ -458,10 +355,25 @@ kernel_main(uint32_t mb_magic, void *mb_info)
     bph("intr+calib");
     pcie_init();            /* enumerate PCIe devices — [PCIE] OK            */
     bph("pcie");
+#ifdef CONFIG_USB_DEBUG
+    /* USB first in a development build. One deadline covers all ports. */
+    xhci_init();
+    usb_debug_boot();
+    bph("usb-debug");
+#endif
     fb_check_amd();         /* warn if AMD GPU present but no UEFI fb tag    */
-    virtio_gpu_init();      /* virtio-gpu 2D scanout — [GPU] OK or silent    */
+    virtio_gpu_init(sunrise); /* keep the firmware screen through unlock    */
+#if defined(CONFIG_NVIDIA) && !defined(CONFIG_NVIDIA_PERSISTENT)
+    nvidia_init();
+#endif
+#ifdef CONFIG_NVIDIA_COPY_TEST
+    nvidia_copy_test();
+#endif
     virtio_rng_init();      /* virtio-rng entropy — [RNG] mix or silent skip */
 #ifdef CONFIG_NVME
+#if defined(CONFIG_USB_DEBUG) && !defined(CONFIG_USB_DEBUG_FTDI)
+    usb_debug_drain(2);
+#endif
     nvme_init();            /* NVMe block device — [NVME] OK or silent skip  */
 #endif
 #ifdef CONFIG_AHCI
@@ -494,8 +406,10 @@ kernel_main(uint32_t mb_magic, void *mb_info)
     hv_kvp_init();          /* Hyper-V KVP/data-exchange IC → guest OS info to host; silent if absent */
 #endif
     bph("dev-probe");
-    /* USB input/storage must exist before an encrypted-root prompt. */
+#ifndef CONFIG_USB_DEBUG
+    /* USB input/storage must exist before the root prompt. */
     xhci_init();
+#endif
     gpt_scan("nvme0");      /* GPT partitions — [GPT] OK or silent (no NVMe) */
     gpt_scan("sata0");      /* GPT on AHCI/SATA — silent if absent           */
     gpt_scan("vblk0");      /* GPT on virtio-blk — silent if absent          */
@@ -503,14 +417,21 @@ kernel_main(uint32_t mb_magic, void *mb_info)
     gpt_scan("pvscsi0");    /* GPT on VMware PVSCSI — silent if absent        */
     gpt_scan("hvdisk0");    /* GPT on Hyper-V StorVSC — silent if absent      */
     gpt_scan("pmem0");      /* GPT on virtio-pmem — silent if absent         */
-    gpt_scan("usb0");       /* GPT on USB mass storage — silent if absent    */
+    /* Discover data partitions on every attached stick, without adding
+     * additional removable devices to the automatic root selection order. */
+    for (unsigned i=0; i<XHCI_MSC_MAX; i++) {
+        char name[]="usb0";
+        name[3]+=(char)i;
+        gpt_scan(name);
+    }
     /* Mount ext2 root filesystem.
      * If a ramdisk module is present (live USB/CDROM boot), ALWAYS use it —
      * never silently pick up an NVMe install which may be stale or broken.
      * Only mount NVMe when no ramdisk exists (installed system booting
      * from its own disk without GRUB modules). */
+    int mounted = 1;
     if (blkdev_get("ramdisk0")) {
-        g_rootfs->mount("ramdisk0");
+        mounted = g_rootfs->mount("ramdisk0") == 0;
     } else if (mount_disk_root("nvme0p1") == 0) {
         /* installed system on NVMe */
     } else if (mount_disk_root("sata0p1") == 0) {
@@ -538,8 +459,12 @@ kernel_main(uint32_t mb_magic, void *mb_info)
     } else if (mount_disk_root("usb0") == 0) {
         /* whole-disk ext2 on USB */
     } else {
-        printk("[VFS] WARN: no ramdisk and no Aegis root on NVMe/virtio-blk — running from initrd only\n");
+        mounted = 0;
+        printk("[VFS] WARN: no root filesystem found\n");
     }
+    /* The root prompt owns the screen until a mount succeeds. */
+    if (sunrise && mounted)
+        fb_sunrise(1);
     cap_policy_load();      /* load /etc/aegis/caps.d/ — must be after ext2  */
     g_rootfs->anchors_reload();  /* register /etc/aegis/anchors install-anchors    */
     cap_anchor_audit();     /* WARN if a granting anchor isn't write-protected */
@@ -556,9 +481,19 @@ kernel_main(uint32_t mb_magic, void *mb_info)
     rtl8139_init();         /* RTL8139 NIC — [NET] OK or silent skip        */
     e1000_init();           /* Intel e1000 NIC — [NET] OK or silent skip    */
     vmxnet3_init();         /* VMware vmxnet3 NIC — [NET] OK or silent skip  */
-    iwl_ax200_init();       /* Intel Wi-Fi 6 AX200 — Phase 1 bring-up or skip */
+    /* The current station only registers when no wired eth0 exists.
+     * Mark that registration, not every machine that happens to have a radio. */
+    netdev_t *wired = netdev_get("eth0");
+    iwl_ax200_init();
+    if (!wired) {
+        netdev_t *station = netdev_get("eth0");
+        if (station) station->wireless = 1;
+    }
 #endif
 #ifdef CONFIG_AUDIO_HDA
+#if defined(CONFIG_USB_DEBUG) && !defined(CONFIG_USB_DEBUG_FTDI)
+    usb_debug_drain(2);
+#endif
     hda_init();             /* Intel HD Audio — [HDA] OK or silent skip      */
 #endif
 #ifdef CONFIG_PVPANIC
@@ -577,15 +512,14 @@ kernel_main(uint32_t mb_magic, void *mb_info)
     /* One idle task per online AP (only when AP scheduling is enabled), so
      * every CPU has its own hlt fallback and two idle CPUs never adopt the
      * same task.  Pre-spawned here (BSP's sched_current() is valid) so the APs
-     * can adopt theirs in ap_entry.  Skipped when APs halt (default) — no
-     * point allocating idle TCBs/stacks the parked APs never use. */
+     * can adopt theirs in ap_entry. With nosmp_sched the APs stay parked. */
     if (g_ap_sched_enabled)
         for (uint32_t c = 1; c < MAX_CPUS; c++)
             if (g_ap_online[c])
                 sched_spawn_idle_for(c, task_idle);
     bph("sched");
     /* Boot stopwatch readout + per-phase breakdown (µs per phase, ms total).
-     * kernel entry → here = all in-kernel init done, about to enter ring 3.
+     * kernel entry → here, before loading init and any persistent GPU.
      * Guard on a calibrated TSC (0 without invariant). */
     if (arch_tsc_hz()) {
         uint64_t mhz = arch_tsc_hz() / 1000000;
@@ -599,10 +533,20 @@ kernel_main(uint32_t mb_magic, void *mb_info)
         }
     }
     proc_spawn_init();      /* spawn init user process in ring 3             */
+#ifdef CONFIG_AUDIO_HDA
+    hda_start_jack_monitor();
+#endif
+#ifdef CONFIG_NVIDIA_PERSISTENT
+    /* A missing or invalid init halts the boot without a shutdown path.
+     * Only leave firmware running once PID 1 can request its teardown.
+     * The scheduler still holds userspace until the worker is ready. */
+    nvidia_init();
+    nvidia_worker_start();
+#endif
     /* All TCBs and stacks are in kva range at this point —
      * safe to remove the identity map. */
     vmm_teardown_identity(); /* pml4[0] = 0, CR3 reload — [VMM] OK          */
-    fb_boot_splash_end();   /* clear splash, unlock FB — all kernel init done */
+    fb_boot_splash_end();   /* leave the last frame in place for userland */
     /* Arm the BSP's LAPIC preemption timer (vector 0x30, ~100 Hz) BEFORE
      * sched_start so a tick is guaranteed no matter which task runs first —
      * preemption must not depend on task_idle ever being scheduled (the PIT
@@ -617,26 +561,11 @@ kernel_main(uint32_t mb_magic, void *mb_info)
      * lapic_timer_init in ap_entry), so the shared PIT channel 2 is free.
      * lapic_timer_init prints nothing — boot oracle unaffected. */
     lapic_timer_init();
-    /* `perfbench_fs` cmdline token: ext2 large-file write/read throughput on
-     * the root.  Run HERE (after lapic_timer_init calibrates the TSC) so the
-     * bench can time with arch_get_cycles()/arch_tsc_hz(); earlier in boot the
-     * TSC frequency is still 0.  ext2 is mounted, BSP single-threaded, IF=0 —
-     * safe.  Gated by the token so the boot oracle never sees it. */
-    {
-        const char *q = arch_get_cmdline();
-        while (*q) {
-            if (q[0]=='p'&&q[1]=='e'&&q[2]=='r'&&q[3]=='f'&&q[4]=='b'&&
-                q[5]=='e'&&q[6]=='n'&&q[7]=='c'&&q[8]=='h'&&q[9]=='_'&&
-                q[10]=='f'&&q[11]=='s')
-                {
 #ifdef CONFIG_FS_EXT2
-                    ext2_perfbench();   /* ext2-specific block-cache benchmark */
+    /* Run after LAPIC timer calibration so the benchmark can use the TSC. */
+    if (cmdline_has(cmdline, "perfbench_fs"))
+        ext2_perfbench();
 #endif
-                    break;
-                }
-            q++;
-        }
-    }
     sched_start();          /* prints [SCHED] OK, switches into first task   */
     /* UNREACHABLE — sched_start() never returns */
     __builtin_unreachable();

@@ -4,6 +4,8 @@
 
 #include <stdint.h>
 
+#define LAPIC_IDLE_WAKE_VECTOR 0x31
+
 void     lapic_init(void);
 void     lapic_init_ap(void);
 uint8_t  lapic_id(void);

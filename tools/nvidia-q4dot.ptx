@@ -1,0 +1,168 @@
+// GGML Q4_K x Q8_K, scalar decode. Eight lanes reproduce the AVX2
+// integer partials and FMA order for each output. W[n,k] is unchanged.
+// Each activation block is 292 bytes (float, 256 i8, 16 i16).
+.version 8.7
+.target sm_120
+.address_size 64
+
+.visible .entry aegis_q4dot(
+    .param .u64 lhs,
+    .param .u64 rhs,
+    .param .u64 dst,
+    .param .u32 m,
+    .param .u32 n,
+    .param .u32 k
+)
+.reqntid 128, 1, 1
+.maxnreg 32
+{
+    .reg .pred %out, %more, %higher, %leader, %direct, %down;
+    .reg .u32 %mode, %tile, %bits, %rowmask;
+    .reg .u32 %thread, %cta, %row, %rows, %lane, %mask, %count, %offset;
+    .reg .u32 %ls, %lm, %tail, %hs, %hm, %tmp, %shift, %mins;
+    .reg .u32 %raw, %ql, %qh, %s0, %s1, %sc, %j;
+    .reg .s32 %a0, %a1, %a2, %a3, %mi, %x0, %x1, %p0, %p1, %dot;
+    .reg .u64 %a, %w, %c, %ax, %aw, %b;
+    .reg .b16 %half;
+    .reg .f32 %dx, %d, %dm, %v, %sum, %bias, %other;
+
+    mov.u32 %thread, %tid.x;
+    mov.u32 %cta, %ctaid.x;
+    shr.u32 %row, %thread, 3;
+    mad.lo.u32 %row, %cta, 16, %row;
+    ld.param.u32 %rows, [n];
+    setp.ge.u32 %out, %row, %rows;
+    vote.sync.ballot.b32 %mask, !%out, 0xffffffff;
+    @%out ret;
+    and.b32 %lane, %thread, 7;
+    ld.param.u64 %a, [lhs];
+    ld.param.u64 %w, [rhs];
+    ld.param.u64 %c, [dst];
+    ld.param.u32 %count, [k];
+    mad.wide.u32 %c, %row, 4, %c;
+
+    // m=1: a contiguous matrix. Otherwise the worker supplies one entry
+    // per matrix, with its 40-bit weight address below the input byte
+    // offset. Gate and up read the route's token. Down reads a private
+    // pair of Q8_K blocks. Each CTA covers 16 rows of one matrix.
+    ld.param.u32 %mode, [m];
+    setp.eq.u32 %direct, %mode, 1;
+    @%direct bra.uni matrix;
+    setp.eq.u32 %down, %count, 512;
+    selp.u32 %bits, 7, 5, %down;
+    selp.u32 %rowmask, 2047, 511, %down;
+    shr.u32 %tile, %cta, %bits;
+    mad.wide.u32 %w, %tile, 8, %w;
+    ld.global.u64 %aw, [%w];
+    and.b64 %w, %aw, 0xffffffffff;
+    shr.u64 %ax, %aw, 40;
+    add.u64 %a, %a, %ax;
+    and.b32 %row, %row, %rowmask;
+matrix:
+    shr.u32 %count, %count, 8;
+    mul.lo.u32 %offset, %row, %count;
+    mad.wide.u32 %w, %offset, 144, %w;
+    and.b32 %offset, %lane, 3;
+    mad.wide.u32 %b, %offset, 8, %a;
+    setp.ge.u32 %higher, %offset, 2;
+    and.b32 %shift, %offset, 1;
+    shl.b32 %shift, %shift, 4;
+    mov.f32 %sum, 0f00000000;
+    mov.f32 %bias, 0f00000000;
+
+block:
+    ld.global.f32 %dx, [%a];
+    ld.global.b16 %half, [%w];
+    cvt.f32.f16 %d, %half;
+    ld.global.b16 %half, [%w+2];
+    cvt.f32.f16 %dm, %half;
+    ld.global.u32 %ls, [%w+4];
+    ld.global.u32 %lm, [%w+8];
+    ld.global.u32 %tail, [%w+12];
+    // Decode four upper scales and minima at once. The original top two
+    // bits become bits 5:4 in each byte of the upper groups.
+    shr.u32 %hs, %ls, 2;
+    and.b32 %hs, %hs, 0x30303030;
+    and.b32 %tmp, %tail, 0x0f0f0f0f;
+    or.b32 %hs, %hs, %tmp;
+    shr.u32 %hm, %lm, 2;
+    and.b32 %hm, %hm, 0x30303030;
+    shr.u32 %tmp, %tail, 4;
+    and.b32 %tmp, %tmp, 0x0f0f0f0f;
+    or.b32 %hm, %hm, %tmp;
+    and.b32 %ls, %ls, 0x3f3f3f3f;
+    and.b32 %lm, %lm, 0x3f3f3f3f;
+
+    // Each of four bias lanes covers two groups of 32 activations.
+    ld.global.s16 %a0, [%b+260];
+    ld.global.s16 %a1, [%b+262];
+    ld.global.s16 %a2, [%b+264];
+    ld.global.s16 %a3, [%b+266];
+    selp.u32 %mins, %hm, %lm, %higher;
+    shr.u32 %mins, %mins, %shift;
+    and.b32 %s0, %mins, 255;
+    bfe.u32 %s1, %mins, 8, 8;
+    add.s32 %a0, %a0, %a1;
+    add.s32 %a2, %a2, %a3;
+    mul.lo.s32 %mi, %a0, %s0;
+    mad.lo.s32 %mi, %a2, %s1, %mi;
+    neg.f32 %dm, %dm;
+    mul.rn.f32 %dm, %dx, %dm;
+    cvt.rn.f32.s32 %v, %mi;
+    fma.rn.f32 %bias, %dm, %v, %bias;
+
+    mad.wide.u32 %ax, %lane, 4, %a;
+    mad.wide.u32 %aw, %lane, 4, %w;
+    mov.s32 %dot, 0;
+    mov.u32 %j, 0;
+pair:
+    .pragma "nounroll";
+    ld.global.u32 %raw, [%aw+16];
+    ld.global.s32 %x0, [%ax+4];
+    ld.global.s32 %x1, [%ax+36];
+    and.b32 %ql, %raw, 0x0f0f0f0f;
+    shr.u32 %qh, %raw, 4;
+    and.b32 %qh, %qh, 0x0f0f0f0f;
+    dp4a.s32.s32 %p0, %ql, %x0, 0;
+    dp4a.s32.s32 %p1, %qh, %x1, 0;
+    setp.ge.u32 %more, %j, 2;
+    selp.u32 %sc, %hs, %ls, %more;
+    and.b32 %tmp, %j, 1;
+    shl.b32 %tmp, %tmp, 4;
+    shr.u32 %sc, %sc, %tmp;
+    and.b32 %s0, %sc, 255;
+    bfe.u32 %s1, %sc, 8, 8;
+    mad.lo.s32 %dot, %p0, %s0, %dot;
+    mad.lo.s32 %dot, %p1, %s1, %dot;
+    add.u64 %ax, %ax, 64;
+    add.u64 %aw, %aw, 32;
+    add.u32 %j, %j, 1;
+    setp.lt.u32 %more, %j, 4;
+    @%more bra pair;
+
+    mul.rn.f32 %d, %dx, %d;
+    cvt.rn.f32.s32 %v, %dot;
+    fma.rn.f32 %sum, %d, %v, %sum;
+    add.u64 %a, %a, 292;
+    add.u64 %b, %b, 292;
+    add.u64 %w, %w, 144;
+    sub.u32 %count, %count, 1;
+    setp.ne.u32 %more, %count, 0;
+    @%more bra block;
+
+    // AVX2 horizontal reduce: 8 -> 4 -> 2 -> 1, plus 4 -> 2 -> 1.
+    shfl.sync.bfly.b32 %other, %sum, 4, 31, %mask;
+    add.rn.f32 %sum, %sum, %other;
+    shfl.sync.bfly.b32 %other, %sum, 2, 31, %mask;
+    add.rn.f32 %sum, %sum, %other;
+    shfl.sync.bfly.b32 %other, %bias, 2, 31, %mask;
+    add.rn.f32 %bias, %bias, %other;
+    shfl.sync.bfly.b32 %other, %sum, 1, 31, %mask;
+    add.rn.f32 %sum, %sum, %other;
+    shfl.sync.bfly.b32 %other, %bias, 1, 31, %mask;
+    add.rn.f32 %bias, %bias, %other;
+    add.rn.f32 %sum, %sum, %bias;
+    setp.eq.u32 %leader, %lane, 0;
+    @%leader st.global.f32 [%c], %sum;
+    ret;
+}

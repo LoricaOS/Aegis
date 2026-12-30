@@ -4,8 +4,10 @@
 #include <stdint.h>
 
 /* printk — route formatted output to serial and VGA.
- * Supports: %s (string), %c (char), %u (uint32_t), %lu (uint64_t),
- *           %x (hex uint32_t), %lx (hex uint64_t), %% (literal %). */
+ * Supports: %s (string), %c (char), %d and %i (int), %ld (int64_t),
+ *           %u (uint32_t), %lu (uint64_t),
+ *           %x (hex uint32_t, %01x..%09x for zero-padded minimum width),
+ *           %lx (hex uint64_t), %% (literal %). */
 void printk(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 /* pr_dbg — diagnostic / bring-up logging. Compiles to NOTHING in normal builds;
@@ -47,6 +49,12 @@ int  printk_get_quiet(void);
  * bytes) is returned.  Returns the number of bytes written.  Takes
  * printk_lock internally — do not call from a path that holds it. */
 uint32_t klog_read(char *buf, uint32_t bufsz);
+
+#ifdef CONFIG_USB_DEBUG
+/* Nonblocking copy for the USB log reader. Advances its private cursor.
+ * Returns -1 when busy, -2 if the cursor was advanced past lost bytes. */
+int klog_read_since(uint64_t *cursor, uint8_t *buf, unsigned size);
+#endif
 
 /* printk_emit_bytes — write a raw byte buffer to the console sinks (serial,
  * plus VGA/FB if allow_screen and not quiet) under printk_lock.  This is the

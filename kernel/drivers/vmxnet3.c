@@ -23,6 +23,7 @@
 #include "printk.h"
 #include "spinlock.h"
 #include "../lib/string.h"
+#include "../limits.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -45,6 +46,8 @@
 
 #define CMD_ACTIVATE_DEV 0xCAFE0000u
 #define CMD_RESET_DEV    0xCAFE0002u
+#define CMD_GET_LINK     0xF00D0002u
+#define VMXNET3_LINK_UP  0x1u
 
 #define VMXNET3_REV1_MAGIC  0xbabefee1u
 #define VMXNET3_IC_DISABLE_ALL 0x1u
@@ -57,10 +60,16 @@
 /* Ring sizes (must be multiples of 32). */
 #define TX_RING   32u
 #define TX_COMP   32u
-#define RX0_RING  32u
+/* Only a HEAD can start a packet. At MTU 1500 one HEAD holds the whole
+ * frame; extra BODYs don't help when 50+ ACKs arrive between 100 Hz polls.
+ * Keep room for bursts without increasing the work per interrupt. */
+#define RX0_RING  96u
 #define RX1_RING  32u
-#define RX_COMP   64u
+#define RX_COMP   (RX0_RING + RX1_RING)
+#define RX_POLL_BUDGET 64u
 #define BUF_LEN   2048u
+_Static_assert(RX0_RING % 32 == 0 && RX1_RING % 32 == 0, "RX ring alignment");
+_Static_assert(2 * BUF_LEN == AEGIS_PAGE_SIZE, "Two RX buffers per DMA page");
 
 /* ── DriverShared ABI structs (QEMU hw/net/vmxnet3.h) ─────────────────────── */
 typedef struct __attribute__((packed)) {
@@ -151,6 +160,7 @@ _Static_assert(sizeof(vmxnet3_rx_queue_desc_t) == 256, "RxQueueDesc");
 /* Ring descriptors (16 bytes each), accessed via explicit words. */
 typedef struct __attribute__((packed)) { uint64_t addr; uint32_t word2, word3; } vmxnet3_desc_t;
 typedef struct __attribute__((packed)) { uint32_t w0, w1, w2, w3; } vmxnet3_comp_t;
+_Static_assert(sizeof(vmxnet3_comp_t) * RX_COMP <= AEGIS_PAGE_SIZE, "RX completion ring");
 
 /* ── Driver state ─────────────────────────────────────────────────────────── */
 static volatile uint8_t *s_bar0, *s_bar1;
@@ -175,8 +185,35 @@ static int alloc_dma(uint64_t *pa, uintptr_t *va)
     void *p = kva_alloc_pages_low(1);
     if (!p) return -1;
     *va = (uintptr_t)p; *pa = kva_page_phys(p);
-    uint8_t *z=(uint8_t*)*va; for (uint32_t i=0;i<4096;i++) z[i]=0;
+    kmemset(p, 0, AEGIS_PAGE_SIZE);
     return 0;
+}
+
+/* Permanent, non-overlapping halves of a low DMA page. The two RX rings
+ * together still use 64 pages; each descriptor keeps its buffer on repost. */
+static int
+alloc_rx_buffers(uint8_t **buf, uint64_t *pa, uint32_t count)
+{
+    for (uint32_t i = 0; i < count; i += 2) {
+        uintptr_t va;
+        if (alloc_dma(&pa[i], &va) < 0) return -1;
+        buf[i] = (uint8_t *)va;
+        buf[i + 1] = buf[i] + BUF_LEN;
+        pa[i + 1] = pa[i] + BUF_LEN;
+    }
+    return 0;
+}
+
+static int
+vmxnet3_link_state(netdev_t *dev)
+{
+    (void)dev;
+    /* Only bit 0 indicates carrier. The high speed field can stay nonzero
+     * even with the cable unplugged. No other commands run after init. */
+    w1r(VD_CMD, CMD_GET_LINK);
+    uint32_t link = r1(VD_CMD);
+    if (link == UINT32_MAX) return NET_LINK_UNKNOWN;
+    return (link & VMXNET3_LINK_UP) ? NET_LINK_UP : NET_LINK_DOWN;
 }
 
 static int  vmxnet3_send(netdev_t *dev, const void *pkt, uint16_t len);
@@ -227,8 +264,9 @@ vmxnet3_init(void)
 
     /* Buffers. */
     for (uint32_t i=0;i<TX_RING;i++){ uintptr_t v; if (alloc_dma(&s_tx_buf_pa[i],&v)<0) return; s_tx_buf[i]=(uint8_t*)v; }
-    for (uint32_t i=0;i<RX0_RING;i++){ uintptr_t v; if (alloc_dma(&s_rx0_buf_pa[i],&v)<0) return; s_rx0_buf[i]=(uint8_t*)v; }
-    for (uint32_t i=0;i<RX1_RING;i++){ uintptr_t v; if (alloc_dma(&s_rx1_buf_pa[i],&v)<0) return; s_rx1_buf[i]=(uint8_t*)v; }
+    if (alloc_rx_buffers(s_rx0_buf, s_rx0_buf_pa, RX0_RING) < 0 ||
+        alloc_rx_buffers(s_rx1_buf, s_rx1_buf_pa, RX1_RING) < 0)
+        return;
 
     /* Queue descriptors: TxQueueDesc @ qd+0, RxQueueDesc @ qd+256. */
     vmxnet3_tx_queue_desc_t *tqd = (vmxnet3_tx_queue_desc_t *)qd_va;
@@ -301,6 +339,7 @@ vmxnet3_init(void)
     s_dev.name[0]='e'; s_dev.name[1]='t'; s_dev.name[2]='h';
     s_dev.name[3]='0'; s_dev.name[4]='\0';
     s_dev.mtu = 1500; s_dev.send = vmxnet3_send; s_dev.poll = vmxnet3_poll;
+    s_dev.link_state = vmxnet3_link_state;
     s_dev.priv = NULL;
     netdev_register(&s_dev);
 
@@ -349,10 +388,10 @@ vmxnet3_send(netdev_t *dev, const void *pkt, uint16_t len)
 static void
 vmxnet3_poll(netdev_t *dev)
 {
-    /* Bounded — see the TX completion loop above. */
+    /* Leave any further ready completions for the next poll. */
     uint32_t rguard = 0;
-    while ((s_rx_comp[s_rx_comp_next].w3 >> 31) == s_rx_comp_gen &&
-           rguard++ < RX_COMP) {
+    while (rguard++ < RX_POLL_BUDGET &&
+           (s_rx_comp[s_rx_comp_next].w3 >> 31) == s_rx_comp_gen) {
         uint32_t w0v = s_rx_comp[s_rx_comp_next].w0;
         uint32_t w2v = s_rx_comp[s_rx_comp_next].w2;
         uint32_t rxdIdx = w0v & 0xFFFu;

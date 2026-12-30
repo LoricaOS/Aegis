@@ -3,11 +3,9 @@
 
 /* fs_ops — the pluggable disk-filesystem backend interface.
  *
- * The VFS routes every path that is NOT a special mount (/proc, initrd, /tmp,
- * /run) to a single "root/disk" backend. Historically that backend was ext2,
- * called directly. This vtable makes it pluggable: ext2 is one implementation
- * (`ext2_ops`), FAT will be another, and `nullfs_ops` (a build with no disk fs)
- * fails every op so an initrd-only kernel still links and boots.
+ * The VFS routes paths outside /proc, /dev, /tmp, /run and dynamic mounts
+ * to the root backend. Builds without a disk filesystem use nullfs_ops,
+ * which fails all root lookups.
  *
  * `g_rootfs` is ALWAYS a complete vtable (never NULL, no NULL members), so call
  * sites dispatch with a plain `g_rootfs->op(...)` and never null-check.
@@ -33,7 +31,7 @@ typedef struct fs_ops {
     int      (*mount)(const char *devname);
     int      (*sync)(void);
     int      (*statfs)(uint64_t *total_kb, uint64_t *free_kb);
-    void     (*mark_clean)(void);
+    int      (*mark_clean)(void);
     const char *(*devname)(void);
 
     /* the backend's global lock, exposed so a caller can hold it across a

@@ -51,9 +51,18 @@ int ext2_lookup_parent(const char *path, uint32_t *parent_ino_out,
 int ext2_dir_add_entry(uint32_t dir_ino, uint32_t child_ino,
                        const char *name, uint8_t file_type)
 {
+    return ext2_volume_add(&ext2_root, dir_ino, child_ino, name, file_type);
+}
+
+int ext2_volume_add(ext2_volume_t *v, uint32_t dir_ino, uint32_t child_ino,
+                    const char *name, uint8_t file_type)
+{
     ext2_inode_t dir;
-    if (ext2_read_inode(dir_ino, &dir) != 0)
-        return -1;
+    if (!v->writable) return -EROFS;
+    if (ext2_volume_inode(v, dir_ino, &dir)) return -EIO;
+    uint32_t bs = v->block_size;
+    uint32_t usable=bs-(v->checksummed ? 12 : 0);
+    if (!(v->sb.s_feature_incompat & EXT2_INCOMPAT_FILETYPE)) file_type = 0;
 
     uint32_t name_len32 = 0;
     while (name[name_len32])
@@ -68,8 +77,14 @@ int ext2_dir_add_entry(uint32_t dir_ino, uint32_t child_ino,
      * corrupt: the walk below is uint32 and would wrap rather than terminate
      * (see ext2_dir_size). This path MUTATES i_size, so refuse outright
      * instead of clamping and writing the doctored value back. */
-    if (ext2_dir_size(&dir) != dir.i_size)
+    if (dir.i_size > UINT32_MAX - bs || dir.i_size % bs)
         return -EIO;
+
+    if (v->extents && (dir.i_flags & EXT_INODE_INDEX)) {
+        int rc=ext4_index_add(v,dir_ino,&dir,child_ino,name,name_len,file_type);
+        /* Unsupported shallow hash formats may have been linearized. */
+        if (rc || (dir.i_flags & EXT_INODE_INDEX)) return rc;
+    }
 
     /* scan existing directory blocks looking for a slot */
     uint32_t pos = 0;
@@ -77,54 +92,44 @@ int ext2_dir_add_entry(uint32_t dir_ino, uint32_t child_ino,
     while (pos <= dir.i_size) {
         uint32_t blk;
         if (pos == dir.i_size) {
-            /* need a new block */
-            blk = ext2_alloc_block(0);
-            if (blk == 0)
-                return -1;
-            if (file_block_idx < 12) {
-                dir.i_block[file_block_idx] = blk;
-            } else {
-                return -1; /* indirect not supported for dirs in this impl */
-            }
-            dir.i_size += s_block_size;
-            dir.i_blocks += s_block_size / 512;
+            if (dir.i_size > UINT32_MAX - 2 * bs) return -ENOSPC;
+            int rc = ext2_bmap_alloc(v, dir_ino, &dir, file_block_idx, &blk);
+            if (rc) return rc;
+            dir.i_size += bs;
             /* zero the new block and write a single spanning entry */
-            uint8_t *newdata = cache_get_slot(blk);
+            uint8_t *newdata = ext2_volume_block(v, blk);
             if (!newdata)
                 return -1;
-            uint32_t zi;
-            for (zi = 0; zi < s_block_size; zi++)
-                newdata[zi] = 0;
             ext2_dirent_t *de = (ext2_dirent_t *)newdata;
             de->inode = child_ino;
-            de->rec_len = (uint16_t)s_block_size;
+            de->rec_len = (uint16_t)usable;
             de->name_len = name_len;
             de->file_type = file_type;
             uint32_t ni;
             for (ni = 0; ni < name_len; ni++)
                 de->name[ni] = name[ni];
-            cache_mark_dirty(blk);
-            ext2_write_inode(dir_ino, &dir);
-            return 0;
+            if (v->checksummed) {
+                ext_put32(newdata+usable+4,0xde00000c);
+                if (ext4_directory(v,dir_ino,&dir,newdata,1)) return -EIO;
+            }
+            ext2_volume_dirty(v, blk);
+            return ext2_volume_store(v, dir_ino, &dir);
         }
-        blk = ext2_block_num(&dir, file_block_idx);
-        if (blk == 0) {
-            pos += s_block_size;
-            file_block_idx++;
-            continue;
-        }
-        uint8_t *data = cache_get_slot(blk);
+        blk = ext2_volume_map(v, dir_ino, &dir, file_block_idx, 0);
+        if (!blk) return -EIO;
+        uint8_t *data = ext2_volume_block(v, blk);
         if (!data)
             return -1;
+        if (v->checksummed && ext4_directory(v,dir_ino,&dir,data,0)) return -EIO;
         uint32_t block_pos = 0;
         /* + 8 <=, not <: a dirent header is 8 bytes, so a block_pos in the
          * last 7 bytes of the slot let the read of de->rec_len/name_len run
          * past the 4096-byte cache slot. The other three walkers in this file
          * already guard it this way. Corrupt/crafted image only. */
-        while (block_pos + 8 <= s_block_size) {
+        while (block_pos + 8 <= usable) {
             ext2_dirent_t *de = (ext2_dirent_t *)(data + block_pos);
-            if (de->rec_len < 8 || block_pos + de->rec_len > s_block_size)
-                break;
+            if (de->rec_len < 8 || (de->rec_len & 3) || block_pos + de->rec_len > usable)
+                return -EIO;
             /* name_len must fit inside the record (rec_len already validated
              * >= 8 above, so rec_len - 8 can't underflow).  A crafted in-use
              * entry with an oversized name_len is malformed — skip it. */
@@ -152,8 +157,8 @@ int ext2_dir_add_entry(uint32_t dir_ino, uint32_t child_ino,
                     uint32_t ni;
                     for (ni = 0; ni < name_len; ni++)
                         de->name[ni] = name[ni];
-                    cache_mark_dirty(blk);
-                    ext2_write_inode(dir_ino, &dir);
+                    if (v->checksummed && ext4_directory(v,dir_ino,&dir,data,1)) return -EIO;
+                    ext2_volume_dirty(v, blk);
                     return 0;
                 }
             } else if (free_space >= needed) {
@@ -168,13 +173,13 @@ int ext2_dir_add_entry(uint32_t dir_ino, uint32_t child_ino,
                 for (ni = 0; ni < name_len; ni++)
                     nde->name[ni] = name[ni];
                 de->rec_len = actual;
-                cache_mark_dirty(blk);
-                ext2_write_inode(dir_ino, &dir);
+                if (v->checksummed && ext4_directory(v,dir_ino,&dir,data,1)) return -EIO;
+                ext2_volume_dirty(v, blk);
                 return 0;
             }
             block_pos += de->rec_len;
         }
-        pos += s_block_size;
+        pos += bs;
         file_block_idx++;
     }
     return -1;
@@ -185,9 +190,20 @@ int ext2_dir_add_entry(uint32_t dir_ino, uint32_t child_ino,
  * Returns 0 on success, -1 if the name was not found. */
 int ext2_dir_remove_entry(uint32_t dir_ino, const char *name)
 {
+    return ext2_volume_remove(&ext2_root, dir_ino, name);
+}
+
+int ext2_volume_remove(ext2_volume_t *v, uint32_t dir_ino, const char *name)
+{
+    return ext2_volume_replace(v, dir_ino, name, 0);
+}
+
+int ext2_volume_replace(ext2_volume_t *v, uint32_t dir_ino, const char *name, uint32_t child)
+{
     ext2_inode_t dir;
-    if (ext2_read_inode(dir_ino, &dir) != 0)
-        return -1;
+    if (!v->writable) return -EROFS;
+    if (ext2_volume_inode(v, dir_ino, &dir)) return -EIO;
+    uint32_t bs = v->block_size;
 
     /* uint32 counter with a hard cap: this was a uint8_t, so a basename of
      * 255+ bytes wrapped it and the loop never terminated — WITH ext2_lock
@@ -204,31 +220,28 @@ int ext2_dir_remove_entry(uint32_t dir_ino, const char *name)
     uint8_t name_len = (uint8_t)name_len32;
 
     /* Corrupt directory inode — see ext2_dir_add_entry above. */
-    if (ext2_dir_size(&dir) != dir.i_size)
+    if (dir.i_size > UINT32_MAX - bs || dir.i_size % bs)
         return -1;
 
     uint32_t pos = 0;
     uint32_t file_block_idx = 0;
     while (pos < dir.i_size) {
-        uint32_t blk = ext2_block_num(&dir, file_block_idx);
-        if (blk == 0) {
-            pos += s_block_size;
-            file_block_idx++;
-            continue;
-        }
-        uint8_t *data = cache_get_slot(blk);
+        uint32_t blk = ext2_volume_map(v, dir_ino, &dir, file_block_idx, 0);
+        if (!blk) return -EIO;
+        uint8_t *data = ext2_volume_block(v, blk);
         if (!data)
             return -1;
+        if (v->checksummed && ext4_directory(v,dir_ino,&dir,data,0)) return -EIO;
         uint32_t block_pos = 0;
         ext2_dirent_t *prev = (void *)0;
         /* + 8 <=, not <: a dirent header is 8 bytes, so a block_pos in the
          * last 7 bytes of the slot let the read of de->rec_len/name_len run
          * past the 4096-byte cache slot. The other three walkers in this file
          * already guard it this way. Corrupt/crafted image only. */
-        while (block_pos + 8 <= s_block_size) {
+        while (block_pos + 8 <= bs) {
             ext2_dirent_t *de = (ext2_dirent_t *)(data + block_pos);
-            if (de->rec_len < 8 || block_pos + de->rec_len > s_block_size)
-                break;
+            if (de->rec_len < 8 || (de->rec_len & 3) || block_pos + de->rec_len > bs)
+                return -EIO;
             /* name_len must fit inside the record (rec_len already validated
              * >= 8 above, so rec_len - 8 can't underflow).  Skip malformed
              * entries to avoid an OOB read past the 4096 cache buffer during
@@ -248,19 +261,22 @@ int ext2_dir_remove_entry(uint32_t dir_ino, const char *name)
                     }
                 }
                 if (match) {
-                    if (prev) {
+                    if (child) {
+                        de->inode = child;
+                    } else if (prev) {
                         prev->rec_len = (uint16_t)(prev->rec_len + de->rec_len);
                     } else {
                         de->inode = 0;
                     }
-                    cache_mark_dirty(blk);
+                    if (v->checksummed && ext4_directory(v,dir_ino,&dir,data,1)) return -EIO;
+                    ext2_volume_dirty(v, blk);
                     return 0;
                 }
             }
             prev = de;
             block_pos += de->rec_len;
         }
-        pos += s_block_size;
+        pos += bs;
         file_block_idx++;
     }
     return -1; /* not found */

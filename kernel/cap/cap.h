@@ -3,9 +3,8 @@
 
 #include <stdint.h>
 
-/* cap_slot_t — one entry in a per-process capability table.
- * kind == CAP_KIND_NULL means the slot is empty.
- * Laid out as #[repr(C)] in Rust; size = 8 bytes. */
+/* cap_slot_t — one 8-byte entry in the table returned by sys_cap_query.
+ * kind == CAP_KIND_NULL means the slot is empty. */
 typedef struct {
     uint32_t kind;    /* CAP_KIND_* */
     uint32_t rights;  /* CAP_RIGHTS_* bitfield */
@@ -23,7 +22,7 @@ typedef struct {
 #define CAP_KIND_SETUID    6u   /* may call sys_setuid / sys_setgid */
 #define CAP_KIND_NET_SOCKET 7u   /* may call sys_socket / socket syscalls */
 #define CAP_KIND_NET_ADMIN  8u   /* may call sys_netcfg (set IP/mask/gw) */
-#define CAP_KIND_THREAD_CREATE 9u /* may call clone(CLONE_VM) */
+#define CAP_KIND_THREAD_CREATE 9u /* may create a concurrent CLONE_VM thread */
 #define CAP_KIND_PROC_READ  10u  /* may read /proc/[other-pid] */
 #define CAP_KIND_DISK_ADMIN 11u  /* may perform raw block device I/O */
 #define CAP_KIND_FB         12u  /* may map framebuffer into userspace */
@@ -45,6 +44,8 @@ typedef struct {
 #define CAP_KIND_IPC_BIND     21u  /* may claim a named AF_UNIX service endpoint */
 #define CAP_KIND_AUDIO_CONTROL 22u /* may mutate global audio volume/playback */
 #define CAP_KIND_TIME         23u  /* may set the global realtime clock */
+#define CAP_KIND_VOLUME       24u  /* published data mounts only, never raw media */
+#define CAP_KIND_COMPUTE      25u  /* submit a bounded matrix projection */
 
 /* sys_admin_session (517) legacy selectors. Unknown values fail with EINVAL.
  * Do not extend 517 with a SELF selector: older kernels treat EVERY nonzero
@@ -67,7 +68,7 @@ typedef struct {
  * undelegatable (exactly the bug that left NET_LISTEN undelegatable when the
  * check still read `> CAP_KIND_INSTALL`). Also add a name to cap_policy.c's
  * table (the _Static_assert there lists every kind 1..MAX). */
-#define CAP_KIND_MAX          CAP_KIND_TIME
+#define CAP_KIND_MAX          CAP_KIND_COMPUTE
 
 /* Compile-time invariants for the cap-kind space (T4 cap-enum guards). These
  * turn the prose contract above into build errors:
@@ -84,14 +85,12 @@ _Static_assert(CAP_KIND_NULL == 0u,
 _Static_assert(CAP_KIND_MAX < CAP_TABLE_SIZE,
                "CAP_KIND_MAX must stay below CAP_TABLE_SIZE");
 
-/* Policy tiers — controls when caps from /etc/aegis/caps.d/ are granted.
- * NOTE: CAP_KIND_INSTALL and CAP_KIND_DISK_ADMIN are special-cased in
- * cap_apply_policy — even at ADMIN tier they are granted only for an ADMIN
- * SESSION (proc->admin_session, set by the sudo-style stsh `admin` flow /
- * `login -elevate`), not mere login. DISK_ADMIN (raw whole-disk I/O) is gated
- * because it bypasses every fs-layer defense. See cap_apply_policy(). */
-#define CAP_TIER_SERVICE  1u  /* granted unconditionally at exec */
-#define CAP_TIER_ADMIN    2u  /* granted only if proc->authenticated */
+/* Policy tiers in /etc/aegis/caps.d/. cap_apply_policy also checks the
+ * capability kind and trusted path. SERVICE rejects INSTALL and DISK_ADMIN.
+ * At ADMIN tier, INSTALL, DISK_ADMIN, AUTH and POWER require admin_session.
+ * Both tiers restrict ADMIN_AUTH to the authenticator. */
+#define CAP_TIER_SERVICE  1u  /* no session required */
+#define CAP_TIER_ADMIN    2u  /* requires login or elevation, depending on kind */
 #define CAP_TIER_FIRSTBOOT 3u /* granted ONLY while the system is unconfigured
                                * (g_first_boot) — the first-boot exception. Lets
                                * the "Configure LoricaOS" setup program hold
@@ -118,7 +117,7 @@ extern int g_first_boot;
 typedef struct {
     uint32_t kind;    /* CAP_KIND_* */
     uint32_t rights;  /* CAP_RIGHTS_* */
-    uint32_t tier;    /* CAP_TIER_SERVICE or CAP_TIER_ADMIN */
+    uint32_t tier;    /* CAP_TIER_* */
 } cap_policy_cap_t;
 
 /* A single policy entry — maps a binary basename to its caps */
@@ -150,12 +149,9 @@ int cap_policy_lookup(const char *exe_path, cap_policy_entry_t *out);
  * flips it off), and only caps.d/configure declares the firstboot tier. */
 int cap_policy_is_firstboot(const char *exe_path);
 
-/* cap_apply_policy — reset `caps` (CAP_TABLE_SIZE slots) and grant the baseline
- * caps plus the per-binary policy caps for `path` (SERVICE-tier always,
- * ADMIN-tier only when `authenticated`, EXCEPT CAP_KIND_INSTALL and
- * CAP_KIND_DISK_ADMIN which require `admin_session` — the sudo-style elevated
- * session). The single source of truth
- * used by execve, sys_spawn, and proc_spawn. */
+/* Derive a fresh table from the baseline and the eligible policy grants
+ * for path. Callers must apply any active ceiling before publication.
+ * Boot init receives its own explicit grants in proc_spawn. */
 void cap_apply_policy(cap_slot_t *caps, const char *path, int authenticated,
                       int admin_session);
 

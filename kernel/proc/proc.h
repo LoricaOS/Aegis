@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#define AEGIS_MMAP_BASE 0x0000700000000000ULL
 #define MMAP_FREE_MAX 64
 
 /* Sentinel for an unbound authenticated identity (proc->auth_uid/auth_gid).
@@ -37,8 +38,8 @@ typedef struct {
 typedef struct aegis_process {
     aegis_task_t  task;                    /* MUST be first — scheduler casts to aegis_task_t * */
     uint64_t      pml4_phys;              /* physical address of this process's PML4 */
-    fd_table_t   *fd_table;               /* shared, refcounted fd table (Phase 29) */
-    cap_slot_t    caps[CAP_TABLE_SIZE];   /* Phase 11 — capability table */
+    fd_table_t   *fd_table;               /* refcounted, shared with CLONE_FILES */
+    cap_slot_t    caps[CAP_TABLE_SIZE];   /* live capability table */
     /* One-way attenuation installed by sys_spawn(cap_mask). Unlike caps[],
      * this survives exec and bounds every later policy re-derivation. Indexed
      * by CAP_KIND_*; inactive processes retain the normal policy behavior. */
@@ -70,33 +71,34 @@ typedef struct aegis_process {
     uint32_t      admin_session_firstboot;
     uint32_t      auth_uid;               /* uid bound at sys_auth_session; AUTH_ID_NONE = unbound */
     uint32_t      auth_gid;               /* gid bound at sys_auth_session; AUTH_ID_NONE = unbound */
-    uint64_t      brk;                    /* current heap limit (user VA); grows up */
     uint64_t      brk_base;               /* initial brk (ELF end); shrink floor */
     uint64_t      mmap_base;              /* next anonymous mmap VA; bump allocator */
     mmap_free_t   mmap_free[MMAP_FREE_MAX]; /* VA freelist for munmap→mmap reuse */
-    uint32_t      mmap_free_count;          /* number of entries in mmap_free[]  */
+    uint32_t      mmap_free_count;          /* MMAP_FREE_MAX selects VMA gap lookup */
     spinlock_t    mmap_free_lock;           /* M2: guards mmap_free[] for CLONE_VM threads on SMP */
     vma_entry_t  *vma_table;              /* kva-allocated VMA table; NULL until vma_init */
     uint32_t      vma_capacity;           /* max entries (constant; count lives in the shared table header) */
     /* The CLONE_VM sharer count lives in the tail of the vma_table page itself
      * (see kernel/mm/vma.c vma_rc()), not here — a per-process field could not
      * be a correct shared counter. */
-    /* vfork donor: when this process was created via clone(CLONE_VM|CLONE_VFORK)
-     * it BORROWS the parent's pml4 + vma_table (no copy) and the parent is
-     * suspended. Set to the parent task; execve/_exit allocates a fresh address
-     * space, drops the borrowed vma ref, and wakes this task. NULL = not a live
-     * vfork child. Must be NULL on every other creation path (fork/spawn/thread)
-     * or execve would wrongly skip freeing its own pages. */
+    /* A vfork child borrows the suspended parent's address space. Exec
+     * installs private tables and clears this pointer before waking the
+     * parent. Exit before exec leaves it set so waitpid skips the parent's
+     * page tables. All other creation paths must initialize it to NULL. */
     struct aegis_task_t *vfork_parent;
     char          exe_path[256];          /* binary path, set at execve */
     uint32_t      pid;          /* unique process ID; 1 = init */
     uint32_t      tgid;         /* thread group ID (= leader's PID) */
-    uint32_t      thread_count; /* live threads in this group (leader tracks) */
     uint32_t      ppid;         /* parent thread-group ID; 0 = no parent */
     uint32_t      uid;          /* user ID; 0 = root */
     uint32_t      gid;          /* group ID; 0 = root */
     uint32_t      pgid;         /* process group ID; init = own pid      */
     uint32_t      sid;          /* session ID; == pid for session leaders */
+    /* Independent of POSIX sessions, credentials and parentage. Set at
+     * publication, never cleared by exec or adoption. sched_lock protects
+     * the stop transition and publication of racing children. */
+    uint32_t      login_scope;  /* zero for init, boot services and their children */
+    uint32_t      login_stop;   /* 0 -> SIGTERM -> SIGKILL, or directly to SIGKILL */
     uint32_t      umask;        /* file creation mask; init = 022        */
     uint32_t      stop_signum;  /* signal that caused TASK_STOPPED; 0 = not stopped */
     uint32_t      term_signal;  /* signal that terminated the process; 0 = normal exit */
@@ -107,7 +109,7 @@ typedef struct aegis_process {
      * Reset on execve; per-process (shared by a thread group). */
     uint64_t      altstack_sp;       /* ss_sp (base of the alt stack) */
     uint64_t      altstack_size;     /* ss_size; 0 = disabled */
-    /* Phase 17 — signal subsystem */
+    /* Signal state */
     uint64_t      pending_signals;   /* bitmask; bit N = signal N pending */
     uint64_t      signal_mask;       /* blocked signals; 0 = nothing blocked */
     k_sigaction_t sigactions[64];    /* per-signal handler/mask/flags */
@@ -122,16 +124,17 @@ current_proc(void)
     return (aegis_process_t *)sched_current();
 }
 
-/* Allocate and return the next unique process ID (monotonically increasing). */
+/* Reserve the next boot-unique PID in [1, INT32_MAX], or 0 on permanent
+ * exhaustion. Never publish 0. A failed creation may consume its PID. */
 uint32_t proc_alloc_pid(void);
 
-/* Load elf_data into a new user process and add it to the scheduler run queue.
- * Called from kernel_main before sched_start. */
-void proc_spawn(const uint8_t *elf_data, size_t elf_len);
-
-/* Convenience wrapper: spawn the embedded init binary (init_elf / init_elf_len).
- * These symbols are generated by xxd in user/init/init_bin.c. */
+/* Load init from the mounted root filesystem. */
 void proc_spawn_init(void);
+
+/* The fresh user stack and first context switch into a new ELF image. */
+int proc_map_user_stack(uint64_t pml4_phys);
+void proc_build_user_frame(aegis_process_t *proc, uint8_t *kstack,
+                           uint64_t entry, uint64_t user_sp);
 
 /* Find a user process by PID. CALLER MUST HOLD sched_lock and must not use the
  * result after dropping it — PCBs have no refcount and sys_waitpid's reaper
@@ -156,21 +159,11 @@ void thread_group_teardown(void);
  * Defined in kernel/syscall/sys_memory.c. */
 int mm_populate_fault(struct aegis_process *proc, uint64_t va);
 
-/* Copy-on-write fork: DEFAULT-ON; the kernel cmdline `nocow` forces eager
- * full-page copy. The graphical + installed-NVMe corruption that previously
- * kept COW off was root-caused + fixed (2026-06-28): it was NOT a COW refcount
- * bug — sys_fb_map published the virtio-gpu framebuffer (WB-cached system RAM
- * owned by the GPU driver) into every GUI process with plain owned PTEs, so COW
- * fork copied it and process teardown freed it, recycling the live framebuffer
- * into a kernel stack (the random #GP / reserved-bit faults). Fixed by marking
- * such mappings VMM_FLAG_SHARED and exempting them from COW + teardown (vmm.h).
- * Full analysis: research/cow-mm/03-cow-graphical-nvme-corruption.md deep-dive 7.
- * Defined in sys_process.c. */
+/* Fork defaults to copy-on-write. On x86-64, `nocow` selects eager copying
+ * of private pages. See vmm.h for the shared frame ownership rules. */
 extern int g_cow_fork;
 
-/* Perf instrumentation: when set (kernel cmdline `perfbench_mm`), sys_fork
- * prints a [PERFMM] line with the address-space-duplication cycle cost and
- * page count. Default 0 (oracle-safe). Defined in sys_process.c. */
+/* `perfbench_mm` logs the fork mode and address-space duplication cycles. */
 extern int g_perfbench_mm;
 
 /* Demand-paged file-backed mmap: DEFAULT 1 — a MAP_PRIVATE mmap of an ext2

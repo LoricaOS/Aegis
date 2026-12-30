@@ -61,7 +61,7 @@ typedef struct {
     uint32_t       uid;
     uint32_t       gid;
     uint16_t       mode;        /* permission bits only (type comes from is_dir) */
-    uint16_t       npages;      /* allocated data pages                        */
+    uint16_t       npages;      /* highest allocated page index + 1, or zero   */
     uint8_t       *pages[RAMFS_PAGES_PER_FILE]; /* kva page ptrs; NULL = hole  */
     struct ramfs  *owner;       /* back-pointer for the close path             */
 } ramfs_inode_t;
@@ -81,16 +81,19 @@ typedef struct ramfs {
      * cannot see it — an `open(/mnt/x, O_DIRECTORY)` left the instance
      * apparently idle and umount kva_free'd it under the live handle. */
     uint32_t      open_dirs;
+    uint16_t      root_mode;    /* mount root permissions, fixed at init */
     spinlock_t    lock;
 } ramfs_t;
 
 /* ramfs_init — reset all inodes/dentries. Call from vfs_init() before any open. */
-void ramfs_init(ramfs_t *inst);
+void ramfs_init(ramfs_t *inst, uint16_t root_mode);
 
 /* 1 if any file in this instance still has an open fd. umount must refuse in
  * that case: it frees the whole ramfs_t, and an open fd's vfs priv points INTO
  * it. */
 int ramfs_busy(ramfs_t *inst);
+/* After an idle instance is detached from the mount table. */
+void ramfs_destroy(ramfs_t *inst);
 
 /* ramfs_open — open or create (if flags & VFS_O_CREAT) a named file.
  * name: flat relative path without the mount prefix (e.g. "vigil.pid", "lb/o.png").
@@ -98,7 +101,7 @@ int ramfs_busy(ramfs_t *inst);
  * -12 (ENOMEM) if the inode/dentry pools are full. */
 int ramfs_open(ramfs_t *inst, const char *name, int flags, uint16_t mode, vfs_file_t *out);
 
-/* ramfs_stat — fill *st for a ramfs file. Returns 0, or -2 (ENOENT). */
+/* ramfs_stat — fill *st for a file or the mount root (empty name). */
 int ramfs_stat(ramfs_t *inst, const char *name, k_stat_t *st);
 
 /* ramfs_opendir — open the instance as a directory for getdents64. */

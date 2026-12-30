@@ -14,8 +14,8 @@
  * was too small for processes that dynamically link MANY shared objects: the
  * browser frontend loads ~137 .so (~350 VMAs after per-segment splits), which
  * overflowed the table — mmap then rolled back and the dynamic linker SIGSEGV'd.
- * 8 pages ≈ 1360 entries. The shared refcount (vma_rc) lives in the tail of the
- * block; VMA_CAPACITY reserves room for it. 32 pages ≈ 5440 entries: a
+ * The shared header lives in the tail of the block. VMA_CAPACITY reserves
+ * room for it. With 48-byte entries, 32 pages hold about 2730 mappings. A
  * self-hosting `ld` linking the ~150 kernel objects (each mmap'd, plus mallocng
  * arenas) blew past 1360 and failed mid-link with "Out of memory". Cost: 128 KB
  * per address space (kva; only live user processes pay it). */
@@ -45,6 +45,7 @@ typedef struct {
     uint32_t count;
     spinlock_t lock;
     spinlock_t op_lock;
+    uint64_t brk;  /* The heap and its limit belong to the same shared VM. */
 } vma_hdr_t;
 #define VMA_CAPACITY (((VMA_TABLE_PAGES * PAGE_SIZE) - sizeof(vma_hdr_t)) / sizeof(vma_entry_t))
 #define VMA_HDR_OFFSET (VMA_CAPACITY * sizeof(vma_entry_t))
@@ -74,9 +75,9 @@ irqflags_t vma_op_lock(struct aegis_process *proc) {
     irqflags_t flags = arch_irq_save();
     spinlock_t *lock = &vma_hdr(proc)->op_lock;
     while (!spin_trylock(lock)) {
-        /* munmap/mprotect can hold op_lock while waiting for this CPU's TLB
-         * shootdown ACK.  Faults arrive with IF=0, so a plain spin_lock would
-         * never take the IPI and deadlock both CPUs. */
+        /* Faults arrive with IF=0. Unlike the ticket wait, a failed
+         * trylock does no polling. Service the request that munmap or
+         * mprotect may be waiting on while holding op_lock. */
         tlb_poll_incoming();
         arch_pause();
     }
@@ -85,6 +86,14 @@ irqflags_t vma_op_lock(struct aegis_process *proc) {
 
 void vma_op_unlock(struct aegis_process *proc, irqflags_t flags) {
     spin_unlock_irqrestore(&vma_hdr(proc)->op_lock, flags);
+}
+
+uint64_t vma_brk(struct aegis_process *proc) {
+    return vma_hdr(proc)->brk;
+}
+
+void vma_set_brk(struct aegis_process *proc, uint64_t limit) {
+    vma_hdr(proc)->brk = limit;
 }
 
 uint32_t vma_snapshot(struct aegis_process *proc, vma_entry_t *out,
@@ -211,6 +220,37 @@ int vma_find_copy(struct aegis_process *proc, uint64_t va, vma_entry_t *out) {
     return found;
 }
 
+int vma_best_gap(struct aegis_process *proc, uint64_t low, uint64_t high,
+                 uint64_t len, uint64_t *base)
+{
+    if (!proc || !proc->vma_table || !base || !len || high <= low || len > high - low)
+        return 0;
+    spinlock_t *lk = vlock(proc);
+    irqflags_t fl = spin_lock_irqsave(lk);
+    const vma_entry_t *table = proc->vma_table;
+    uint32_t count = *vcnt(proc);
+    uint64_t best = 0;
+    /* Scan one interval per live mapping, including the tail up to high.
+     * Round both sides inward so even a partially occupied page is skipped. */
+    const uint64_t mask = PAGE_SIZE - 1;
+    for (uint32_t i = 0; i <= count && low < high; i++) {
+        uint64_t end = i == count || table[i].base >= high ? high : table[i].base;
+        uint64_t limit = end & ~mask;
+        uint64_t start = (low + mask) & ~mask;
+        if (start >= low && limit > start && limit - start >= len &&
+            (!best || limit - start < best)) {
+            best = limit - start;
+            *base = start;
+            if (best == len) break;
+        }
+        if (end == high) break;
+        uint64_t next = table[i].base + table[i].len;
+        if (next > low) low = next;
+    }
+    spin_unlock_irqrestore(lk, fl);
+    return best != 0;
+}
+
 /* vma_range_covered — 1 if [addr, addr+len) is fully spanned by VMAs. Walks VMA
  * to VMA (jumping to each one's end), not page to page, so it's O(VMAs spanned)
  * rather than a per-page windowed PTE walk. Matches vma_find's per-call locking
@@ -237,6 +277,7 @@ int vma_init(struct aegis_process *proc) {
     vma_hdr_t *hdr = (vma_hdr_t *)((char *)table + VMA_HDR_OFFSET);
     refcount_init(&hdr->rc, 1);
     hdr->count = 0;
+    hdr->brk = 0;
     hdr->lock = (spinlock_t)SPINLOCK_INIT;
     hdr->op_lock = (spinlock_t)SPINLOCK_INIT;
     vma_free(proc);
@@ -644,7 +685,21 @@ static int vma_update_prot_nolock(struct aegis_process *proc,
         i++;
     }
 
-    *vcnt(proc) = count;
+    /* An allocator can commit a PROT_NONE arena a page at a time. Once the
+     * new prefix has the same protection as its neighbor, merge the two.
+     * Otherwise a single large arena consumes the entire table. Only fold
+     * anonymous ranges, never mappings with file offsets or shared backing. */
+    uint32_t kept = 0;
+    for (i = 0; i < count; ++i) {
+        if (kept && table[i].type == VMA_MMAP &&
+            vma_can_merge(&table[kept - 1], &table[i])) {
+            table[kept - 1].len += table[i].len;
+        } else {
+            if (kept != i) table[kept] = table[i];
+            ++kept;
+        }
+    }
+    *vcnt(proc) = kept;
     return 0;
 }
 
@@ -671,7 +726,11 @@ int vma_clone(struct aegis_process *dst, struct aegis_process *src) {
     vma_entry_t *new_table = (vma_entry_t *)kva_alloc_pages(VMA_TABLE_PAGES);
     if (!new_table)
         return -1;
+    /* Snapshot the heap limit and its VMAs in the same operation. */
+    irqflags_t fl = vma_op_lock(src);
     uint32_t count = vma_snapshot(src, new_table, VMA_CAPACITY);
+    uint64_t limit = vma_brk(src);
+    vma_op_unlock(src, fl);
 
     dst->vma_table    = new_table;
     dst->vma_capacity = (uint32_t)VMA_CAPACITY;
@@ -679,6 +738,7 @@ int vma_clone(struct aegis_process *dst, struct aegis_process *src) {
      * page's tail; the memcpy above copies only entry bytes. */
     refcount_init(vma_rc(dst), 1);
     *vcnt(dst) = count;
+    vma_set_brk(dst, limit);
     { spinlock_t init = SPINLOCK_INIT; vma_hdr(dst)->lock = init; }
     { spinlock_t init = SPINLOCK_INIT; vma_hdr(dst)->op_lock = init; }
     return 0;

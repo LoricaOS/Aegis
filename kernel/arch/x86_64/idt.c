@@ -9,7 +9,7 @@
 #include "ioapic.h"
 #include "tlb.h"
 #include "smp.h"   /* g_percpu[].self — #DB watchpoint diag */
-#include "ksym.h"
+#include "stackshot.h"
 #include "printk.h"
 #include "arch.h"
 #include "fb.h"
@@ -27,6 +27,7 @@ extern void *isr_stubs[48];
 
 /* LAPIC timer vector stub (vector 0x30) defined in isr.asm */
 extern void *isr_stub_lapic_timer;
+extern void *isr_stub_idle_wake;
 
 /* virtio-net MSI-X RX vector stub (vector 0x40) defined in isr.asm */
 extern void *isr_stub_virtio_net;
@@ -77,6 +78,7 @@ idt_init(void)
 
     /* Vector 0x30 — LAPIC timer interrupt (periodic, ~100Hz). */
     idt_gate_set(0x30, isr_stub_lapic_timer);
+    idt_gate_set(LAPIC_IDLE_WAKE_VECTOR, isr_stub_idle_wake);
 
     /* Vector 0x40 — virtio-net MSI-X RX interrupt (message-signalled, LAPIC). */
     idt_gate_set(0x40, isr_stub_virtio_net);
@@ -119,36 +121,7 @@ arch_load_idt(void)
     __asm__ volatile("lidt %0" : : "m"(idtr));
 }
 
-/* Walk the RBP frame-pointer chain and print return addresses.
- * Only valid for kernel-mode exceptions (CS=ARCH_KERNEL_CS).
- * At -O0 with -fno-omit-frame-pointer, every frame pushes RBP.
- * Each frame: [rbp+0] = saved previous RBP, [rbp+8] = return address.
- * Resolve addresses with: make sym ADDR=0x<addr>
- * Limit of 16 frames keeps us well within a single 4KB kernel stack page. */
-/* Walk the frame-pointer chain and print up to `max` symbolized return
- * addresses.  Shared by panic_backtrace and the stackshot (dump_all_tasks).
- * At -fno-omit-frame-pointer every frame pushes RBP: [rbp+0]=saved RBP,
- * [rbp+8]=return address. */
-void
-print_backtrace_from(uint64_t rbp, int max)
-{
-    for (int i = 0; i < max; i++) {
-        /* RBP must be 8-byte aligned and in the higher-half kernel VA range */
-        if (rbp < 0xFFFFFFFF80000000ULL || (rbp & 7ULL))
-            break;
-        uint64_t retaddr = ((uint64_t *)rbp)[1];
-        if (retaddr < 0xFFFFFFFF80000000ULL || retaddr == 0)
-            break;
-        uint64_t off = 0;
-        const char *sym = ksym_lookup(retaddr, &off);
-        if (sym)
-            printk("    [%u] 0x%lx %s+0x%lx\n", i, retaddr, sym, off);
-        else
-            printk("    [%u] 0x%lx\n", i, retaddr);
-        rbp = ((uint64_t *)rbp)[0];
-    }
-}
-
+/* Only called for kernel-mode exceptions (CS=ARCH_KERNEL_CS). */
 static void
 panic_backtrace(uint64_t rbp)
 {
@@ -403,6 +376,13 @@ isr_dispatch(cpu_state_t *s)
          * Edge-triggered periodic LAPIC timer: EOI-first is safe. */
         lapic_eoi();
         lapic_timer_handler();
+    } else if (s->vector == LAPIC_IDLE_WAKE_VECTOR) {
+        /* Acknowledge before any context switch. The timer may already
+         * have picked a task since the sender saw us idle. */
+        lapic_eoi();
+        aegis_task_t *cur = sched_is_ready() ? sched_current() : NULL;
+        if (cur && cur->is_idle && cur == percpu_self()->idle_task)
+            sched_yield_to_next();
     } else if (s->vector == 0x40) {
         /* virtio-net MSI-X RX interrupt — message-signalled, delivered straight
          * to the LAPIC (edge-triggered), so EOI before servicing. The handler

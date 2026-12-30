@@ -1,0 +1,287 @@
+// Prompt attention for 12 Q heads of 128 components and two KV heads.
+// Two groups of sixteen lanes per warp, one query head per group.
+// CTA X owns KV head X and its six query heads. Three warps suffice.
+// The previous grid prepared rotated queries and the full KV batch.
+// Grid Z selects a tile of two adjacent query rows. Each lane loads
+// each shared key and value once, keeping both FP32 sums in registers.
+.version 8.7
+.target sm_120
+.address_size 64
+
+.visible .entry aegis_flash128(
+    .param .u64 lhs,
+    .param .u64 rhs,
+    .param .u64 dst,
+    .param .u32 m,
+    .param .u32 n,
+    .param .u32 k,
+    .param .u32 rows
+)
+.reqntid 128, 1, 1
+{
+    .reg .pred %outside, %leader, %larger, %done, %skipA, %skipB, %noA, %noB;
+    .reg .u32 %thread, %cta, %head, %lane, %group, %slots, %off;
+    .reg .u32 %rowB, %delta, %step, %limit, %countB, %countA;
+    .reg .u32 %row, %rows, %range, %ranges, %skip;
+    .reg .u64 %input, %out, %query, %cache, %values, %queryB, %outB;
+    .reg .f32 %q<8>, %qb<8>, %next<8>, %k<8>, %v<8>;
+    .reg .f32 %acc<8>, %accb<8>, %dot<4>, %dotb<4>, %second, %otherb;
+    .reg .f32 %score, %other, %maxval, %diff, %ratio, %old, %cur, %z, %zb, %maxb;
+
+    mov.u32 %thread, %tid.x;
+    mov.u32 %cta, %ctaid.x;
+    mov.u32 %row, %ctaid.z;
+    shl.b32 %row, %row, 1;
+    mov.u32 %range, %ctaid.y;
+    shr.u32 %head, %thread, 4;
+    setp.ge.u32 %outside, %head, 6;
+    @%outside ret;
+    mad.lo.u32 %head, %cta, 6, %head;
+    ld.param.u32 %slots, [k];
+    ld.param.u32 %rows, [rows];
+    add.u32 %ranges, %slots, %rows;
+    add.u32 %ranges, %ranges, 510;
+    shr.u32 %ranges, %ranges, 9;
+    // Clamp the odd final tile to a single row with one output.
+    add.u32 %rowB, %row, 1;
+    sub.u32 %off, %rows, 1;
+    min.u32 %rowB, %rowB, %off;
+    sub.u32 %delta, %rowB, %row;
+    add.u32 %slots, %slots, %rowB;
+    shl.b32 %skip, %range, 9;
+    setp.ge.u32 %outside, %skip, %slots;
+    @%outside ret;
+    sub.u32 %slots, %slots, %skip;
+
+    // The ranges start one key apart and each covers at most 512
+    // keys. Visit their union newest first. In a pair, A skips the
+    // first key and B may skip the last. At the start of a range only
+    // B may have work. Do not emit a partial record for an empty A.
+    sub.u32 %countA, %slots, %delta;
+    setp.eq.u32 %noA, %countA, 0;
+    setp.eq.u32 %noB, %delta, 0;
+    min.u32 %countA, %countA, 512;
+    min.u32 %countB, %slots, 512;
+    add.u32 %limit, %countA, %delta;
+
+    ld.param.u64 %input, [lhs];
+    ld.param.u64 %cache, [rhs];
+    ld.param.u64 %out, [dst];
+    and.b32 %lane, %thread, 15;
+    mad.lo.u32 %off, %head, 128, %lane;
+    mad.lo.u32 %off, %row, 2176, %off;
+    mad.wide.u32 %query, %off, 4, %input;
+    mad.lo.u32 %off, %row, 12, %head;
+    mad.lo.u32 %off, %off, %ranges, %range;
+    // The score butterfly uses strided components. For values and
+    // output, each lane owns two contiguous vectors of four instead.
+    shl.b32 %skip, %lane, 2;
+    mad.lo.u32 %off, %off, 130, %skip;
+    mad.wide.u32 %out, %off, 4, %out;
+    mad.lo.u32 %group, %cta, 128, %lane;
+    sub.u32 %off, %slots, 1;
+    mad.lo.u32 %off, %off, 512, %group;
+    sub.u32 %skip, %skip, %lane;
+    add.u32 %skip, %skip, %off;
+    mad.wide.u32 %values, %skip, 4, %cache;
+    mad.wide.u32 %cache, %off, 4, %cache;
+    mad.wide.u32 %queryB, %delta, 8704, %query;
+    mad.wide.u32 %outB, %ranges, 6240, %out;
+
+    ld.global.f32 %q0, [%query+0];
+    ld.global.f32 %q1, [%query+256];
+    ld.global.f32 %q2, [%query+128];
+    ld.global.f32 %q3, [%query+384];
+    ld.global.f32 %q4, [%query+64];
+    ld.global.f32 %q5, [%query+320];
+    ld.global.f32 %q6, [%query+192];
+    ld.global.f32 %q7, [%query+448];
+    ld.global.f32 %qb0, [%queryB+0];
+    ld.global.f32 %qb1, [%queryB+256];
+    ld.global.f32 %qb2, [%queryB+128];
+    ld.global.f32 %qb3, [%queryB+384];
+    ld.global.f32 %qb4, [%queryB+64];
+    ld.global.f32 %qb5, [%queryB+320];
+    ld.global.f32 %qb6, [%queryB+192];
+    ld.global.f32 %qb7, [%queryB+448];
+    mov.f32 %maxval, 0fff800000;
+    mov.f32 %z, 0f00000000;
+    mov.f32 %acc0, 0f00000000;
+    mov.f32 %acc1, 0f00000000;
+    mov.f32 %acc2, 0f00000000;
+    mov.f32 %acc3, 0f00000000;
+    mov.f32 %acc4, 0f00000000;
+    mov.f32 %acc5, 0f00000000;
+    mov.f32 %acc6, 0f00000000;
+    mov.f32 %acc7, 0f00000000;
+    mov.f32 %maxb, 0fff800000;
+    mov.f32 %zb, 0f00000000;
+    mov.f32 %accb0, 0f00000000;
+    mov.f32 %accb1, 0f00000000;
+    mov.f32 %accb2, 0f00000000;
+    mov.f32 %accb3, 0f00000000;
+    mov.f32 %accb4, 0f00000000;
+    mov.f32 %accb5, 0f00000000;
+    mov.f32 %accb6, 0f00000000;
+    mov.f32 %accb7, 0f00000000;
+
+    // Prime the first key. Prefetch the next while reading the current value.
+    ld.global.f32 %k0, [%cache+0];
+    ld.global.f32 %k1, [%cache+256];
+    ld.global.f32 %k2, [%cache+128];
+    ld.global.f32 %k3, [%cache+384];
+    ld.global.f32 %k4, [%cache+64];
+    ld.global.f32 %k5, [%cache+320];
+    ld.global.f32 %k6, [%cache+192];
+    ld.global.f32 %k7, [%cache+448];
+    mov.u32 %step, 0;
+token:
+    .pragma "nounroll";
+    setp.lt.u32 %skipA, %step, %delta;
+    setp.ge.u32 %skipB, %step, %countB;
+    add.u32 %step, %step, 1;
+    setp.eq.u32 %done, %step, %limit;
+    sub.u64 %cache, %cache, 2048;
+    ld.global.v4.f32 {%v0, %v1, %v2, %v3}, [%values+1024];
+    ld.global.v4.f32 {%v4, %v5, %v6, %v7}, [%values+1280];
+    sub.u64 %values, %values, 2048;
+    @!%done ld.global.f32 %next0, [%cache+0];
+    @!%done ld.global.f32 %next1, [%cache+256];
+    @!%done ld.global.f32 %next2, [%cache+128];
+    @!%done ld.global.f32 %next3, [%cache+384];
+    @!%done ld.global.f32 %next4, [%cache+64];
+    @!%done ld.global.f32 %next5, [%cache+320];
+    @!%done ld.global.f32 %next6, [%cache+192];
+    @!%done ld.global.f32 %next7, [%cache+448];
+
+    // One key feeds both dot products. Preserve each butterfly tree.
+    mul.rn.f32 %dot0, %q0, %k0;
+    mul.rn.f32 %dotb0, %qb0, %k0;
+    fma.rn.f32 %dot0, %q1, %k1, %dot0;
+    fma.rn.f32 %dotb0, %qb1, %k1, %dotb0;
+    fma.rn.f32 %dot0, %q2, %k2, %dot0;
+    fma.rn.f32 %dotb0, %qb2, %k2, %dotb0;
+    fma.rn.f32 %dot0, %q3, %k3, %dot0;
+    fma.rn.f32 %dotb0, %qb3, %k3, %dotb0;
+    mul.rn.f32 %dot1, %q4, %k4;
+    mul.rn.f32 %dotb1, %qb4, %k4;
+    fma.rn.f32 %dot1, %q5, %k5, %dot1;
+    fma.rn.f32 %dotb1, %qb5, %k5, %dotb1;
+    fma.rn.f32 %dot1, %q6, %k6, %dot1;
+    fma.rn.f32 %dotb1, %qb6, %k6, %dotb1;
+    fma.rn.f32 %dot1, %q7, %k7, %dot1;
+    fma.rn.f32 %dotb1, %qb7, %k7, %dotb1;
+    add.rn.f32 %score, %dot0, %dot1;
+    add.rn.f32 %second, %dotb0, %dotb1;
+    shfl.sync.bfly.b32 %other, %score, 8, 31, 0xffffffff;
+    shfl.sync.bfly.b32 %otherb, %second, 8, 31, 0xffffffff;
+    add.rn.f32 %score, %score, %other;
+    add.rn.f32 %second, %second, %otherb;
+    shfl.sync.bfly.b32 %other, %score, 4, 31, 0xffffffff;
+    shfl.sync.bfly.b32 %otherb, %second, 4, 31, 0xffffffff;
+    add.rn.f32 %score, %score, %other;
+    add.rn.f32 %second, %second, %otherb;
+    shfl.sync.bfly.b32 %other, %score, 2, 31, 0xffffffff;
+    shfl.sync.bfly.b32 %otherb, %second, 2, 31, 0xffffffff;
+    add.rn.f32 %score, %score, %other;
+    add.rn.f32 %second, %second, %otherb;
+    shfl.sync.bfly.b32 %other, %score, 1, 31, 0xffffffff;
+    shfl.sync.bfly.b32 %otherb, %second, 1, 31, 0xffffffff;
+    add.rn.f32 %score, %score, %other;
+    add.rn.f32 %second, %second, %otherb;
+    mul.rn.f32 %score, %score, 0f3db504f3;
+    mul.rn.f32 %second, %second, 0f3db504f3;
+
+    @%skipA bra update_b;
+    setp.gt.f32 %larger, %score, %maxval;
+    sub.rn.f32 %diff, %score, %maxval;
+    max.f32 %maxval, %score, %maxval;
+    abs.f32 %diff, %diff;
+    mul.rn.f32 %diff, %diff, 0fbfb8aa3b;
+    ex2.approx.f32 %ratio, %diff;
+    selp.f32 %old, %ratio, 0f3f800000, %larger;
+    selp.f32 %cur, 0f3f800000, %ratio, %larger;
+    fma.rn.f32 %z, %z, %old, %cur;
+    mul.rn.f32 %acc0, %acc0, %old;
+    fma.rn.f32 %acc0, %v0, %cur, %acc0;
+    mul.rn.f32 %acc1, %acc1, %old;
+    fma.rn.f32 %acc1, %v1, %cur, %acc1;
+    mul.rn.f32 %acc2, %acc2, %old;
+    fma.rn.f32 %acc2, %v2, %cur, %acc2;
+    mul.rn.f32 %acc3, %acc3, %old;
+    fma.rn.f32 %acc3, %v3, %cur, %acc3;
+    mul.rn.f32 %acc4, %acc4, %old;
+    fma.rn.f32 %acc4, %v4, %cur, %acc4;
+    mul.rn.f32 %acc5, %acc5, %old;
+    fma.rn.f32 %acc5, %v5, %cur, %acc5;
+    mul.rn.f32 %acc6, %acc6, %old;
+    fma.rn.f32 %acc6, %v6, %cur, %acc6;
+    mul.rn.f32 %acc7, %acc7, %old;
+    fma.rn.f32 %acc7, %v7, %cur, %acc7;
+
+update_b:
+    @%skipB bra emit;
+    setp.gt.f32 %larger, %second, %maxb;
+    sub.rn.f32 %diff, %second, %maxb;
+    max.f32 %maxb, %second, %maxb;
+    abs.f32 %diff, %diff;
+    mul.rn.f32 %diff, %diff, 0fbfb8aa3b;
+    ex2.approx.f32 %ratio, %diff;
+    selp.f32 %old, %ratio, 0f3f800000, %larger;
+    selp.f32 %cur, 0f3f800000, %ratio, %larger;
+    fma.rn.f32 %zb, %zb, %old, %cur;
+    mul.rn.f32 %accb0, %accb0, %old;
+    fma.rn.f32 %accb0, %v0, %cur, %accb0;
+    mul.rn.f32 %accb1, %accb1, %old;
+    fma.rn.f32 %accb1, %v1, %cur, %accb1;
+    mul.rn.f32 %accb2, %accb2, %old;
+    fma.rn.f32 %accb2, %v2, %cur, %accb2;
+    mul.rn.f32 %accb3, %accb3, %old;
+    fma.rn.f32 %accb3, %v3, %cur, %accb3;
+    mul.rn.f32 %accb4, %accb4, %old;
+    fma.rn.f32 %accb4, %v4, %cur, %accb4;
+    mul.rn.f32 %accb5, %accb5, %old;
+    fma.rn.f32 %accb5, %v5, %cur, %accb5;
+    mul.rn.f32 %accb6, %accb6, %old;
+    fma.rn.f32 %accb6, %v6, %cur, %accb6;
+    mul.rn.f32 %accb7, %accb7, %old;
+    fma.rn.f32 %accb7, %v7, %cur, %accb7;
+
+    @%done bra emit;
+    mov.f32 %k0, %next0;
+    mov.f32 %k1, %next1;
+    mov.f32 %k2, %next2;
+    mov.f32 %k3, %next3;
+    mov.f32 %k4, %next4;
+    mov.f32 %k5, %next5;
+    mov.f32 %k6, %next6;
+    mov.f32 %k7, %next7;
+    bra token;
+
+emit:
+    setp.eq.u32 %leader, %lane, 0;
+    @%noA bra emit_b;
+    @%leader st.global.f32 [%out], %maxval;
+    @%leader st.global.f32 [%out+4], %z;
+    st.global.f32 [%out+8], %acc0;
+    st.global.f32 [%out+12], %acc1;
+    st.global.f32 [%out+16], %acc2;
+    st.global.f32 [%out+20], %acc3;
+    st.global.f32 [%out+264], %acc4;
+    st.global.f32 [%out+268], %acc5;
+    st.global.f32 [%out+272], %acc6;
+    st.global.f32 [%out+276], %acc7;
+emit_b:
+    @%noB ret;
+    @%leader st.global.f32 [%outB], %maxb;
+    @%leader st.global.f32 [%outB+4], %zb;
+    st.global.f32 [%outB+8], %accb0;
+    st.global.f32 [%outB+12], %accb1;
+    st.global.f32 [%outB+16], %accb2;
+    st.global.f32 [%outB+20], %accb3;
+    st.global.f32 [%outB+264], %accb4;
+    st.global.f32 [%outB+268], %accb5;
+    st.global.f32 [%outB+272], %accb6;
+    st.global.f32 [%outB+276], %accb7;
+    ret;
+}

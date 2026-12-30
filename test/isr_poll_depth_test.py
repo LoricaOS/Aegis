@@ -5,19 +5,9 @@ import re
 import subprocess
 import tempfile
 
+from c_source import kernel_function as function
+
 root = Path(__file__).resolve().parents[1]
-
-
-def function(path, name):
-    source = (root / path).read_text()
-    match = re.search(r'\n(?:static\s+)?void\s+' + name + r'\s*\(', source)
-    assert match, name
-    start = source.index('{', match.start())
-    depth, end = 1, start + 1
-    while depth:
-        depth += (source[end] == '{') - (source[end] == '}')
-        end += 1
-    return source[match.start():end]
 
 
 paths = {
@@ -45,6 +35,7 @@ static int expected_depth;
 typedef struct netdev { void *priv; void (*poll)(struct netdev *); } netdev_t;
 static netdev_t s_dev;
 static netdev_t *s_devices[] = { &s_dev };
+static void poll_links(void) { assert(__atomic_load_n(&g_in_isr_poll, __ATOMIC_SEQ_CST) > 0); }
 static struct { void (*fn)(void); } s_sources[1];
 static int s_count = 1;
 static struct {

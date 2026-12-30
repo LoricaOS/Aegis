@@ -6,17 +6,11 @@
 /*
  * arch.h — ARM64 (aarch64) architecture boundary.
  *
- * Fresh port (2026-07): boots exclusively via the Limine boot protocol
- * (EL1, MMU on, kernel higher-half, 4K granule — see kernel/core/limine.c
- * and kernel/arch/arm64/entry.S). Same interface as the x86-64 arch.h;
- * the build selects this file via -Ikernel/arch/arm64.
- *
- * Reference platform: QEMU virt (PL011 UART, GICv3, generic timer).
+ * Limine on QEMU virt and the native Pi 5 entry stub both reach the
+ * higher-half kernel at EL1 with the MMU on and a 4K granule.
  */
 
-/* Initialize arch early subsystems. On arm64 this is a no-op placeholder —
- * the UART needs the kernel's own page tables (vmm_init) before it can be
- * mapped, so serial_init runs later in the arm64 kernel_main. */
+/* Each entry path sets up the early UART before kernel_main_arm64. */
 void arch_init(void);
 
 /* Output primitives used by printk. vga_* are x86 text mode — absent here. */
@@ -50,9 +44,8 @@ typedef struct {
     uint64_t len;
 } aegis_mem_region_t;
 
-/* arm64 boots only via Limine: arch_mm_ingest() (called from
- * kernel_main_limine) fills the region/cmdline/module/fb state; a NULL
- * arch_mm_init is kept for interface parity. */
+/* Interface placeholder. The entry paths use arch_mm_ingest() or
+ * arch_mm_init_native() below. */
 void arch_mm_init(void *info);
 
 uint32_t                   arch_mm_region_count(void);
@@ -94,12 +87,10 @@ uint64_t arch_get_dtb_phys(void);
 void arch_mm_init_native(uint64_t dtb_phys);
 void arch_mm_populate_regions_from_dtb(void);
 
-/* Platform UART physical base, for code that needs it after vmm_init has
- * replaced the early identity map (vmm.c's DMAP device window, main.c's
- * post-vmm_init serial_set_base call). Defaults to QEMU virt's PL011
- * (0x09000000); arch_mm_init_native() overrides it for real Pi 5
- * hardware (0x107D001000 -- confirmed this address on real hardware
- * during the native-boot bring-up, see rpi5-port-research memory). */
+/* Platform PL011 for the DMAP device window and serial_set_base()
+ * after vmm_init replaces the early identity map. QEMU virt uses
+ * 0x09000000. arch_mm_init_native() selects 0x107D001000, verified
+ * on Pi 5 hardware. */
 uint64_t arch_mm_get_uart_phys(void);
 
 /* Highest canonical user-space virtual address (48-bit VA, TTBR0 half). */
@@ -130,16 +121,11 @@ static inline void *arch_dmap(uint64_t phys)
  * (Kernel mappings live in TTBR1 and are never switched.) */
 void arch_vmm_load_pml4(uint64_t phys);
 
-/* Invalidate the TLB entry for a single VA.
- * ponytail: full EL1&0 TLB flush, not a per-VA tlbi. The by-VA form
- * (tlbi vaae1is, VA>>12) did not reliably evict the stale entry on the
- * QEMU-virt cortex-a72 target — a COW fault would make the PTE writable
- * yet the retry kept taking a permission fault, looping forever. A full
- * flush is unconditionally correct; per-VA invalidation is a throughput
- * optimization to revisit. The `is` (inner-shareable) variant broadcasts
- * to every core in hardware, so it is SMP-correct with no IPI — a COW/
- * unmap on one core evicts the stale entry on sibling CLONE_VM threads
- * running on other cores. */
+/* Use a full EL1/EL0 TLB flush even for a single VA. The by-VA form
+ * (tlbi vaae1is, VA>>12) left stale entries on QEMU virt Cortex-A72.
+ * After a COW fault made the PTE writable, the retry could still fault
+ * indefinitely. The inner-shareable flush reaches sibling CLONE_VM
+ * threads on other cores without an IPI. */
 static inline void
 arch_vmm_invlpg(uint64_t virt)
 {
@@ -176,7 +162,7 @@ void arch_tsc_calibrate(uint64_t cycles_per_10ms);
 uint64_t arch_tsc_hz(void);
 uint64_t arch_clock_mono_ns(void);   /* ns since counter start (CNTVCT-derived) */
 void arch_clock_gettime(uint64_t *sec, uint64_t *nsec);
-void arch_clock_settime(uint64_t sec);
+void arch_clock_settime(uint64_t sec, uint64_t nsec);
 
 /* PL011-RX-backed console input (kbd-equivalent). */
 void kbd_init(void);

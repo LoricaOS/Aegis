@@ -33,9 +33,6 @@ int memfd_alloc(const char *name);
 /* Get memfd_t by slot index. Returns NULL if invalid. */
 memfd_t *memfd_get(uint32_t id);
 
-/* Get the memfd_t from a VFS fd (returns NULL if not a memfd). */
-memfd_t *memfd_from_fd(int fd, void *proc);
-
 /* Set memfd size (allocates/frees physical pages). Returns 0 or -errno. */
 int memfd_truncate(uint32_t id, uint64_t size);
 
@@ -44,6 +41,6 @@ int memfd_truncate(uint32_t id, uint64_t size);
 int memfd_get_page_ref(uint32_t id, uint32_t pi, uint64_t *phys_out);
 
 /* Open an fd backed by a memfd. Returns fd or -1. */
-int memfd_open_fd(uint32_t id, void *proc);
+int memfd_open_fd(uint32_t id, void *proc, int cloexec);
 
 #endif /* MEMFD_H */

@@ -21,21 +21,26 @@ validates its capabilities before doing anything observable.
 
 ## Build & test
 
-You need an `x86_64-elf` cross toolchain (gcc/ld/objcopy/nm) + `nasm`, plus `xorriso`
-and Limine (`tools/fetch-limine.sh`) for the smoke-test ISO. **No Rust/cargo** — the
-capability core is plain C (`kernel/cap/cap.c`); the kernel builds with a C toolchain
-alone (a prerequisite for LoricaOS self-hosting).
+See the [build prerequisites](README.md#build) for the cross toolchains,
+configuration tools, QEMU and e2fsprogs. The ISO targets fetch the pinned
+Limine release with `tools/fetch-limine.sh` on first use.
 
 ```
 make          # build/aegis.elf  (the shipped artifact)
 make iso      # build/aegis.iso  — kernel-only smoke-test ISO, bootable via Limine
-make test     # boot the kernel alone; the "no init found" panic is SUCCESS
-make dist     # the stripped, release aegis.elf
+make test     # capability/syscall suite and two kernel-only smoke boots
+make dist     # stripped, versioned kernel in build/dist/
 ```
 
-`make iso` / `make test` are a **smoke test only** — there is no userland here, so a
-clean boot ends at the "no init found" panic (exactly like Linux with no init). Real
-boots happen in LoricaOS. For arm64: `make -f Makefile.arm64 test`.
+On x86-64, `make test` boots a test-only root filesystem in QEMU and checks
+the capability and syscall results from [`test/init.c`](test/init.c). A
+missing init fails that test. The next two boots omit the root filesystem
+and must reach the "no init found" panic via Limine and Multiboot2.
+For arm64, run `make -f Makefile.arm64 test`.
+
+Keep OS configuration in the root filesystem. The kernel has no built-in
+`/etc` files. Include any capability policies in `/etc/aegis/caps.d/` and
+Vigil service definitions in `/etc/vigil/services/` in the image under test.
 
 ## House style
 
@@ -58,7 +63,9 @@ kernel/arch/arm64/    the arm64 port (GICv3, generic timer, PSCI SMP, TTBR1 dire
 kernel/syscall/       the syscall surface (sys_*.c) — the trust boundary
 kernel/cap/           the capability core (cap.c) + policy loader
 kernel/mm/            PMM, VMM, uaccess (copy_to/from_user + exception table)
-kernel/sched/         scheduler, processes, fork/exec, wait queues
+kernel/sched/         scheduler and wait queues
+kernel/proc/          process setup, ELF loading and init
+kernel/fs/dev_table.c built-in /dev entries
 kernel/net/           netdev, eth, IP/TCP/UDP, sockets
 kernel/drivers/       NVMe, xHCI, PS/2, framebuffer, HDA, NICs, ...
 ```

@@ -39,6 +39,8 @@
 #define REG_TCR     0x40u
 #define REG_RCR     0x44u
 #define REG_CONFIG1 0x52u
+#define REG_MSR     0x58u
+#define MSR_LINK_BAD 0x04u   /* MediaStatus is active-low for carrier */
 
 /* Command register bits. */
 #define CR_RST      0x10u
@@ -78,15 +80,6 @@ static spinlock_t s_tx_lock;
 static uint32_t  s_tx_drops;
 static netdev_t  s_dev;
 
-static void
-_memcpy(void *dst, const void *src, uint32_t n)
-{
-    uint8_t *d = dst;
-    const uint8_t *s = src;
-    while (n--)
-        *d++ = *s++;
-}
-
 static inline uint8_t  r8 (uint32_t o) { return *(volatile uint8_t  *)(s_mmio + o); }
 static inline uint16_t r16(uint32_t o) { return *(volatile uint16_t *)(s_mmio + o); }
 static inline uint32_t r32(uint32_t o) { return *(volatile uint32_t *)(s_mmio + o); }
@@ -103,6 +96,14 @@ map_ram(uint64_t pa, uint32_t n_pages)
 
 static int  rtl8139_send(netdev_t *dev, const void *pkt, uint16_t len);
 static void rtl8139_poll(netdev_t *dev);
+
+static int rtl8139_link_state(netdev_t *dev)
+{
+    (void)dev;
+    uint8_t status = r8(REG_MSR);
+    if (status == 0xff) return NET_LINK_UNKNOWN;
+    return status & MSR_LINK_BAD ? NET_LINK_DOWN : NET_LINK_UP;
+}
 
 void
 rtl8139_init(void)
@@ -185,6 +186,7 @@ rtl8139_init(void)
     s_dev.mtu  = 1500;
     s_dev.send = rtl8139_send;
     s_dev.poll = rtl8139_poll;
+    s_dev.link_state = rtl8139_link_state;
     s_dev.priv = NULL;
     netdev_register(&s_dev);
 
@@ -213,7 +215,7 @@ rtl8139_send(netdev_t *dev, const void *pkt, uint16_t len)
             arch_pause();
     }
 
-    _memcpy(s_tx_buf[idx], pkt, len);
+    __builtin_memcpy(s_tx_buf[idx], pkt, len);
     /* RTL8139 pads runts itself only if length >= 60; pad short frames to the
      * 60-byte Ethernet minimum so the wire frame is valid. */
     uint16_t xlen = len < 60u ? 60u : len;
@@ -244,7 +246,7 @@ rtl8139_poll(netdev_t *dev)
         uint16_t dlen = 0;
         if ((status & RX_ROK) && len >= 4u + 14u && len <= sizeof(rx_copy) + 4u) {
             dlen = (uint16_t)(len - 4u);   /* strip CRC */
-            _memcpy(rx_copy, p + 4, dlen);
+            __builtin_memcpy(rx_copy, p + 4, dlen);
         } else if (len == 0u || len > RX_BUF_BYTES) {
             /* Corrupt header — bail to avoid runaway; resync to CBR. */
             s_rx_offset = (uint32_t)r16(REG_CBR) % RX_RING_SIZE;

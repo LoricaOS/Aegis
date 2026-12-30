@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 436 112" width="872" height="224"
+     role="img" aria-label="AEGIS">
+  <title>AEGIS</title>
+  <!-- The open A and detached cap of the E date to the original OS.
+       The cuts on E and G repeat the 39:104 slope of the A. -->
+  <g fill="#ffffff">
+    <path id="A" d="M1 108 L40 4 H66 L105 108 H82 L53 28 L24 108 Z"/>
+    <path id="E" d="M114 4 H190 L183.25 22 H114 Z
+                    M114 46 H185 L178.25 64 H136 V90 H190 L183.25 108 H114 Z"/>
+    <path id="G" d="M298 38 H276 C272.5 27 263.5 21 250 21
+                    C232 21 221 35 221 56 C221 77 232 91 251 91
+                    C266 91 276 82.5 277 70 H245.25 L252 52 H299 V62
+                    C299 91 280 110 250 110 C220 110 199 88 199 56
+                    C199 24 220 2 250 2 C275 2 294 16 298 38 Z"/>
+    <path id="I" d="M314 4 H336 V108 H314 Z"/>
+    <path id="S" d="M433 35 H412 C411 25 403 20 391.5 20
+                    C380.5 20 373 25 373 33 C373 53 435 40 435 77
+                    C435 97 418 110 392 110 C366 110 349 97 348 76 H370
+                    C371 86 380 92 393 92 C405 92 413 87 413 79
+                    C413 58 351 72 351 35 C351 15 368 2 392 2
+                    C416 2 432 15 433 35 Z"/>
+  </g>
+</svg>

@@ -1,7 +1,6 @@
 #include "vfs.h"
 #include "ext2_vfs.h"
 #include "fs_ops.h"
-#include "initrd.h"
 #include "ext2.h"
 #include "ramfs.h"
 #include "mount.h"
@@ -29,10 +28,9 @@ static ramfs_t s_tmp_ramfs;
 void
 vfs_init(void)
 {
-    ramfs_init(&s_run_ramfs);
-    ramfs_init(&s_tmp_ramfs);
+    ramfs_init(&s_run_ramfs, 0555);
+    ramfs_init(&s_tmp_ramfs, 0555);
     printk("[VFS] OK: initialized\n");
-    initrd_register();
     procfs_init();
 }
 
@@ -44,11 +42,11 @@ vfs_init(void)
  * Priority order:
  *   1. /dev/ptmx, /dev/pts/N -> PTY
  *   2. /proc/  -> procfs
- *   3. /dev/   -> initrd (device files: tty, urandom, random)
+ *   3. /dev/   -> kernel character devices
  *   4. /tmp/   -> tmp ramfs (volatile storage)
  *   5. /run/   -> run ramfs
- *   6. ext2 primary (writable root)
- *   7. initrd fallback (read-only boot files)
+ *   6. dynamic mounts
+ *   7. root filesystem, including all OS configuration and policies
  *
  * flags: open flags forwarded from sys_open.  VFS_O_CREAT causes vfs_open
  *        to call g_rootfs->create() if the file is not found on ext2.
@@ -82,10 +80,10 @@ path_canonicalize(const char *in, char *out, uint32_t outsz)
     out[oi] = '\0';
 }
 
-/* is_ramfs_path — returns the ramfs instance backing a "/tmp/..." or
- * "/run/..." path (and sets *rel to the name within it), else NULL. */
-static ramfs_t *
-ramfs_for_path(const char *path, const char **rel, int *dynamic)
+/* A dynamic result pins the instance. Never fall through a draining mount
+ * to the underlying root directory. */
+static void *
+mutation_target(const char *path, const char **rel, int *dynamic)
 {
     *dynamic = 0;
     if (path[0]=='/' && path[1]=='t' && path[2]=='m' && path[3]=='p' && path[4]=='/') {
@@ -96,15 +94,28 @@ ramfs_for_path(const char *path, const char **rel, int *dynamic)
         *rel = path + 5;
         return &s_run_ramfs;
     }
-    /* Dynamic tmpfs mounts (sys_mount) — routes unlink/mkdir/rmdir/rename too. */
-    {
-        void *ctx;
-        if (mount_acquire(path, &ctx, rel) == MOUNT_FS_TMPFS) {
-            *dynamic = 1;
-            return (ramfs_t *)ctx;
-        }
-    }
-    return (ramfs_t *)0;
+    void *ctx = 0;
+    *dynamic = mount_acquire(path, &ctx, rel);
+    return ctx;
+}
+
+static int mutate_one(const char *path, enum disk_change op, uint16_t mode, int *out_rc)
+{
+    const char *rel;
+    int dynamic;
+    void *ctx = mutation_target(path, &rel, &dynamic);
+    if (dynamic < 0) { *out_rc = dynamic; return 1; }
+    if (!ctx) return 0;
+#ifdef CONFIG_FS_EXT2
+    if (dynamic == MOUNT_FS_DISK)
+        *out_rc = disk_change(ctx, op, rel, 0, mode);
+    else
+#endif
+    if (op == DISK_MKDIR) *out_rc = ramfs_mkdir(ctx, rel, mode);
+    else if (op == DISK_RMDIR) *out_rc = ramfs_rmdir(ctx, rel);
+    else *out_rc = ramfs_unlink(ctx, rel);
+    if (dynamic) mount_release(ctx);
+    return 1;
 }
 
 /* vfs_ramfs_unlink — if path is on a ramfs mount, unlink it there and set
@@ -112,13 +123,7 @@ ramfs_for_path(const char *path, const char **rel, int *dynamic)
 int
 vfs_ramfs_unlink(const char *path, int *out_rc)
 {
-    const char *rel;
-    int dynamic;
-    ramfs_t *r = ramfs_for_path(path, &rel, &dynamic);
-    if (!r) return 0;
-    *out_rc = ramfs_unlink(r, rel);
-    if (dynamic) mount_release(r);
-    return 1;
+    return mutate_one(path, DISK_UNLINK, 0, out_rc);
 }
 
 /* vfs_ramfs_mkdir — if path is on a ramfs mount, create a directory marker
@@ -126,7 +131,6 @@ vfs_ramfs_unlink(const char *path, int *out_rc)
 int
 vfs_ramfs_mkdir(const char *path, uint16_t mode, int *out_rc)
 {
-    const char *rel;
     /* The ramfs mount roots /tmp and /run always exist. A create-parents
      * mkdir (mkdir -p) walks each component and mkdir's the root first; it
      * must see EEXIST (which callers ignore), not fall through to ext2 which
@@ -138,12 +142,7 @@ vfs_ramfs_mkdir(const char *path, uint16_t mode, int *out_rc)
              (p[0]=='/'&&p[1]=='r'&&p[2]=='u'&&p[3]=='n'&&(p[4]=='\0'||(p[4]=='/'&&p[5]=='\0'))));
         if (is_root) { *out_rc = -17; /* EEXIST */ return 1; }
     }
-    int dynamic;
-    ramfs_t *r = ramfs_for_path(path, &rel, &dynamic);
-    if (!r) return 0;
-    *out_rc = ramfs_mkdir(r, rel, mode);
-    if (dynamic) mount_release(r);
-    return 1;
+    return mutate_one(path, DISK_MKDIR, mode, out_rc);
 }
 
 /* vfs_ramfs_rmdir — if path is on a ramfs mount, remove the directory there
@@ -153,7 +152,6 @@ vfs_ramfs_mkdir(const char *path, uint16_t mode, int *out_rc)
 int
 vfs_ramfs_rmdir(const char *path, int *out_rc)
 {
-    const char *rel;
     /* The mount roots themselves are not removable. */
     {
         const char *p = path;
@@ -162,12 +160,7 @@ vfs_ramfs_rmdir(const char *path, int *out_rc)
              (p[0]=='/'&&p[1]=='r'&&p[2]=='u'&&p[3]=='n'&&(p[4]=='\0'||(p[4]=='/'&&p[5]=='\0'))));
         if (is_root) { *out_rc = -EBUSY; return 1; }
     }
-    int dynamic;
-    ramfs_t *r = ramfs_for_path(path, &rel, &dynamic);
-    if (!r) return 0;
-    *out_rc = ramfs_rmdir(r, rel);
-    if (dynamic) mount_release(r);
-    return 1;
+    return mutate_one(path, DISK_RMDIR, 0, out_rc);
 }
 
 /* vfs_ramfs_rename — same-mount rename on a ramfs. Cross-mount renames
@@ -177,13 +170,18 @@ vfs_ramfs_rename(const char *oldp, const char *newp, int *out_rc)
 {
     const char *orel, *nrel;
     int odyn, ndyn;
-    ramfs_t *ro = ramfs_for_path(oldp, &orel, &odyn);
-    ramfs_t *rn = ramfs_for_path(newp, &nrel, &ndyn);
-    if (!ro && !rn) return 0;
-    if (ro != rn) *out_rc = -18;   /* EXDEV: cross-device */
+    void *ro = mutation_target(oldp, &orel, &odyn);
+    void *rn = mutation_target(newp, &nrel, &ndyn);
+    if (!ro && !rn && !odyn && !ndyn) return 0;
+    if (odyn < 0 || ndyn < 0) *out_rc = -EBUSY;
+    else if (ro != rn || odyn != ndyn) *out_rc = -EXDEV;
+#ifdef CONFIG_FS_EXT2
+    else if (odyn == MOUNT_FS_DISK)
+        *out_rc = disk_change(ro, DISK_RENAME, orel, nrel, 0);
+#endif
     else *out_rc = ramfs_rename(ro, orel, nrel);
-    if (odyn) mount_release(ro);
-    if (ndyn) mount_release(rn);
+    if (odyn && ro) mount_release(ro);
+    if (ndyn && rn) mount_release(rn);
     return 1;
 }
 
@@ -271,10 +269,10 @@ vfs_open_ext2_inode(uint32_t ino, int is_protected, int flags,
     ext2_fd_priv_t *p = g_rootfs->pool_alloc(ino);
     if (!p) return -ENOMEM;
     if (flags & (int)VFS_O_APPEND)
-        p->write_offset = (uint32_t)sz;
+        p->write_offset = (uint64_t)sz;
     out->ops = (const vfs_ops_t *)g_rootfs->file_ops;
     out->priv = p;
-    out->offset = 0;
+    out->offset = p->write_offset;
     out->size = (uint64_t)sz;
     out->flags = 0;
     out->kflags = (is_protected ? VFS_KF_PROTECTED : 0) |
@@ -363,10 +361,10 @@ vfs_open_ex(const char *path, int flags, uint16_t create_mode, vfs_file_t *out,
         path[4]=='c' && (path[5]=='/' || path[5]=='\0'))
         return procfs_open(path[5]=='/' ? path + 6 : path + 5, flags, out);
 
-    /* /dev/ -> initrd (device files: tty, urandom, random, directory) */
+    /* The /dev namespace is independent of the mounted root. */
     if (path[0]=='/' && path[1]=='d' && path[2]=='e' && path[3]=='v' &&
         (path[4]=='/' || path[4]=='\0'))
-        return initrd_open(path, out);
+        return dev_table_open(path, out);
 
     /* /tmp or /tmp/ -> tmp ramfs */
     if (path[0]=='/' && path[1]=='t' && path[2]=='m' && path[3]=='p') {
@@ -384,12 +382,21 @@ vfs_open_ex(const char *path, int flags, uint16_t create_mode, vfs_file_t *out,
             return ramfs_open(&s_run_ramfs, path + 5, flags, create_mode, out);
     }
 
-    /* Dynamic mounts (sys_mount): a tmpfs subtree, e.g. under /mnt. Checked
-     * before ext2 so the mount shadows the (empty) mountpoint dir. */
+    /* An open secondary disk handle retains the lookup pin until final
+     * close. A failed lookup must never fall through to the hidden root. */
     {
         void *ctx;
         const char *rel;
-        if (mount_acquire(path, &ctx, &rel) == MOUNT_FS_TMPFS) {
+        int ft = mount_acquire(path, &ctx, &rel);
+        if (ft < 0) return ft;
+#ifdef CONFIG_FS_EXT2
+        if (ft == MOUNT_FS_DISK) {
+            int rc = disk_open(ctx, rel, flags, create_mode, out);
+            if (rc) mount_release(ctx);
+            return rc;
+        }
+#endif
+        if (ft == MOUNT_FS_TMPFS) {
             int r = (*rel == '\0')
                   ? ramfs_opendir((ramfs_t *)ctx, out)
                   : ramfs_open((ramfs_t *)ctx, rel, flags, create_mode, out);
@@ -465,28 +472,6 @@ vfs_open_ex(const char *path, int flags, uint16_t create_mode, vfs_file_t *out,
         }
     }
 
-    /* initrd fallback — read-only boot files */
-    if (initrd_open(path, out) == 0) {
-        /* Capability gate on initrd /etc/shadow — same as ext2 path.
-         * initrd has no symlinks, so the path string is already canonical. */
-        if (path[0]=='/' && path[1]=='e' && path[2]=='t' && path[3]=='c' &&
-            path[4]=='/' && path[5]=='s' && path[6]=='h' && path[7]=='a' &&
-            path[8]=='d' && path[9]=='o' && path[10]=='w' && path[11]=='\0') {
-            if (sched_current()->is_user) {
-                aegis_process_t *pr = current_proc();
-                if (cap_check(pr->caps, CAP_TABLE_SIZE,
-                              CAP_KIND_AUTH, CAP_RIGHTS_READ) != 0) {
-                    /* Close the fd that initrd_open just populated */
-                    if (out->ops && out->ops->close)
-                        out->ops->close(out->priv);
-                    out->ops = (void *)0;
-                    return -EACCES;
-                }
-            }
-        }
-        return 0;
-    }
-
     return -ENOENT;
 }
 
@@ -505,11 +490,11 @@ streq(const char *a, const char *b)
  * Priority order:
  *   1. /proc or /proc/  -> procfs stat
  *   2. /dev/ device specials -> synthetic chardev stat
- *   3. Synthetic dirs: /dev, /proc, /tmp, /run -> S_IFDIR|0555
- *   4. /tmp/  -> tmp ramfs stat
- *   5. /run/  -> run ramfs stat
- *   6. ext2 primary -> disk inode stat
- *   7. initrd fallback -> static file stat
+ *   3. Synthetic dirs: /dev, /proc -> S_IFDIR|0555
+ *   4. /tmp   -> tmp ramfs stat
+ *   5. /run   -> run ramfs stat
+ *   6. dynamic mounts
+ *   7. root filesystem -> disk inode stat
  *
  * Returns 0 on success, -2 (ENOENT) if not found.
  */
@@ -549,8 +534,7 @@ vfs_stat_path(const char *path, k_stat_t *out)
     }
 
     /* Synthetic directory stat for pseudo-fs mount points */
-    if (streq(path, "/dev") || streq(path, "/proc") ||
-        streq(path, "/tmp") || streq(path, "/run")) {
+    if (streq(path, "/dev") || streq(path, "/proc")) {
         __builtin_memset(out, 0, sizeof(*out));
         out->st_dev   = 1;
         out->st_ino   = 1;
@@ -560,10 +544,12 @@ vfs_stat_path(const char *path, k_stat_t *out)
     }
 
     /* /tmp/ -> tmp ramfs stat */
+    if (streq(path, "/tmp")) return ramfs_stat(&s_tmp_ramfs, "", out);
     if (path[0]=='/' && path[1]=='t' && path[2]=='m' && path[3]=='p' && path[4]=='/')
         return ramfs_stat(&s_tmp_ramfs, path + 5, out);
 
     /* /run/ -> run ramfs stat */
+    if (streq(path, "/run")) return ramfs_stat(&s_run_ramfs, "", out);
     if (path[0]=='/' && path[1]=='r' && path[2]=='u' && path[3]=='n' && path[4]=='/')
         return ramfs_stat(&s_run_ramfs, path + 5, out);
 
@@ -571,19 +557,17 @@ vfs_stat_path(const char *path, k_stat_t *out)
     {
         void *ctx;
         const char *rel;
-        if (mount_acquire(path, &ctx, &rel) == MOUNT_FS_TMPFS) {
-            int r;
-            if (*rel == '\0') {
-                /* the mount root itself — a synthetic directory */
-                __builtin_memset(out, 0, sizeof(*out));
-                out->st_dev   = 1;
-                out->st_ino   = 1;
-                out->st_nlink = 2;
-                out->st_mode  = S_IFDIR | 0755;
-                r = 0;
-            } else {
-                r = ramfs_stat((ramfs_t *)ctx, rel, out);
-            }
+        int ft = mount_acquire(path, &ctx, &rel);
+        if (ft < 0) return ft;
+#ifdef CONFIG_FS_EXT2
+        if (ft == MOUNT_FS_DISK) {
+            int rc = disk_stat(ctx, rel, out);
+            mount_release(ctx);
+            return rc;
+        }
+#endif
+        if (ft == MOUNT_FS_TMPFS) {
+            int r = ramfs_stat(ctx, rel, out);
             mount_release(ctx);
             return r;
         }
@@ -627,10 +611,6 @@ vfs_stat_path(const char *path, k_stat_t *out)
         }
     }
 
-    /* initrd fallback */
-    if (initrd_stat_entry(path, out) == 0)
-        return 0;
-
     return -ENOENT;
 }
 
@@ -640,7 +620,7 @@ vfs_stat_path(const char *path, k_stat_t *out)
  * follow: 1 = follow symlinks on final component (stat behavior)
  *         0 = do not follow (lstat behavior)
  *
- * For non-ext2 paths (procfs, /dev, /tmp, /run, initrd), delegates to
+ * For non-ext2 paths (procfs, /dev, /tmp, /run), delegates to
  * vfs_stat_path — those filesystems have no symlinks.
  * For ext2 paths, uses ext2_open_ex with the follow parameter.
  * Also populates st_uid and st_gid from the on-disk inode.
@@ -650,13 +630,16 @@ vfs_stat_path_ex(const char *path, k_stat_t *out, int follow)
 {
     if (!path || !out) return -ENOENT;
 
-    /* Dynamic mounts (tmpfs): no symlinks, delegate to vfs_stat_path */
+    /* Keep the lookup pinned until the delegated stat has returned. */
     {
         void *ctx;
         const char *rel;
-        if (mount_acquire(path, &ctx, &rel) != MOUNT_FS_NONE) {
+        int ft = mount_acquire(path, &ctx, &rel);
+        if (ft < 0) return ft;
+        if (ft != MOUNT_FS_NONE) {
+            int rc = vfs_stat_path(path, out);
             mount_release(ctx);
-            return vfs_stat_path(path, out);
+            return rc;
         }
     }
 
@@ -700,41 +683,31 @@ vfs_stat_path_ex(const char *path, k_stat_t *out, int follow)
         }
     }
 
-    /* initrd fallback */
-    if (initrd_stat_entry(path, out) == 0)
-        return 0;
-
     return -ENOENT;
 }
 
-/*
- * vfs_fchmod — change permission bits on an open ext2 fd.
- * Returns 0 on success, -1 if not an ext2 fd.
- */
 int
 vfs_fchmod(vfs_file_t *f, uint16_t mode)
 {
-    if (!f || f->ops != ((const vfs_ops_t *)g_rootfs->file_ops)) return -1;
-    ext2_fd_priv_t *p = (ext2_fd_priv_t *)f->priv;
+    uint32_t ino = f ? g_rootfs->ino_of(f->ops, f->priv) : 0;
+    if (!ino) return -EINVAL;
     ext2_inode_t inode;
-    if (g_rootfs->read_inode(p->ino, &inode) != 0) return -1;
+    int r = g_rootfs->read_inode(ino, &inode);
+    if (r != 0) return r;
     /* Preserve file type bits, replace permission bits */
     inode.i_mode = (inode.i_mode & 0xF000) | (mode & 0x0FFF);
-    return g_rootfs->write_inode(p->ino, &inode);
+    return g_rootfs->write_inode(ino, &inode);
 }
 
-/*
- * vfs_fchown — change owner/group on an open ext2 fd.
- * Returns 0 on success, -1 if not an ext2 fd.
- */
 int
 vfs_fchown(vfs_file_t *f, uint16_t uid, uint16_t gid)
 {
-    if (!f || f->ops != ((const vfs_ops_t *)g_rootfs->file_ops)) return -1;
-    ext2_fd_priv_t *p = (ext2_fd_priv_t *)f->priv;
+    uint32_t ino = f ? g_rootfs->ino_of(f->ops, f->priv) : 0;
+    if (!ino) return -EINVAL;
     ext2_inode_t inode;
-    if (g_rootfs->read_inode(p->ino, &inode) != 0) return -1;
+    int r = g_rootfs->read_inode(ino, &inode);
+    if (r != 0) return r;
     inode.i_uid = uid;
     inode.i_gid = gid;
-    return g_rootfs->write_inode(p->ino, &inode);
+    return g_rootfs->write_inode(ino, &inode);
 }

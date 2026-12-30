@@ -5,11 +5,8 @@
  * driver, developed against a real AX200 forwarded into a VM via VFIO
  * passthrough (see the Proxmox host's spare 04:00.0).
  *
- * PHASE 1 (this file): PCI bring-up — find the device, enable it, map BAR0,
- * wake to D0, and read the always-on hardware-revision / RF-ID registers. That
- * confirms the MMIO window is live and identifies the exact silicon stepping
- * (which selects the firmware image + PHY config). Firmware upload, the host-
- * command interface, scanning and association are later phases.
+ * Initializes firmware and passively scans at boot. Association is explicit;
+ * neither boot nor link loss schedules a connection.
  *
  * Register offsets are the standard iwlwifi CSRs (see reference iwl-csr.h).
  */
@@ -205,7 +202,7 @@ dump_fw_error(void)
 static void busy_wait_us(uint32_t us)
 {
     for (volatile uint32_t i = 0; i < us * 100u; i++)
-        __asm__ volatile("pause");
+        arch_pause();
 }
 
 /* Poll a CSR until (reg & mask) == want, up to timeout_us. Returns us waited, or -1. */
@@ -324,7 +321,7 @@ static uint32_t s_fw_ver;
 static int      s_lmac_cnt, s_umac_cnt, s_paging_cnt;
 static uint32_t s_phy_config;               /* from PHY_SKU TLV */
 static uint32_t s_calib_flow, s_calib_event; /* from DEF_CALIB TLV (regular ucode) */
-static int      s_ap_found;                       /* target AP seen in scan */
+static uint8_t  s_our_mac[6];
 static uint8_t  s_ap_bssid[6];                     /* target AP BSSID (addr3) */
 static uint8_t  s_ap_channel;                      /* target AP channel (DS param) */
 static char     s_target_ssid[33];                /* SSID for the assoc request */
@@ -334,6 +331,55 @@ static uint8_t  s_passphrase_len;
 static uint8_t  s_ptk[64];
 static netdev_t s_wifi_dev;
 static int      s_netdev_registered;
+static uint16_t s_rx_seq[16];
+static uint8_t  s_rx_seq_valid[16];
+
+/* One RX cursor and scratch packet for control commands, task polls and the
+ * PIT. Never spin on a preempted owner: poll skips a tick, controls fail busy.
+ * s_link_lock only serializes snapshots and ordinary TX against link changes;
+ * lock order is link -> TX, never held over firmware waits or stack callbacks. */
+static uint8_t s_rx_busy;
+static spinlock_t s_link_lock = SPINLOCK_INIT;
+enum { WIFI_DOWN, WIFI_JOINING, WIFI_UP };
+static int s_link;
+static uint8_t s_association; /* changes on each join, even to the same AP */
+
+static int wifi_link(void)
+{ return __atomic_load_n(&s_link, __ATOMIC_ACQUIRE); }
+
+static void secure_wipe(void *p, size_t n)
+{ volatile uint8_t *v=p;while(n--)*v++=0; }
+
+/* RX owner only. The prepared firmware context and DMA ownership are separate
+ * from the live link. In particular a loss in an ISR cannot wait for firmware. */
+static void wifi_down(void)
+{
+    irqflags_t fl = spin_lock_irqsave(&s_link_lock);
+    __atomic_store_n(&s_link, WIFI_DOWN, __ATOMIC_RELEASE);
+    __builtin_memset(s_target_ssid, 0, sizeof(s_target_ssid));
+    __builtin_memset(s_ap_bssid, 0, sizeof(s_ap_bssid));
+    s_ap_channel = s_ap_sec = 0;
+    __builtin_memset(s_rx_seq_valid, 0, sizeof(s_rx_seq_valid));
+    spin_unlock_irqrestore(&s_link_lock, fl);
+    secure_wipe(s_passphrase, sizeof(s_passphrase));
+    s_passphrase_len = 0;
+    secure_wipe(s_ptk, sizeof(s_ptk));
+}
+
+static int same_mac(const uint8_t *a, const uint8_t *b)
+{
+    for (int i = 0; i < 6; i++) if (a[i] != b[i]) return 0;
+    return 1;
+}
+
+static int same_ssid(const char *a, const char *b)
+{
+    for (int i = 0; i <= 32; i++) {
+        if (a[i] != b[i]) return 0;
+        if (!a[i]) return 1;
+    }
+    return 0;
+}
 
 /* Scan results table — populated by do_scan(), read out via iwl_wifi_list()
  * (sys_netcfg WiFi ops) so the network manager can show a live network list. */
@@ -344,24 +390,24 @@ struct wifi_net {
     uint8_t  channel;
     uint8_t  sec;        /* 0 = open, 1 = secured (Privacy bit or RSN IE) */
 };
-static struct wifi_net s_nets[WIFI_MAX_NETS];
-static int             s_net_count;
-static int             s_present;      /* 1 once an AX200 is found + brought up */
-static int             s_associated;   /* 1 after a successful (status=0) assoc */
+static struct wifi_scan {
+    struct wifi_net nets[WIFI_MAX_NETS];
+    int count;
+} s_scan;
+static int s_present;      /* 1 once an AX200 is found + brought up */
 
-static void wifi_add(const char *ssid, const uint8_t *bssid, uint8_t ch, uint8_t sec)
+static void wifi_add(struct wifi_scan *scan, const char *ssid,
+                     const uint8_t *bssid, uint8_t ch, uint8_t sec)
 {
     if (!ssid[0]) return;                                /* skip hidden SSIDs */
-    for (int i = 0; i < s_net_count; i++) {              /* dedup by SSID */
-        int k = 0;
-        while (ssid[k] && s_nets[i].ssid[k] == ssid[k]) k++;
-        if (s_nets[i].ssid[k] == 0 && ssid[k] == 0) {
-            if (sec) s_nets[i].sec = 1;                  /* upgrade to secured */
+    for (int i = 0; i < scan->count; i++) {              /* dedup by SSID */
+        if (same_ssid(ssid, scan->nets[i].ssid)) {
+            if (sec) scan->nets[i].sec = 1;              /* upgrade to secured */
             return;
         }
     }
-    if (s_net_count >= WIFI_MAX_NETS) return;
-    struct wifi_net *n = &s_nets[s_net_count++];
+    if (scan->count >= WIFI_MAX_NETS) return;
+    struct wifi_net *n = &scan->nets[scan->count++];
     int j = 0;
     for (; ssid[j] && j < 32; j++) n->ssid[j] = ssid[j];
     n->ssid[j] = 0;
@@ -386,6 +432,46 @@ static inline uint16_t rd_be16(const uint8_t *p)
 { return (uint16_t)(((uint16_t)p[0] << 8) | p[1]); }
 static inline void wr_be16(uint8_t *p, uint16_t v)
 { p[0]=(uint8_t)(v>>8); p[1]=(uint8_t)v; }
+
+/* Firmware RX_MPDU, AX200's 48-byte descriptor. The completion page can
+ * contain stale bytes past both lengths; never hunt for a MAC in that tail. */
+static const uint8_t *rx_mpdu(const uint8_t *r, uint16_t *len)
+{
+    if (!r || r[4] != 0xc1 || r[5] > 1) return 0;
+    uint32_t bytes = rd_le32(r) & 0x3fff;
+    if (bytes < 4 + RX_DESC_SIZE) return 0;
+    const uint8_t *d = r + 8;
+    uint16_t n = rd_le16(d), trailer = (d[2] & 0xf0) >> 3;
+    if (n > bytes - 4 - RX_DESC_SIZE || n < 24 + trailer ||
+        (rd_le32(d + 12) & 3) != 3) return 0;  /* CRC_OK and OVERRUN_OK */
+    *len = n - trailer;
+    return d + RX_DESC_SIZE;
+}
+
+/* Only complete, unprotected management frames from our infrastructure AP.
+ * The station does not negotiate management frame protection. */
+static const uint8_t *rx_ap_mgmt(const uint8_t *r)
+{
+    static const uint8_t broadcast[6] = {255,255,255,255,255,255};
+    uint16_t n;
+    const uint8_t *f = rx_mpdu(r, &n);
+    if (!f || (f[1] & 0xc7) || (f[22] & 15) || (r[11] & 0x20) ||
+        !same_mac(f + 10, s_ap_bssid) || !same_mac(f + 16, s_ap_bssid))
+        return 0;
+    int us = same_mac(f + 4, s_our_mac);
+    if (f[0] == 0xa0 || f[0] == 0xc0)  /* disassociation/deauthentication */
+        return n >= 26 && (us || same_mac(f + 4, broadcast)) ? f : 0;
+    if (f[0] == 0xb0 || f[0] == 0x10)  /* authentication/association response */
+        return n >= 30 && us ? f : 0;
+    return 0;
+}
+
+static void wifi_rx_loss(const uint8_t *r)
+{
+    if (wifi_link() == WIFI_DOWN) return;
+    const uint8_t *f = rx_ap_mgmt(r);
+    if (f && (f[0] == 0xa0 || f[0] == 0xc0)) wifi_down();
+}
 
 /* Firmware ABI: Linux v6.12 iwlwifi fw/api/tx.h, TX_RSP v6/v7 and
  * COMPRESSED_BA_RES v4/v5. AX200 uses these gen2 layouts when no notification
@@ -412,6 +498,9 @@ static void tx_complete(const uint8_t *r, uint32_t bytes)
     if ((seq & 0xff00) == QUEUE_TO_SEQ(CMD_Q_ID) &&
         index < AX_CMD_SLOTS && s_cmd_pending[index] &&
         s_cmd_id[index] == (uint16_t)(r[4] | (uint16_t)r[5] << 8)) {
+        /* Key command payload belongs to the NIC until this completion. */
+        if (s_cmd_id[index] == 0x117)
+            secure_wipe(s_cmd_buffers + index * AX_DMA_SLOT_SIZE, AX_DMA_SLOT_SIZE);
         s_cmd_pending[index] = 0;
         while (s_cmd_rd != s_cmd_wr && !s_cmd_pending[s_cmd_rd])
             s_cmd_rd = (s_cmd_rd + 1) & (AX_CMD_SLOTS - 1);
@@ -460,6 +549,9 @@ static const uint8_t *rx_take(void)
     uint32_t len = rd_le32(s_rx_copy) & 0x3fff;
     if (len < 4 || len > sizeof(s_rx_copy) - 4) return 0;
     tx_complete(s_rx_copy, len + 4);
+    /* Command waits and key exchange consume this same ring. A loss during
+     * either must prevent a later successful command from publishing UP. */
+    wifi_rx_loss(s_rx_copy);
     return s_rx_copy;
 }
 static void rx_skip_pending(void)
@@ -748,28 +840,29 @@ send_cmd(uint16_t cmd_id, const void *payload, uint16_t plen)
     return 0;
 }
 
-/* Send a command and dump the FW's response packet (cmd/group + 24 payload
- * bytes). The response is the newest RX buffer once rb_stts advances. */
 static void wr_le32b(uint8_t *p, uint32_t v)
 {
     p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
     p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
 }
 
-/* Wait for a FW notification with the given cmd/group to arrive via RX, scanning
- * each new RB in order (buffer i = RB i). Returns the buffer index, or -1. */
+/* Unsolicited notifications have no requested sequence. A command completion
+ * must match its exact slot; a late response to an earlier MODIFY is not ours. */
 static int
-wait_notif(uint8_t want_cmd, uint8_t want_grp, int timeout_ms,uint32_t *status)
+wait_notif(uint8_t want_cmd, uint8_t want_grp, int seq, int timeout_ms, uint32_t *status)
 {
     for (int t = 0; t < timeout_ms * 100; t++) {
         uint16_t closed = *(volatile uint16_t *)s_rb_stts & 511;
         while (s_rx_read != closed) {
             const uint8_t *r = rx_take();
             if (!r) continue;
-            uint8_t c = r[4], g = r[5];
-            printk("[AX200]   ntf cmd=0x%x grp=0x%x\n", c, g);
-            if (c == want_cmd && g == want_grp) {
-                if(status)*status=rd_le32(r+8);
+            if (r[4] == want_cmd && r[5] == want_grp &&
+                (seq < 0 || rd_le16(r + 6) == seq)) {
+                if (csr_rd(CSR_INT) & (CSR_INT_BIT_SW_ERR | CSR_INT_BIT_HW_ERR)) return -1;
+                if (status) {
+                    if ((rd_le32(r) & 0x3fff) < 8) return -1;
+                    *status = rd_le32(r + 8);
+                }
                 return 0;
             }
         }
@@ -782,6 +875,16 @@ wait_notif(uint8_t want_cmd, uint8_t want_grp, int timeout_ms,uint32_t *status)
         busy_wait_us(10);
     }
     return -1;
+}
+
+/* Called only by the RX/control owner, the sole host-command producer.
+ * Distinguish never submitted from possibly installed after a timeout. */
+#define WIFI_NOT_SUBMITTED (-2)
+static int wifi_command(uint16_t cmd, const void *data, uint16_t len, uint32_t *status)
+{
+    int seq = QUEUE_TO_SEQ(CMD_Q_ID) | INDEX_TO_SEQ(s_cmd_wr);
+    if (send_cmd(cmd, data, len) != 0) return WIFI_NOT_SUBMITTED;
+    return wait_notif(cmd & 0xff, cmd >> 8, seq, 1000, status);
 }
 
 /* Post-ALIVE init sequence (iwl_run_unified_mvm_ucode): INIT_EXTENDED_CFG ->
@@ -826,7 +929,7 @@ init_after_alive(void)
      * no-op for the unified ucode (returns early), and sending it asserts. */
 
     /* 3. Wait for INIT_COMPLETE_NOTIF (cmd 0x04, legacy group 0x0). */
-    if (wait_notif(0x04, 0x00, 3000,0) < 0) {
+    if (wait_notif(0x04, 0x00, -1, 3000, 0) < 0) {
         printk("[AX200] no INIT_COMPLETE (rb_stts=%u)\n",
                *(volatile uint16_t *)s_rb_stts & 0x0FFFu);
         return -1;
@@ -837,11 +940,11 @@ init_after_alive(void)
 
 /* Phase 3d: a passive scan of the 2.4GHz band (SCAN_REQ_UMAC v14, group 1). We
  * build the ~1940-byte iwl_scan_req_umac_v17 for v14, force a passive/pass-all
- * scan, list channels 1-13, then watch RX for beacon frames and print any that
- * contain the target SSID. */
-static void
+ * scan, list channels 1-13, then publish a complete snapshot in one step. */
+static int
 do_scan(void)
 {
+    struct wifi_scan result = {0};
     uint8_t cmd[2560] = {0};  /* send_cmd copies into its owned DMA slot */
 
     /* SCAN_CFG_CMD (v4, group 1, cmd 0x0c => 0x10c): the reduced scan config,
@@ -852,7 +955,7 @@ do_scan(void)
     cfg[2] = 0xff;
     wr_le32b(cfg + 4, 3);
     wr_le32b(cfg + 8, 3);
-    if (send_check(0x10c, cfg, 12, "SCAN_CFG") != 0) return;
+    if (send_check(0x10c, cfg, 12, "SCAN_CFG") != 0) return -3;
 
     wr_le32b(cmd + 0, 1);                     /* uid */
     wr_le32b(cmd + 4, 6);                     /* ooc_priority = EXT_6 */
@@ -899,11 +1002,10 @@ do_scan(void)
     seg[16] = 24; seg[17] = 0; seg[18] = 8; seg[19] = 0; /* common_data: off 24, len 8 */
     /* Total struct = 1940 bytes. */
 
-    if (send_cmd(0x10d, cmd, 1940) != 0) return;              /* SCAN_REQ_UMAC, group 1 */
+    rx_skip_pending();
+    if (send_cmd(0x10d, cmd, 1940) != 0) return -3;           /* SCAN_REQ_UMAC, group 1 */
     printk("[AX200] SCAN_REQ_UMAC sent (passive, ch 1-13); watching for beacons...\n");
 
-    rx_skip_pending();
-    int found = 0;
     for (int t = 0; t < 600000; t++) {        /* up to ~6s */
         uint16_t closed = *(volatile uint16_t *)s_rb_stts & 511;
         while (s_rx_read != closed) {
@@ -911,9 +1013,9 @@ do_scan(void)
             if (!r) continue;
             uint8_t c = r[4], g = r[5];
             if(c==0xc1){
-                const uint8_t *d=r+8,*f=d+RX_DESC_SIZE;
-                uint16_t n=rd_le16(d);
-                if(n>=36&&n<=4000&&f[0]==0x80&&f[1]==0){
+                uint16_t n;
+                const uint8_t *d=r+8,*f=rx_mpdu(r,&n);
+                if(f&&n>=36&&f[0]==0x80&&f[1]==0){
                     char ss[33]={0};uint8_t chan=d[34];
                     uint8_t sec=(rd_le16(f+34)&0x10)?1:0;
                     for(uint16_t q=36;q+2<=n;){
@@ -928,30 +1030,29 @@ do_scan(void)
                            f[q+4]==0xf2&&f[q+5]==1)sec=1;
                         q=(uint16_t)(q+2+ln);
                     }
-                    if(ss[0]){uint8_t bssid[6];for(int k=0;k<6;k++)bssid[k]=f[16+k];
-                        int before=s_net_count;wifi_add(ss,bssid,chan,sec);
-                        if(s_net_count!=before)printk("[AX200] scan: '%s' ch=%u %s\n",
-                            ss,chan,sec?"[secured]":"[open]");found=1;}
+                    wifi_add(&result,ss,f+16,chan,sec);
                 }
             }
             if (c == 0x0f && g == 0x00) {
-                printk("[AX200] SCAN_COMPLETE (found Hart=%d)\n", found);
-                return;
+                irqflags_t fl = spin_lock_irqsave(&s_link_lock);
+                s_scan = result;
+                spin_unlock_irqrestore(&s_link_lock, fl);
+                return result.count;
             }
         }
         uint32_t ie = csr_rd(CSR_INT);
         if (ie & (CSR_INT_BIT_SW_ERR | CSR_INT_BIT_HW_ERR)) {
             printk("[AX200] scan FW error CSR_INT=0x%x umacPC=0x%x\n",
                    ie, rd_prph(UREG_UMAC_CURRENT_PC));
-            return;
+            return -3;
         }
         busy_wait_us(10);
     }
-    printk("[AX200] scan timeout (found Hart=%d)\n", found);
+    printk("[AX200] scan timeout\n");
+    return -3;
 }
 
-/* Firmware TX queues: one for management and one for station data. */
-static uint8_t           s_our_mac[6];
+/* Prepared firmware station context, retained for same-AP re-association. */
 static uint8_t           s_mac_ctx[256];
 static uint8_t           s_prepared_bssid[6];
 static uint8_t           s_prepared_channel;
@@ -1101,14 +1202,15 @@ static const uint8_t s_llc[6]={0xaa,0xaa,0x03,0,0,0};
 static int rx_data(const uint8_t *r,const uint8_t **payload,uint16_t *len,
                    const uint8_t **dst,const uint8_t **src,uint16_t *etype)
 {
-    if(!r||r[4]!=0xc1)return -1;
-    const uint8_t *d=r+8,*f=d+RX_DESC_SIZE;
-    uint16_t n=rd_le16(d);if(n<32||n>4000)return -1;
-    uint16_t fc=rd_le16(f);if((fc&0x000c)!=0x0008)return -1;
+    uint16_t n;
+    const uint8_t *f = rx_mpdu(r, &n);
+    if (!f || n < 32 || !same_mac(f + 10, s_ap_bssid) ||
+        (!(f[4] & 1) && !same_mac(f + 4, s_our_mac))) return -1;
+    const uint8_t *d=r+8;
+    uint16_t fc=rd_le16(f);if((fc&0x030c)!=0x0208)return -1; /* from DS */
     uint16_t h=(fc&0x0080)?26:24,crypt=(fc&0x4000)?8:0;
     uint32_t status=rd_le32(d+12);
     if(crypt&&((status&RX_STATUS_SEC_MASK)!=RX_STATUS_SEC_CCM||!(status&RX_STATUS_MIC_OK)))return -1;
-    uint16_t trailer=(uint16_t)((d[2]&0xf0)>>3);if(n>trailer)n-=trailer;
     uint16_t pad=(d[3]&0x20)?2:0;if(n<h+crypt+pad+8)return -1;
     const uint8_t *llc=f+h+crypt+pad;
     for(int i=0;i<6;i++)if(llc[i]!=s_llc[i])return -1;
@@ -1134,23 +1236,60 @@ static int tx_data(const uint8_t dst[6],uint16_t etype,const uint8_t *p,
     return send_frame(&s_data_q,f,n,24,encrypt?0:0x6,tag);
 }
 
-static int install_ccmp(const uint8_t key[16],uint8_t keyid,int multicast)
+/* ADD_STA_KEY v2 (fw-59). Retain only which keys may be installed: bit 0 is
+ * the pairwise key, bits 1..4 the group key IDs. A timeout is not a rejection. */
+static uint8_t s_key_slots;
+static int set_ccmp(const uint8_t *key, uint8_t keyid, int multicast)
 {
-    uint8_t c[80];for(int i=0;i<80;i++)c[i]=0;c[0]=0;c[1]=keyid;
-    uint16_t flags=(uint16_t)(2|8|((uint16_t)keyid<<8)|(multicast?(1u<<14):0));
-    c[2]=(uint8_t)flags;c[3]=(uint8_t)(flags>>8);for(int i=0;i<16;i++)c[4+i]=key[i];
-    if (send_cmd(0x117,c,76) != 0) return -1; /* FW 59 advertises TKIP_MIC_KEYS: v2 key ABI */
-    uint32_t status=0;
-    if(wait_notif(0x17,1,1000,&status)<0){printk("[AX200] WPA2: key install timeout\n");return -1;}
-    if(status!=1){printk("[AX200] WPA2: key install rejected (%x)\n",status);return -1;}
+    uint8_t c[76] = {0};
+    uint8_t slot = 1u << (multicast ? keyid + 1 : 0);
+    uint16_t flags = (keyid << 8) | (multicast ? (1u << 14) : 0);
+    if (key) {
+        flags |= 2 | 8;   /* CCMP, mapped */
+        mcopy(c + 4, key, 16);
+    } else {
+        flags |= 1u << 11; /* STA_KEY_NOT_VALID */
+    }
+    c[1] = keyid;
+    c[2] = (uint8_t)flags;
+    c[3] = (uint8_t)(flags >> 8);
+    uint32_t status;
+    int rc = wifi_command(0x117, c, sizeof(c), &status);
+    secure_wipe(c, sizeof(c));
+    if (rc == WIFI_NOT_SUBMITTED || (!rc && status != 1)) return -1;
+    if (key) s_key_slots |= slot;
+    if (rc) return -1; /* unconfirmed: keep the slot for cleanup */
+    if (!key) s_key_slots &= ~slot;
+    else if (wifi_link() != WIFI_JOINING) return -1;
     return 0;
+}
+
+/* Process context, RX owner, link already closed. A lost AP or failed join
+ * can leave firmware state behind. Keep dirty markers until acknowledged;
+ * never reset queue pointers or reuse outstanding DMA to simulate a reset. */
+static int wifi_cleanup(void)
+{
+    if (!s_key_slots && !s_mac_ctx[100]) return 0;
+    rx_skip_pending();
+    int rc = 0;
+    for (int i = 0; i <= 4; i++) {
+        if ((s_key_slots & (1u << i)) && set_ccmp(0, i ? i - 1 : 0, i != 0))
+            rc = -3;
+    }
+    if (s_mac_ctx[100]) {
+        uint8_t m[148];
+        mcopy(m, s_mac_ctx, sizeof(m));
+        wr_le32b(m + 4, 2);    /* FW_CTXT_ACTION_MODIFY */
+        wr_le32b(m + 100, 0);  /* is_assoc */
+        wr_le32b(m + 136, 0);  /* assoc_id */
+        if (wifi_command(0x128, m, sizeof(m), 0) != 0) return -3;
+        mcopy(s_mac_ctx, m, sizeof(m));
+    }
+    return rc;
 }
 
 static int mic_equal(const uint8_t *a,const uint8_t *b)
 { uint8_t d=0;for(int i=0;i<16;i++)d|=a[i]^b[i];return d==0; }
-
-static void secure_wipe(void *p,size_t n)
-{ volatile uint8_t *v=p;while(n--)*v++=0; }
 
 static int replay_greater(const uint8_t a[8],const uint8_t b[8])
 { for(int i=0;i<8;i++)if(a[i]!=b[i])return a[i]>b[i];return 0; }
@@ -1184,11 +1323,14 @@ static int wpa2_handshake(void)
     int rc=-1;
     wpa2_pmk(s_passphrase,s_passphrase_len,(const uint8_t *)s_target_ssid,
              (size_t)__builtin_strlen(s_target_ssid),pmk);
+    secure_wipe(s_passphrase, sizeof(s_passphrase));
+    s_passphrase_len = 0;
     if(random_get_bytes(snonce,32)!=0){printk("[AX200] WPA2: entropy unavailable\n");goto out;}
     int state=0;
     for(int t=0;t<1000000;t++){
         uint16_t closed=*(volatile uint16_t *)s_rb_stts&511;
         while(s_rx_read!=closed){const uint8_t *r=rx_take(),*p,*da,*sa;uint16_t l,et;
+            if (wifi_link() != WIFI_JOINING) goto out;
             if(rx_data(r,&p,&l,&da,&sa,&et)||et!=0x888e||l<99||l>sizeof(e))continue;
             for(uint16_t i=0;i<l;i++)e[i]=p[i];
             uint16_t info=rd_be16(e+5);
@@ -1209,7 +1351,7 @@ static int wpa2_handshake(void)
                 int pl=(info&0x1000)?wpa2_aes_unwrap(s_ptk+16,e+99,kl,plain):kl;
                 if(!(info&0x1000))for(uint16_t i=0;i<kl;i++)plain[i]=e[99+i];
                 if(pl<0||find_gtk(plain,(uint16_t)pl,gtk,&keyid)<0){printk("[AX200] WPA2: GTK missing\n");goto out;}
-                if(install_ccmp(s_ptk+32,0,0)||install_ccmp(gtk,keyid,1))goto out;
+                if(set_ccmp(s_ptk+32,0,0)||set_ccmp(gtk,keyid,1))goto out;
                 if(send_eapol_key(e,0x030a,0,0,0)<0)goto out;
                 printk("[AX200] WPA2: 4-way handshake complete (CCMP)\n");rc=0;goto out;
             }
@@ -1218,18 +1360,39 @@ static int wpa2_handshake(void)
 out:
     secure_wipe(pmk,sizeof(pmk));secure_wipe(snonce,sizeof(snonce));
     secure_wipe(gtk,sizeof(gtk));secure_wipe(plain,sizeof(plain));secure_wipe(e,sizeof(e));
-    if(rc)secure_wipe(s_ptk,sizeof(s_ptk));
+    secure_wipe(s_ptk,sizeof(s_ptk));
     return rc;
 }
 
-static int wifi_send(netdev_t *dev,const void *pkt,uint16_t len)
+static int wifi_claim(void)
 {
-    (void)dev;if(!s_associated||len<14)return -1;const uint8_t *e=pkt;
-    return tx_data(e,rd_be16(e+12),e+14,(uint16_t)(len-14),s_ap_sec,"data");
+    if (!s_present) return -1;
+    return __atomic_test_and_set(&s_rx_busy, __ATOMIC_ACQUIRE) ? -5 : 0;
 }
 
-static uint16_t s_rx_seq[16];
-static uint8_t s_rx_seq_valid[16];
+static void wifi_release(void)
+{ __atomic_clear(&s_rx_busy, __ATOMIC_RELEASE); }
+
+/* Registry lock may already be held. A scan result or configured address is
+ * not carrier; publish UP only after the complete association/key exchange. */
+static int wifi_link_state(netdev_t *dev)
+{
+    if (dev != &s_wifi_dev) return NET_LINK_UNKNOWN;
+    return wifi_link() == WIFI_UP ? NET_LINK_UP : NET_LINK_DOWN;
+}
+
+static int wifi_send(netdev_t *dev, const void *pkt, uint16_t len)
+{
+    if (dev != &s_wifi_dev || !pkt || len < 14) return -1;
+    const uint8_t *e = pkt;
+    /* Keep the link stable through the TX doorbell, not just the precheck. */
+    irqflags_t fl = spin_lock_irqsave(&s_link_lock);
+    int rc = -1;
+    if (wifi_link() == WIFI_UP)
+        rc = tx_data(e, rd_be16(e+12), e+14, (uint16_t)(len-14), s_ap_sec, "data");
+    spin_unlock_irqrestore(&s_link_lock, fl);
+    return rc;
+}
 
 static int wifi_rx_duplicate(const uint8_t *r)
 {
@@ -1243,15 +1406,20 @@ static int wifi_rx_duplicate(const uint8_t *r)
 
 static void wifi_poll(netdev_t *dev)
 {
-    if(!s_associated)return;
+    if (wifi_link() != WIFI_UP || wifi_claim() != 0) return;
+    if (csr_rd(CSR_INT) & (CSR_INT_BIT_SW_ERR | CSR_INT_BIT_HW_ERR))
+        wifi_down();
     uint16_t closed=*(volatile uint16_t *)s_rb_stts&511;
-    while(s_rx_read!=closed){const uint8_t *r=rx_take(),*p,*da,*sa;uint16_t l,et;
+    while(wifi_link()==WIFI_UP && s_rx_read!=closed){
+        const uint8_t *r=rx_take(),*p,*da,*sa;uint16_t l,et;
+        if (wifi_link() != WIFI_UP) break;
         if(rx_data(r,&p,&l,&da,&sa,&et)||wifi_rx_duplicate(r))continue;
         if(et==0x888e||l>1500)continue;
         uint8_t frame[1514];for(int i=0;i<6;i++){frame[i]=da[i];frame[6+i]=sa[i];}
         frame[12]=(uint8_t)(et>>8);frame[13]=(uint8_t)et;for(uint16_t i=0;i<l;i++)frame[14+i]=p[i];
         netdev_rx_deliver(dev,frame,(uint16_t)(14+l));
     }
+    wifi_release();
 }
 
 static int register_wifi_netdev(void)
@@ -1263,12 +1431,12 @@ static int register_wifi_netdev(void)
     for(int i=0;i<6;i++)s_wifi_dev.mac[i]=s_our_mac[i];
     s_wifi_dev.mtu=1500;
     s_wifi_dev.send=wifi_send;s_wifi_dev.poll=wifi_poll;
+    s_wifi_dev.link_state = wifi_link_state;
     if(netdev_register(&s_wifi_dev)<0)return -1;
     s_netdev_registered=1;return 0;
 }
 
-/* Phase 4: associate to the (open) target AP. Built up command-by-command; each
- * step uses send_check so one boot reports the first command that asserts. */
+/* Prepare the station once, then authenticate and associate on each request. */
 #define FW_CTXT_ACTION_ADD 1
 static void
 do_connect(void)
@@ -1276,10 +1444,7 @@ do_connect(void)
     printk("[AX200] --- connect: target ch=%u ---\n", s_ap_channel);
     uint8_t c[64];
     uint8_t *m=s_mac_ctx;
-    int reuse=s_connect_prepared&&s_prepared_channel==s_ap_channel;
-    for(int i=0;i<6&&reuse;i++)if(s_prepared_bssid[i]!=s_ap_bssid[i])reuse=0;
-    if(s_connect_prepared&&!reuse){printk("[AX200] connect: target change requires reboot\n");return;}
-    if(reuse)goto session_protect;
+    if (s_connect_prepared) goto session_protect;
     for (int i = 0; i < 64; i++) c[i] = 0;
 
     /* Step 1: PHY_CONTEXT_CMD (0x08, group 0) — configure the PHY for the AP's
@@ -1475,55 +1640,46 @@ session_protect:
     }
 
     rx_skip_pending();
-    send_frame(&s_mgmt_q,f,30,24,0x6,"auth");
-    printk("[AX200] watch start rb_stts=%u qid=%d\n",
-           *(volatile uint16_t *)s_rb_stts&0x0fffu,s_mgmt_q.qid);
+    __atomic_store_n(&s_link, WIFI_JOINING, __ATOMIC_RELEASE);
+    if (send_frame(&s_mgmt_q, f, 30, 24, 0x6, "auth") != 0) return;
 
     int authed = 0;
     for (int t = 0; t < 400000; t++) {         /* ~4s */
-        if(!authed&&t&&t%50000==0)send_frame(&s_mgmt_q,f,30,24,0x6,"auth-retry");
+        if (!authed && t && t % 50000 == 0 &&
+            send_frame(&s_mgmt_q, f, 30, 24, 0x6, "auth-retry") != 0) return;
         uint32_t ie = csr_rd(CSR_INT);
         if (ie & (CSR_INT_BIT_SW_ERR | CSR_INT_BIT_HW_ERR)) {
             printk("[AX200] TX ASSERTED CSR_INT=0x%x\n", ie); dump_fw_error(); return;
         }
         uint16_t closed = *(volatile uint16_t *)s_rb_stts & 511;
         while (s_rx_read != closed) {
-            const uint8_t *r = rx_take();
-            if (!r) continue;
-            if (r[4] == 0x1c)                  /* TX response: status in the payload */
-                printk("[AX200]   TX-RESP status=0x%x\n", r[8]);
-            for (int o = 8; o < 300; o++) {    /* find a mgmt frame addressed to us */
-                if (r[o]==s_our_mac[0] && r[o+1]==s_our_mac[1] && r[o+2]==s_our_mac[2] &&
-                    r[o+3]==s_our_mac[3] && r[o+4]==s_our_mac[4] && r[o+5]==s_our_mac[5]) {
-                    uint8_t fc = r[o-4];       /* 802.11 FC (addr1/DA is at frame off 4) */
-                    if (fc == 0xb0 && !authed) {           /* AUTH reply */
-                        uint8_t st = r[o+24];
-                        printk("[AX200] AUTH reply: seq=%u status=%u\n", r[o+22], st);
-                        if (st == 0) {
-                            authed = 1;
-                            send_frame(&s_mgmt_q,a,(uint16_t)an,24,0x6,"assoc-req");
-                            printk("[AX200] authenticated — assoc request sent\n");
-                        }
-                    } else if (fc == 0x10) {               /* ASSOC response */
-                        uint16_t status = (uint16_t)(r[o+22] | (r[o+23] << 8));
-                        uint16_t aid = (uint16_t)((r[o+24] | (r[o+25] << 8)) & 0x3fff);
-                        printk("[AX200] *** ASSOC RESP status=%u AID=%u ***\n", status, aid);
-                        if (status == 0) {
-                            wr_le32b(m+100,1);wr_le32b(m+136,aid);
-                            if(send_check(0x128,m,148,"MAC_CTXT_ASSOC")!=0){s_associated=0;return;}
-                            if(s_data_q.qid<0&&alloc_tx_queue(&s_data_q,0)!=0){s_associated=0;return;}
-                            if(s_ap_sec&&wpa2_handshake()!=0){s_associated=0;return;}
-                            if(register_wifi_netdev()!=0){s_associated=0;return;}
-                            s_associated = 1;
-                            printk("[AX200] *** ASSOCIATED to '%s' (AID=%u) — link up ***\n",
-                                   s_target_ssid, aid);
-                        } else
-                            printk("[AX200] assoc rejected (status=%u) — open assoc; WPA2/RSN needed next\n", status);
-                        printk("[AX200] connect: done\n");
-                        return;
-                    }
-                    break;
-                }
+            const uint8_t *reply = rx_ap_mgmt(rx_take());
+            if (wifi_link() != WIFI_JOINING) return;
+            if (!reply) continue;
+            if (reply[0] == 0xb0 && !authed && rd_le16(reply + 24) == 0 &&
+                rd_le16(reply + 26) == 2) {  /* open system, transaction 2 */
+                if (rd_le16(reply + 28) != 0 ||
+                    send_frame(&s_mgmt_q, a, (uint16_t)an, 24, 0x6, "assoc-req") != 0)
+                    return;
+                authed = 1;
+            } else if (reply[0] == 0x10 && authed) {
+                uint16_t aid = rd_le16(reply + 28) & 0x3fff;
+                if (rd_le16(reply + 26) != 0 || !aid || aid > 2007) return;
+                wr_le32b(m + 100, 1);
+                wr_le32b(m + 136, aid);
+                if (wifi_command(0x128, m, 148, 0) || wifi_link() != WIFI_JOINING)
+                    return;
+                if (s_data_q.qid < 0 && alloc_tx_queue(&s_data_q, 0) != 0) return;
+                if (wifi_link() != WIFI_JOINING) return;
+                if (s_ap_sec && wpa2_handshake() != 0) return;
+                rx_skip_pending();  /* consume loss queued behind the last response */
+                if (wifi_link() != WIFI_JOINING ||
+                    (csr_rd(CSR_INT) & (CSR_INT_BIT_SW_ERR | CSR_INT_BIT_HW_ERR))) return;
+                irqflags_t fl = spin_lock_irqsave(&s_link_lock);
+                if (++s_association == 0) ++s_association;
+                __atomic_store_n(&s_link, WIFI_UP, __ATOMIC_RELEASE);
+                spin_unlock_irqrestore(&s_link_lock, fl);
+                return;
             }
         }
         busy_wait_us(10);
@@ -1536,58 +1692,87 @@ int iwl_wifi_present(void) { return s_present; }
 
 int iwl_wifi_list(wifi_net_pub_t *out, int max)
 {
-    int n = s_net_count < max ? s_net_count : max;
+    if (!out || max <= 0) return 0;
+    irqflags_t fl = spin_lock_irqsave(&s_link_lock);
+    int n = s_scan.count < max ? s_scan.count : max;
+    int up = wifi_link() == WIFI_UP;
     for (int i = 0; i < n; i++) {
-        int j = 0;
-        for (; s_nets[i].ssid[j] && j < 32; j++) out[i].ssid[j] = s_nets[i].ssid[j];
-        out[i].ssid[j] = 0;
-        out[i].channel = s_nets[i].channel;
-        out[i].sec = s_nets[i].sec;
-        int same = s_associated && s_target_ssid[0];
-        for (int k = 0; same; k++) {
-            if (s_target_ssid[k] != s_nets[i].ssid[k]) { same = 0; break; }
-            if (!s_target_ssid[k]) break;
-        }
-        out[i].connected = (uint8_t)(same ? 1 : 0);
-        out[i].pad = 0;
+        const struct wifi_net *net = &s_scan.nets[i];
+        mcopy(out[i].ssid, net->ssid, sizeof(out[i].ssid));
+        out[i].channel = net->channel;
+        out[i].sec = net->sec;
+        out[i].connected = up && same_mac(s_ap_bssid, net->bssid) &&
+                           same_ssid(s_target_ssid, net->ssid);
+        out[i].association = out[i].connected ? s_association : 0;
     }
+    spin_unlock_irqrestore(&s_link_lock, fl);
     return n;
+}
+
+int iwl_wifi_disconnect(uint8_t association)
+{
+    int rc = wifi_claim();
+    if (rc) return rc;
+    /* No other join, disconnect or RX loss can advance the link between
+     * this comparison and teardown. A stale dialog must not drop a rejoin. */
+    if (association != (wifi_link() == WIFI_UP ? s_association : 0)) {
+        rc = -6;
+    } else {
+        wifi_down();
+        rc = wifi_cleanup();
+    }
+    wifi_release();
+    return rc;
 }
 
 int iwl_wifi_rescan(void)
 {
-    if (!s_present) return -1;
-    s_net_count = 0;
-    do_scan();
-    return s_net_count;
+    int rc = wifi_claim();
+    if (rc) return rc;
+    /* Foreground scans consume the RX ring and leave the serving channel. */
+    if (wifi_link() == WIFI_UP) rc = -5;
+    else if (wifi_cleanup() != 0) rc = -3;
+    else rc = do_scan();
+    wifi_release();
+    return rc;
 }
 
-int iwl_wifi_connect(const char *ssid,const char *pass,uint8_t pass_len)
+static int wifi_join(const char *ssid, const char *pass, uint8_t pass_len)
 {
-    if (!s_present) return -1;
-    if(s_associated){int i=0;while(ssid[i]&&ssid[i]==s_target_ssid[i])i++;
-        return ssid[i]==s_target_ssid[i]?0:-5;}
-    for (int i = 0; i < s_net_count; i++) {
-        int k = 0;
-        while (ssid[k] && s_nets[i].ssid[k] == ssid[k]) k++;
-        if (s_nets[i].ssid[k] == 0 && ssid[k] == 0) {   /* match */
-            if((s_nets[i].sec&&(pass_len<8||pass_len>63))||(!s_nets[i].sec&&pass_len))return -4;
-            for (int b = 0; b < 6; b++) s_ap_bssid[b] = s_nets[i].bssid[b];
-            s_ap_channel = s_nets[i].channel;
-            s_ap_sec=s_nets[i].sec;s_passphrase_len=pass_len;
-            for(uint8_t x=0;x<pass_len;x++)s_passphrase[x]=(uint8_t)pass[x];
-            int j = 0;
-            for (; s_nets[i].ssid[j]; j++) s_target_ssid[j] = s_nets[i].ssid[j];
-            s_target_ssid[j] = 0;
-            s_ap_found = 1;
-            s_associated = 0;
-            do_connect();
-            for(unsigned x=0;x<sizeof(s_passphrase);x++)s_passphrase[x]=0;
-            s_passphrase_len=0;
-            return s_associated ? 0 : -3;   /* -3 = attempted but not associated */
-        }
+    if (!ssid) return -2;
+    if (wifi_link() == WIFI_UP) return same_ssid(ssid, s_target_ssid) ? 0 : -5;
+    if (wifi_cleanup() != 0) return -3;
+    for (int i = 0; i < s_scan.count; i++) {
+        const struct wifi_net *net = &s_scan.nets[i];
+        if (!same_ssid(ssid, net->ssid)) continue;
+        if (net->sec ? (!pass || pass_len < 8 || pass_len > 63) : pass_len != 0)
+            return -4;
+        if (s_connect_prepared && (s_prepared_channel != net->channel ||
+            !same_mac(s_prepared_bssid, net->bssid))) return -5;
+        /* Do not start an association we could not expose as eth0. */
+        if (register_wifi_netdev() != 0) return -5;
+        mcopy(s_ap_bssid, net->bssid, sizeof(s_ap_bssid));
+        s_ap_channel = net->channel;
+        s_ap_sec = net->sec;
+        s_passphrase_len = pass_len;
+        if (pass_len) mcopy(s_passphrase, pass, pass_len);
+        mcopy(s_target_ssid, net->ssid, sizeof(s_target_ssid));
+        do_connect();
+        if (wifi_link() == WIFI_UP) return 0;
+        wifi_down();
+        (void)wifi_cleanup();
+        return -3;
     }
-    return -2;                                /* SSID not in the scan table */
+    return -2;
+}
+
+int iwl_wifi_connect(const char *ssid, const char *pass, uint8_t pass_len)
+{
+    int rc = wifi_claim();
+    if (rc) return rc;
+    rc = wifi_join(ssid, pass, pass_len);
+    wifi_release();
+    return rc;
 }
 
 static int
@@ -1688,10 +1873,10 @@ load_firmware_and_kick(uint32_t hw_rev)
              * populate the network list. Connecting is driven on-demand by the
              * network manager via iwl_wifi_connect() (no auto-connect). */
             if (init_after_alive() == 0) {
-                s_present = 1;
                 do_scan();
-                if(!netdev_get("eth0"))register_wifi_netdev();
-                printk("[AX200] ready — %d network(s) scanned\n", s_net_count);
+                register_wifi_netdev();
+                s_present = 1;
+                printk("[AX200] ready — %d network(s) scanned\n", s_scan.count);
             }
             return 0;
         }
@@ -1755,7 +1940,7 @@ iwl_ax200_init(void)
         if (pmcsr) {
             pcie_write32(found->bus, found->dev, found->fn, pmcsr, 0);
             for (volatile uint32_t i = 0; i < 1000000u; i++)
-                __asm__ volatile("pause");   /* D3->D0 settle (<10ms) */
+                arch_pause();   /* D3->D0 settle (<10ms) */
         }
     }
 

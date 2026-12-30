@@ -1,47 +1,117 @@
 #!/usr/bin/env bash
-# qemu_boot.sh — boot QEMU and stop it as soon as the guest has said the thing
-# the caller is waiting for.
-#
-# Every harness here boots a kernel that HALTS when it is done — `panic_halt()`
-# on the smoke ISOs, `[AEGIS] System halted.` at the end of the test suite — and
-# QEMU then sits idle until `timeout` kills it. That made the test step almost
-# entirely dead wait: measured on a 3-boot x86 run, the suite halts at guest
-# t=11.3s but was given 40s, and each smoke boot prints its verdict at t=0.09s
-# (under 1s of wall time) but was given 30s — ~87 of 101 seconds spent waiting
-# for a timeout.
-#
-# So: run QEMU in the background with its serial log in a file, poll the log for
-# the terminal line, and kill QEMU the moment it appears. The caller's
-# QEMU_TIMEOUT stays as the CEILING, so a guest that really does hang is caught
-# in the same time as before — the ceiling only has to cover a slow boot now,
-# not a whole suite.
-#
-# The log is a plain file (not a pipe) so the caller can grep it after exit,
-# exactly as before; `-serial stdio` writes it through unbuffered, so the
-# sentinel is visible while QEMU is still running.
-#
-# Usage: qemu_boot.sh <logfile> <sentinel> <ceiling> -- <qemu> [args...]
-# Exit:  0 = sentinel observed, 124 = ceiling reached, 1 = QEMU exited first.
-set -u
-LOG="${1:?usage: qemu_boot.sh <logfile> <sentinel> <ceiling> -- <qemu> [args...]}"
-SENTINEL="${2:?missing sentinel}"
-CEILING="${3:?missing ceiling}"
-shift 3
-[ "${1:-}" = "--" ] && shift
+# qemu_boot.sh <logfile> <sentinel> <timeout-seconds> -- <qemu> [args...]
+# The boot tests source this file so interrupting a wrapper also stops its VM.
+set -eu
+export LC_ALL=C
 
-: > "$LOG"
-"$@" </dev/null > "$LOG" 2>&1 &
-qpid=$!
+qpid=
+test_log=
+cleanup() {
+    if [[ -n $qpid ]]; then
+        kill -KILL "$qpid" 2>/dev/null || true
+        wait "$qpid" 2>/dev/null || true
+    fi
+    if [[ -n $test_log ]]; then rm -f -- "$test_log"; fi
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
 
-deadline=$(( $(date +%s) + CEILING ))
-rc=1
-while :; do
-    if grep -qF -- "$SENTINEL" "$LOG" 2>/dev/null; then rc=0; break; fi
-    kill -0 "$qpid" 2>/dev/null || break          # died on its own
-    [ "$(date +%s)" -lt "$deadline" ] || { rc=124; break; }
-    sleep 0.1
-done
+qemu_boot() {
+    local log=${1:?missing serial log} sentinel=${2:?missing sentinel} timeout=${3:?missing timeout}
+    shift 3
+    if [[ ${1:-} == -- ]]; then shift; fi
+    if [[ ! $timeout =~ ^[0-9]+$ || $# == 0 ]]; then
+        echo "usage: qemu_boot.sh <logfile> <sentinel> <timeout-seconds> -- <qemu> [args...]" >&2
+        return 1
+    fi
 
-kill -9 "$qpid" 2>/dev/null || true
-wait "$qpid" 2>/dev/null || true
-exit "$rc"
+    # Truncate before starting the monitor. Keep QEMU diagnostics off serial.
+    local deadline=$((SECONDS + 10#$timeout)) stopped=0 status=0
+    : > "$log" || return 1
+    "$@" </dev/null >> "$log" &
+    qpid=$!
+    while kill -0 "$qpid" 2>/dev/null; do
+        if grep -aqF -- "$sentinel" "$log"; then
+            # A halted guest can leave QEMU idle forever.
+            if kill -KILL "$qpid" 2>/dev/null; then stopped=1; fi
+            break
+        fi
+        if (( SECONDS >= deadline )); then return 124; fi
+        sleep 0.1
+    done
+
+    # A guest can power off between the last poll and kill -0. Check the
+    # finished log, accepting only a clean exit or our own SIGKILL.
+    wait "$qpid" 2>/dev/null || status=$?
+    qpid=
+    if (( status != 0 && !(stopped && status == 137) )); then return 1; fi
+    grep -aqF -- "$sentinel" "$log"
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    qemu_boot "$@"
+    exit
+fi
+
+arm64_firmware() {
+    local fw=${QEMU_EFI:-} candidate
+    if [[ -z $fw ]]; then
+        for candidate in /usr/share/AAVMF/AAVMF_CODE.fd /usr/share/qemu-efi-aarch64/QEMU_EFI.fd; do
+            if [[ -f $candidate ]]; then fw=$candidate; break; fi
+        done
+    fi
+    if [[ ! -f $fw ]]; then
+        echo "Set QEMU_EFI to an AAVMF/QEMU_EFI firmware image" >&2
+        return 1
+    fi
+    echo "$fw"
+}
+
+boot_test() {
+    local name=$1 timeout=${QEMU_TIMEOUT:-$2} sentinel=$3
+    shift 3
+    test_log=$(mktemp)
+    if ! qemu_boot "$test_log" "$sentinel" "$timeout" -- "$@"; then
+        echo "[$name] FAIL: boot did not finish cleanly (expected '$sentinel')"
+        tail -40 "$test_log"
+        exit 1
+    fi
+}
+
+smoke_test() {
+    local name=$1 timeout=$2 platform=$3
+    shift 3
+    case "$name/$platform" in
+        ktest/Limine|ktest/Multiboot2|ktest-arm64/GICv3) ;;
+        *) echo "unknown boot platform: $platform" >&2; exit 1 ;;
+    esac
+    boot_test "$name" "$timeout" '[INIT] no init at /bin/vigil on root filesystem' "$@"
+    if ! awk -v platform="$platform" '
+        {
+            sub(/\r$/, "")
+            sub(/^\[cpu[0-9]+ t[0-9]+\.[0-9]+\] /, "")
+        }
+        /\[PANIC\]|EARLY FAULT|\] FAIL|\[KTEST\]|\[EXT2\] OK: mounted/ { bad = 1 }
+        /^\[BOOT\] protocol: / { boot = ($0 == "[BOOT] protocol: " platform) }
+        platform == "GICv3" && /^\[GIC\] OK: GICv3 / { boot = 1 }
+        $0 == "[VFS] WARN: no root filesystem found" && platform != "GICv3" { empty = 1 }
+        $0 == "[VFS] WARN: no ramdisk or virtio-blk root found" && platform == "GICv3" { empty = 1 }
+        $0 == "[SMP] OK: 4 CPUs online" { smp = 1 }
+        $0 == "[INIT] no init at /bin/vigil on root filesystem" {
+            if (!boot || !empty || !smp || init++) bad = 1
+        }
+        END { exit (bad || !init) }
+    ' "$test_log"; then
+        echo "[$name] FAIL: expected $platform, empty root and init-spawn on four CPUs"
+        tail -40 "$test_log"
+        exit 1
+    fi
+    echo "[$name] PASS: $platform reached init-spawn with no userland"
+}
+
+cap_test() {
+    local name=$1 timeout=$2
+    shift 2
+    boot_test "$name" "$timeout" '[AEGIS] System halted.' "$@"
+    bash "$(dirname "${BASH_SOURCE[0]}")/check-captest.sh" "$name" "$test_log"
+}

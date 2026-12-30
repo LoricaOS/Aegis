@@ -6,7 +6,7 @@
  * Enables IRQ12. Prints [MOUSE] OK line. */
 void ps2_mouse_init(void);
 
-/* IRQ12 handler — reads byte from port 0x60, assembles 3-byte packets,
+/* IRQ12 handler — reads byte from port 0x60, assembles 3- or 4-byte packets,
  * injects mouse events into the shared ring buffer. */
 void ps2_mouse_handler(void);
 

@@ -1,7 +1,6 @@
 /*
- * arch_mm.c — arm64 boot memory info. Limine-only: arch_mm_ingest()
- * (called from kernel_main_limine before anything else) adopts the
- * bootinfo; there is no legacy tag parser here.
+ * arch_mm.c — ARM64 boot memory info from Limine bootinfo or the native
+ * Pi 5 device tree.
  */
 
 #include "arch.h"
@@ -164,13 +163,9 @@ arch_get_module2(uint64_t *phys_out, uint64_t *size_out)
 
 uint64_t arch_mm_get_uart_phys(void) { return s_uart_phys; }
 
-/* Native (non-Limine) boot path -- see arch.h. Mirrors arch_mm_ingest()'s
- * role but with no aegis_bootinfo_t to read: no bootloader memory map, no
- * HHDM. Real hardware address confirmed via this session's own
- * native-boot bring-up (see rpi5-port-research memory) -- not yet DTB-
- * derived (would need fdt_reg_by_compat("arm,pl011", ...) called after
- * fdt_init(), same chicken-and-egg as the memory regions below; hardcoded
- * for now since this is the only board this path targets). */
+/* The native entry receives a DTB address with no bootloader memory map
+ * or HHDM. It needs the verified Pi 5 UART address before fdt_init() can
+ * make fdt_reg_by_compat("arm,pl011", ...) available. */
 void
 arch_mm_init_native(uint64_t dtb_phys)
 {
@@ -180,18 +175,11 @@ arch_mm_init_native(uint64_t dtb_phys)
     s_dtb_phys        = dtb_phys;
     s_uart_phys       = 0x107D001000UL; /* real Pi 5 PL011 (block index 65)      */
 
-    /* Native netboot has no bootloader-supplied cmdline. Bake the graphical
-     * boot mode so a bare boot comes up into the desktop:
-     *   boot=graphical -> vigil runs the bastion greeter, not getty
-     * NOTE: deliberately NO bastion_autologin/aegis_live here. Those were a
-     * live-demo bypass that force-autologs `live` and marks the system "live";
-     * that fights the first-boot flow (a fresh Pi runs `configure` to create a
-     * real account, then must show the GREETER for it — not autolog a `live`
-     * user that configure has just replaced). Autologin is now a ROOTFS choice
-     * (/etc/aegis/autologin), which bastion honors, so a hands-free dev image
-     * can still opt in without the kernel forcing it on every board.
-     * ponytail: hardcoded for this single board; read /chosen/bootargs from the
-     * DTB if a second native target ever needs a different cmdline. */
+    /* Native Pi 5 boots default to the graphical greeter. Keep
+     * bastion_autologin and aegis_live out of the kernel command line
+     * so first boot can create an account and show the greeter for it.
+     * The root filesystem can opt into autologin via /etc/aegis/autologin.
+     * A second native target could read /chosen/bootargs from the DTB. */
     {
         static const char def[] =
             "boot=graphical"
@@ -211,29 +199,17 @@ arch_mm_init_native(uint64_t dtb_phys)
     }
 }
 
-/* Called after fdt_init() has captured the tree. No-op if Limine already
- * populated regions[] at ingest time (region_count > 0) -- this is purely
- * the native path's memory-map source, since it gets no bootinfo usable[]
- * list. Real Pi 5 RAM is "highly fragmented multi-region" per prior DTB
- * research -- MAX_REGIONS (32) comfortably covers what was seen there.
+/* Limine normally supplies usable regions. On a native boot, read
+ * memory nodes after fdt_init(). MAX_REGIONS (32) covers the fragmented
+ * RAM layout seen in the Pi 5 device tree.
  *
- * Excludes PA[0, ARCH_KERNEL_PHYS_BASE) from whatever the DTB reports as
- * usable. Two independent reasons, found together during this session's
- * native-boot bring-up (see rpi5-port-research memory):
- *   1. This SoC's real DTB has a /reserved-memory/atf@0 node covering
- *      PA[0, 0x80000) (TF-A's own live memory, `no-map`) that this
- *      simple device_type="memory"-only walk doesn't know to exclude --
- *      allocating into it would corrupt running secure firmware.
- *   2. pmm_alloc_page() treats a returned physical address of exactly 0
- *      as its OOM sentinel ("always reserved" on Limine/x86, where page 0
- *      genuinely is pre-reserved by convention) -- on this path nothing
- *      reserved it, so the very first allocation legitimately returned
- *      PA 0 and was misread as out-of-memory. Excluding this range keeps
- *      page 0 unavailable here too, restoring that invariant, without
- *      touching pmm.c's shared sentinel convention.
- * A real /reserved-memory walk (there are other, smaller entries: cma,
- * nvram@0/1) is a good follow-up but not required to fix either of the
- * above -- both are inside this one excluded range. */
+ * Exclude PA[0, ARCH_KERNEL_PHYS_BASE) from the reported usable ranges.
+ *   1. The memory-node walk misses /reserved-memory/atf@0. It marks
+ *      PA[0, 0x80000) as no-map for live TF-A firmware.
+ *   2. pmm_alloc_page() returns zero on exhaustion. Allocating page zero
+ *      on the first native boot allocation also looked like OOM.
+ * The walk still omits other /reserved-memory entries. The cma and
+ * nvram@0/1 reservations observed on this board fit in the excluded range. */
 void
 arch_mm_populate_regions_from_dtb(void)
 {

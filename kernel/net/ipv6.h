@@ -18,6 +18,7 @@ typedef struct __attribute__((packed)) {
 } ip6_hdr_t;
 
 void ipv6_init(netdev_t *dev);
+void ndp_clear(void);
 void ipv6_selftest(netdev_t *dev);
 void ipv6_get_linklocal(ip6_addr_t *out);
 int  ipv6_addr_equal(const ip6_addr_t *a, const ip6_addr_t *b);

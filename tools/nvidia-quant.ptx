@@ -1,0 +1,90 @@
+// SM120 weight-only projection C[M,N] = A[M,K] * transpose(W[N,K]).
+// A and C use FP32. Each contiguous weight row occupies ceil(K/32)
+// GGML Q4_0 blocks. Ignore any padding in the final physical block.
+.version 8.7
+.target sm_120
+.address_size 64
+
+.visible .entry aegis_quant(
+    .param .u64 lhs,
+    .param .u64 rhs,
+    .param .u64 dst,
+    .param .u32 m,
+    .param .u32 n,
+    .param .u32 k
+)
+.reqntid 128, 1, 1
+{
+    .reg .pred %outside, %more;
+    .reg .u32 %lane, %cta, %idx, %rows, %cols, %row, %col, %size;
+    .reg .u32 %remaining, %blocks, %count, %j, %pos, %packed, %shift, %q;
+    .reg .u64 %a, %w, %c, %offset, %ptr;
+    .reg .b16 %half;
+    .reg .f32 %d, %x, %weight, %sum;
+
+    // Launch one thread per output. The queue bounds M*N to 32 bits.
+    mov.u32 %lane, %tid.x;
+    mov.u32 %cta, %ctaid.x;
+    mad.lo.u32 %idx, %cta, 128, %lane;
+    ld.param.u32 %rows, [m];
+    ld.param.u32 %cols, [n];
+    mul.lo.u32 %size, %rows, %cols;
+    setp.ge.u32 %outside, %idx, %size;
+    @%outside ret;
+
+    ld.param.u64 %a, [lhs];
+    ld.param.u64 %w, [rhs];
+    ld.param.u64 %c, [dst];
+    ld.param.u32 %remaining, [k];
+    mul.wide.u32 %offset, %idx, 4;
+    add.u64 %c, %c, %offset;
+    mov.f32 %sum, 0f00000000;
+    setp.eq.u32 %outside, %remaining, 0;
+    @%outside bra done;
+
+    div.u32 %row, %idx, %cols;
+    mul.lo.u32 %col, %row, %cols;
+    sub.u32 %col, %idx, %col;
+    mul.wide.u32 %offset, %row, %remaining;
+    shl.b64 %offset, %offset, 2;
+    add.u64 %a, %a, %offset;
+    sub.u32 %blocks, %remaining, 1;
+    shr.u32 %blocks, %blocks, 5;
+    add.u32 %blocks, %blocks, 1;
+    mul.wide.u32 %offset, %col, %blocks;
+    mul.lo.u64 %offset, %offset, 18;
+    add.u64 %w, %w, %offset;
+
+next_block:
+    // First two bytes hold an IEEE FP16 scale, which can be negative.
+    ld.global.b16 %half, [%w];
+    cvt.f32.f16 %d, %half;
+    min.u32 %count, %remaining, 32;
+    mov.u32 %j, 0;
+dot:
+    // Byte j holds weights j (low bits) and j+16 (high bits).
+    and.b32 %pos, %j, 15;
+    cvt.u64.u32 %ptr, %pos;
+    add.u64 %ptr, %w, %ptr;
+    ld.global.u8 %packed, [%ptr+2];
+    ld.global.f32 %x, [%a];
+    and.b32 %shift, %j, 16;
+    shr.u32 %shift, %shift, 2;
+    bfe.u32 %q, %packed, %shift, 4;
+    sub.s32 %q, %q, 8;
+    cvt.rn.f32.s32 %weight, %q;
+    mul.rn.f32 %weight, %weight, %d;
+    fma.rn.f32 %sum, %x, %weight, %sum;
+    add.u64 %a, %a, 4;
+    add.u32 %j, %j, 1;
+    setp.lt.u32 %more, %j, %count;
+    @%more bra dot;
+
+    add.u64 %w, %w, 18;
+    sub.u32 %remaining, %remaining, %count;
+    setp.ne.u32 %more, %remaining, 0;
+    @%more bra next_block;
+done:
+    st.global.f32 [%c], %sum;
+    ret;
+}

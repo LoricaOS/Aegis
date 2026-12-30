@@ -8,10 +8,12 @@
  * the panic/splash rendering code.
  */
 
-#include "terminus20.h"
 #include "logo_panic.h"
 #include "logo_boot.h"
 #include "pvpanic.h"
+#if defined(CONFIG_USB_DEBUG) && !defined(CONFIG_USB_DEBUG_FTDI)
+#include "usb_debug.h"
+#endif
 
 /* ── Panic Bluescreen ──────────────────────────────────────────────────── */
 
@@ -19,20 +21,19 @@
 #define PANIC_FG    0x00FFFFFFu   /* white */
 #define PANIC_TITLE 0x00FFFFFFu   /* white title */
 #define PANIC_DIM   0x00AABBCCu   /* dimmed text for secondary info */
-#define PANIC_FONT_W 10
-#define PANIC_FONT_H 20
+#define PANIC_FONT_W 8
+#define PANIC_FONT_H 16
 
 static void
 _panic_draw_char(uint32_t px_x, uint32_t px_y, char c, uint32_t fg)
 {
     if (px_x >= s_fb_width || px_y >= s_fb_height)
         return;
-    const uint8_t *glyph = &font_terminus[(uint8_t)c * PANIC_FONT_H * 2];
+    const uint8_t *glyph = lorica_pixel[(uint8_t)c];
     uint32_t row, col;
     for (row = 0; row < PANIC_FONT_H && row < s_fb_height - px_y; row++) {
-        uint16_t bits = ((uint16_t)glyph[row * 2] << 8) | glyph[row * 2 + 1];
         for (col = 0; col < PANIC_FONT_W && col < s_fb_width - px_x; col++) {
-            uint32_t color = (bits & (0x8000u >> col)) ? fg : PANIC_BG;
+            uint32_t color = (glyph[row] & (0x80u >> col)) ? fg : PANIC_BG;
             uint32_t idx = (px_y + row) * s_pitch_px + (px_x + col);
             s_fb_va[idx] = color;
         }
@@ -113,18 +114,17 @@ _blit_logo_cov(const unsigned char *cov, uint32_t logo_w, uint32_t logo_h,
     }
 }
 
-/* Draw a string in the Terminus font, writing ONLY lit pixels (transparent
+/* Draw a string in Lorica Pixel, writing ONLY lit pixels (transparent
  * background) so it composites cleanly over the boot splash's fill. */
 static void
 _splash_draw_string(uint32_t px_x, uint32_t px_y, const char *s, uint32_t fg)
 {
     while (*s) {
-        const uint8_t *glyph = &font_terminus[(uint8_t)*s * PANIC_FONT_H * 2];
+        const uint8_t *glyph = lorica_pixel[(uint8_t)*s];
         uint32_t row, col;
         for (row = 0; row < PANIC_FONT_H; row++) {
-            uint16_t bits = ((uint16_t)glyph[row * 2] << 8) | glyph[row * 2 + 1];
             for (col = 0; col < PANIC_FONT_W; col++) {
-                if (!(bits & (0x8000u >> col)))
+                if (!(glyph[row] & (0x80u >> col)))
                     continue;
                 uint32_t X = px_x + col, Y = px_y + row;
                 if (X < s_fb_width && Y < s_fb_height)
@@ -245,6 +245,9 @@ panic_bluescreen(uint64_t vector, uint64_t rip, uint64_t error_code,
     _panic_draw_string(&x, y, "This information is also on the serial console.", PANIC_DIM);
 
 halt:
+#if defined(CONFIG_USB_DEBUG) && !defined(CONFIG_USB_DEBUG_FTDI)
+    usb_debug_drain(100);
+#endif
     arch_disable_irq();
     for (;;)
         arch_halt();
@@ -306,6 +309,9 @@ panic_halt(const char *msg)
     _panic_draw_string(&x, y, "This information is also on the serial console.", PANIC_DIM);
 
 phalt:
+#if defined(CONFIG_USB_DEBUG) && !defined(CONFIG_USB_DEBUG_FTDI)
+    usb_debug_drain(100);
+#endif
     arch_disable_irq();
     for (;;)
         arch_halt();
