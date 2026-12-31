@@ -93,6 +93,8 @@ fd_content_write_allowed(const aegis_process_t *proc, const vfs_file_t *f)
 static int write_chunk(vfs_file_t *f, const void *buf, uint32_t len,
                        uint64_t *pos, int positioned)
 {
+    if (!positioned && f->ops->write_next)
+        return f->ops->write_next(f->priv, buf, len, f->flags);
     if (f->ops->write_at)
         return f->ops->write_at(f->priv, buf, len, pos,
                                 !positioned && (f->flags & VFS_O_APPEND));
@@ -178,6 +180,10 @@ static int write_user_chunk(vfs_file_t *f, uint64_t src, uint64_t left,
 static void finish_write(aegis_process_t *proc, int fd, fd_table_pin_t *pin,
                          uint64_t total, uint64_t pos)
 {
+    if (pin->file.ops->write_next) {
+        fd_table_unpin(pin);
+        return;
+    }
     if (total && (pin->file.ops == g_rootfs->file_ops || pin->file.ops->write_at) &&
         (pin->file.flags & VFS_O_APPEND))
         fd_table_set_offset(proc->fd_table, fd, pin, pos);
@@ -256,7 +262,7 @@ sys_write(uint64_t arg1, uint64_t arg2, uint64_t arg3)
             return total ? total : (uint64_t)(int64_t)r;
         }
         total += (uint64_t)r;
-        if ((uint64_t)r < chunk) break;  /* short write — don't retry */
+        if (f->ops->write_next || (uint64_t)r < chunk) break;  /* atomic or short write */
     }
     /* Advance the file offset by the bytes written, mirroring sys_read. POSIX
      * requires write() to move the offset; without this a write-only fd keeps
@@ -477,7 +483,9 @@ sys_read(uint64_t arg1, uint64_t arg2, uint64_t arg3)
     if (n > SYS_READ_BUF) n = SYS_READ_BUF;
     /* Keep O_NONBLOCK local to this task across preemption. */
     sched_current()->read_nonblock = (f->flags & VFS_O_NONBLOCK) ? 1 : 0;
-    int64_t got = (int64_t)f->ops->read(f->priv, kbuf, f->offset, n);
+    int64_t got = f->ops->read_next
+        ? (int64_t)f->ops->read_next(f->priv, kbuf, n)
+        : (int64_t)f->ops->read(f->priv, kbuf, f->offset, n);
     sched_current()->read_nonblock = 0;
     if (got < 0) {
         fd_table_unpin(&pin);

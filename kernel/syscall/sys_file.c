@@ -899,6 +899,13 @@ sys_lseek(uint64_t arg1, uint64_t arg2, uint64_t arg3)
         return SYS_ERR(EBADF);
     vfs_file_t *f = &pin.file;
 
+    if (f->ops->lseek) {
+        if (arg3 > 2) { fd_table_unpin(&pin); return SYS_ERR(EINVAL); }
+        int64_t result = f->ops->lseek(f->priv, (int64_t)arg2, (int)arg3);
+        fd_table_unpin(&pin);
+        return (uint64_t)result;
+    }
+
     /* Virtual directories have no byte size, but readdir accepts an entry
      * index. Allow rewind and getdents64 cookies with SEEK_SET/SEEK_CUR.
      * There is no size to use for SEEK_END on these directories. */

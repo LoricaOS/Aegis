@@ -119,6 +119,13 @@ typedef struct {
     int (*write_at)(void *priv, const void *buf, uint32_t len, uint64_t *pos, int append);
     int (*chmod)(void *priv, uint16_t mode);
     int (*sync)(void *priv);
+    /* Optional description-owned position operations. Drivers implementing
+     * these keep one shared cursor across dup/fork; fd slot offsets are not
+     * authoritative. Explicit read remains pread; write_at must not move the
+     * cursor. Sequential callbacks serialize offset selection and data access. */
+    int (*read_next)(void *priv, void *buf, uint64_t len);
+    int (*write_next)(void *priv, const void *buf, uint64_t len, int flags);
+    int64_t (*lseek)(void *priv, int64_t off, int whence);
 } vfs_ops_t;
 
 /* Open file descriptor. Stored in fd_table_t.fds[].

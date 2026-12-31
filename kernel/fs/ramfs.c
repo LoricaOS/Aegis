@@ -211,14 +211,22 @@ inode_page(ramfs_inode_t *n, uint32_t idx, int alloc)
     return n->pages[idx];
 }
 
-/* ── file-handle vfs_ops (priv = ramfs_inode_t *) ─────────────────────── */
+/* Each open owns a description; dup/pins share it, independent opens do not.
+ * One KVA page per description keeps allocation out of the namespace lock. */
+typedef struct {
+    ramfs_t *owner;
+    ramfs_inode_t *inode;
+    uint64_t position;
+    uint32_t refs;
+    int flags;
+} ramfs_handle_t;
+
+/* ── file-handle vfs_ops (priv = ramfs_handle_t *) ─────────────────────── */
 
 static int
-ramfs_read_fn(void *priv, void *buf, uint64_t off, uint64_t len)
+ramfs_read_locked(ramfs_inode_t *n, void *buf, uint64_t off, uint64_t len)
 {
-    ramfs_inode_t *n = (ramfs_inode_t *)priv;
-    irqflags_t fl = spin_lock_irqsave(&n->owner->lock);
-    if (off >= n->size) { spin_unlock_irqrestore(&n->owner->lock, fl); return 0; }
+    if (off >= n->size) return 0;
     uint64_t avail = n->size - off;
     if (len > avail) len = avail;
     uint8_t *dst = (uint8_t *)buf;
@@ -236,23 +244,44 @@ ramfs_read_fn(void *priv, void *buf, uint64_t off, uint64_t len)
             __builtin_memset(dst + done, 0, chunk);  /* sparse hole reads zero */
         done += chunk;
     }
-    spin_unlock_irqrestore(&n->owner->lock, fl);
     return (int)len;
+}
+
+static int
+ramfs_read_fn(void *priv, void *buf, uint64_t off, uint64_t len)
+{
+    ramfs_handle_t *h = priv;
+    irqflags_t fl = spin_lock_irqsave(&h->owner->lock);
+    int r = ramfs_read_locked(h->inode, buf, off, len);
+    spin_unlock_irqrestore(&h->owner->lock, fl);
+    return r;
+}
+
+static int
+ramfs_read_next(void *priv, void *buf, uint64_t len)
+{
+    ramfs_handle_t *h = priv;
+    irqflags_t fl = spin_lock_irqsave(&h->owner->lock);
+    int r = ramfs_read_locked(h->inode, buf, h->position, len);
+    if (r > 0) h->position += (uint64_t)r;
+    spin_unlock_irqrestore(&h->owner->lock, fl);
+    return r;
 }
 
 /* sys_io supplies a staged kernel buffer. One page of input may straddle
  * two file pages. Allocate outside the lock, then recheck EOF and holes so
  * a concurrent append or truncate cannot split the staged write. */
 static int
-ramfs_write_at(void *priv, const void *buf, uint32_t len, uint64_t *pos, int append)
+ramfs_write_core(ramfs_handle_t *h, const void *buf, uint32_t len,
+                 uint64_t *pos, int use_handle_pos, int append)
 {
-    ramfs_inode_t *n = priv;
+    ramfs_inode_t *n = h->inode;
     uint8_t *fresh[2];
     uint32_t count = 0, done = 0;
     if (n->is_dir) return -EISDIR;
     while (done < len) {
         irqflags_t fl = spin_lock_irqsave(&n->owner->lock);
-        uint64_t start = append ? n->size : *pos;
+        uint64_t start = append ? n->size : (use_handle_pos ? h->position : *pos);
         if (start >= RAMFS_MAX_SIZE) {
             spin_unlock_irqrestore(&n->owner->lock, fl);
             rfs_free_pages(fresh, count);
@@ -290,34 +319,82 @@ ramfs_write_at(void *priv, const void *buf, uint32_t len, uint64_t *pos, int app
             done += chunk;
         }
         if (end > n->size) n->size = end;
-        *pos = end;
+        if (use_handle_pos) h->position = end;
+        else *pos = end;
         spin_unlock_irqrestore(&n->owner->lock, fl);
+        if (use_handle_pos) break;
     }
     rfs_free_pages(fresh, count);
     return (int)done;
 }
 
+static int
+ramfs_write_at(void *priv, const void *buf, uint32_t len, uint64_t *pos, int append)
+{
+    if (!append && ((int64_t)*pos < 0 || len > UINT64_MAX - *pos)) return -EINVAL;
+    return ramfs_write_core(priv, buf, len, pos, 0, append);
+}
+
+static int
+ramfs_write_next(void *priv, const void *buf, uint64_t len, int flags)
+{
+    uint32_t n = len > 4096 ? 4096 : (uint32_t)len;
+    return ramfs_write_core(priv, buf, n, 0, 1, (flags & VFS_O_APPEND) != 0);
+}
+
+static int
+ramfs_write_fn(void *priv, const void *buf, uint64_t len)
+{
+    return ramfs_write_next(priv, buf, len, ((ramfs_handle_t *)priv)->flags);
+}
+
+static int64_t
+ramfs_lseek(void *priv, int64_t off, int whence)
+{
+    ramfs_handle_t *h = priv;
+    irqflags_t fl = spin_lock_irqsave(&h->owner->lock);
+    uint64_t base = whence == 0 ? 0 : whence == 1 ? h->position : h->inode->size;
+    if (whence < 0 || whence > 2 || base > INT64_MAX ||
+        (off > 0 && base > (uint64_t)(INT64_MAX - off)) ||
+        (off < 0 && (uint64_t)(-(off + 1)) + 1 > base)) {
+        spin_unlock_irqrestore(&h->owner->lock, fl);
+        return -EINVAL;
+    }
+    h->position = (uint64_t)((int64_t)base + off);
+    int64_t result = (int64_t)h->position;
+    spin_unlock_irqrestore(&h->owner->lock, fl);
+    return result;
+}
+
 static void
 ramfs_close_fn(void *priv)
 {
-    ramfs_inode_t *n = (ramfs_inode_t *)priv;
-    if (!n || !n->owner) return;
-    irqflags_t fl = spin_lock_irqsave(&n->owner->lock);
-    if (n->open_count) n->open_count--;
+    ramfs_handle_t *h = priv;
+    if (!h) return;
+    ramfs_t *inst = h->owner;
+    irqflags_t fl = spin_lock_irqsave(&inst->lock);
+    if (--h->refs) { spin_unlock_irqrestore(&inst->lock, fl); return; }
     uint8_t *pages[RAMFS_PAGES_PER_FILE];
-    uint32_t count = inode_release(n, pages);
-    spin_unlock_irqrestore(&n->owner->lock, fl);
+    uint32_t count = 0;
+    if (h->inode) {
+        if (h->inode->open_count) h->inode->open_count--;
+        count = inode_release(h->inode, pages);
+    } else {
+        inst->open_dirs--;
+    }
+    spin_unlock_irqrestore(&inst->lock, fl);
     rfs_free_pages(pages, count);
+    kva_free_pages(h, 1);
 }
 
 static void
 ramfs_dup_fn(void *priv)
 {
-    ramfs_inode_t *n = (ramfs_inode_t *)priv;
-    if (!n || !n->owner) return;
-    irqflags_t fl = spin_lock_irqsave(&n->owner->lock);
-    n->open_count++;
-    spin_unlock_irqrestore(&n->owner->lock, fl);
+    ramfs_handle_t *h = priv;
+    if (!h) return;
+    irqflags_t fl = spin_lock_irqsave(&h->owner->lock);
+    h->refs++;
+    spin_unlock_irqrestore(&h->owner->lock, fl);
 }
 
 static void
@@ -338,22 +415,26 @@ inode_stat_locked(ramfs_inode_t *n, k_stat_t *st)
 static int
 ramfs_stat_fn(void *priv, k_stat_t *st)
 {
-    ramfs_inode_t *n = priv;
-    irqflags_t fl = spin_lock_irqsave(&n->owner->lock);
-    inode_stat_locked(n, st);
-    spin_unlock_irqrestore(&n->owner->lock, fl);
+    ramfs_handle_t *h = priv;
+    irqflags_t fl = spin_lock_irqsave(&h->owner->lock);
+    inode_stat_locked(h->inode, st);
+    spin_unlock_irqrestore(&h->owner->lock, fl);
     return 0;
 }
 
 static const vfs_ops_t s_ramfs_ops = {
     .seekable = 1,
-    .read    = ramfs_read_fn,
+    .read_next = ramfs_read_next,
+    .write_next = ramfs_write_next,
+    .lseek    = ramfs_lseek,
+    .read     = ramfs_read_fn,
+    .write    = ramfs_write_fn,
     .write_at = ramfs_write_at,
-    .close   = ramfs_close_fn,
-    .readdir = 0,
+    .close    = ramfs_close_fn,
+    .readdir  = 0,
     .dup     = ramfs_dup_fn,
-    .stat    = ramfs_stat_fn,
-    .poll    = 0,
+    .stat     = ramfs_stat_fn,
+    .poll     = 0,
 };
 
 /* Directory descriptions retain an inode, not a rename-sensitive path.
@@ -531,6 +612,9 @@ ramfs_open_handle(ramfs_t *inst, const char *name, int flags, uint16_t mode, vfs
     ramfs_dent_t *d = dent_find(inst, name);
     ramfs_inode_t *n;
     if (!d) {
+        if (!h && (flags & VFS_O_CREAT)) {
+            spin_unlock_irqrestore(&inst->lock, fl); return 1;
+        }
         if (!(flags & VFS_O_CREAT)) { spin_unlock_irqrestore(&inst->lock, fl); return -ENOENT; }
         rc = rfs_path_may(inst, name, 1);
         if (rc) { spin_unlock_irqrestore(&inst->lock, fl); return rc; }
@@ -547,9 +631,9 @@ ramfs_open_handle(ramfs_t *inst, const char *name, int flags, uint16_t mode, vfs
     if (n->is_dir && access != VFS_O_RDONLY) {
         spin_unlock_irqrestore(&inst->lock, fl); return -EISDIR;
     }
-    if (n->is_dir && !h) {
+    if (!h) {
         spin_unlock_irqrestore(&inst->lock, fl);
-        return 1; /* internal retry: allocate directory description unlocked */
+        return 1; /* internal retry: allocate open description unlocked */
     }
     if (flags & VFS_O_TRUNC) count = inode_detach_pages(n, pages);
     n->open_count++;
@@ -558,8 +642,10 @@ ramfs_open_handle(ramfs_t *inst, const char *name, int flags, uint16_t mode, vfs
         out->ops = &s_ramfs_dir_ops;
         out->priv = h;
     } else {
+        ramfs_handle_t *file = (ramfs_handle_t *)h;
+        *file = (ramfs_handle_t){ .owner = inst, .inode = n, .refs = 1, .flags = flags };
         out->ops = &s_ramfs_ops;
-        out->priv = n;
+        out->priv = file;
     }
     out->offset = 0;
     out->size = n->size;
@@ -580,7 +666,7 @@ ramfs_open(ramfs_t *inst, const char *name, int flags, uint16_t mode, vfs_file_t
     ramfs_dir_handle_t *h = kva_alloc_pages(1);
     if (!h) return -ENOMEM;
     rc = ramfs_open_handle(inst, name, flags, mode, out, h);
-    if (rc || out->ops != &s_ramfs_dir_ops) kva_free_pages(h, 1);
+    if (rc) kva_free_pages(h, 1);
     return rc;
 }
 
