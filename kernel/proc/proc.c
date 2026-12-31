@@ -229,6 +229,8 @@ proc_spawn(const uint8_t *elf_data, size_t elf_len)
     __builtin_memcpy(proc->exe_path, INIT_PATH, sizeof(INIT_PATH));
 
     proc->pending_signals  = 0;
+    proc->suspend_saved_mask = 0;
+    proc->suspend_restore = 0;
     proc->signal_mask      = 0;
     __builtin_memset(proc->sigactions, 0, sizeof(proc->sigactions));
     proc->task.state       = TASK_RUNNING;
