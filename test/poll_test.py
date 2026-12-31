@@ -69,13 +69,14 @@ static int signal_check_pending(void) { return interrupted; }
 #define sched_current() NULL
 waitq_t g_timer_waitq;
 void waitq_add(waitq_t *q, waitq_entry_t *entry) {
-    assert(q == &g_timer_waitq && !q->head);
+    assert(!q->head);
     q->head = entry;
 }
 void waitq_remove(waitq_t *q, waitq_entry_t *entry) {
     assert(q->head == entry);
     q->head = NULL;
 }
+void waitq_wake_all(waitq_t *q) { (void)q; }
 static void sched_block(void) {
     assert(++blocks < 10 && g_timer_waitq.head);
     ticks += step;
