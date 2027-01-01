@@ -58,11 +58,12 @@ static uint8_t               s_iocq_phase = 1;
  * now moves up to NVME_BOUNCE_PAGES pages instead of one 4KB round-trip per
  * page (a 128KB read used to be 32 fully-serialized submit+poll cycles).
  * Still synchronous QD1 — no concurrent I/O. */
-#define NVME_BOUNCE_PAGES 32u             /* 128 KiB max per command */
+#define NVME_BOUNCE_PAGES 64u             /* 256 KiB max per command */
+_Static_assert(NVME_BOUNCE_PAGES - 1 <= 4096 / sizeof(uint64_t),
+               "transfer exceeds a single PRP list page");
 static void    *s_iobuf      = NULL;      /* VA of page 0 (contiguous range) */
 static uint64_t s_iobuf_phys = 0;         /* phys of page 0 → SQE PRP1 */
 static uint64_t s_iobuf_page_phys[NVME_BOUNCE_PAGES];
-static uint64_t *s_prplist   = NULL;      /* PRP list page: phys of pages 1..N-1 */
 static uint64_t  s_prplist_phys = 0;
 static uint32_t  s_max_xfer  = 4096u;     /* min(bounce bytes, MDTS); set in init */
 static uint32_t  s_mdts_max  = 0xFFFFFFFFu; /* controller MDTS in bytes (identify) */
@@ -93,35 +94,35 @@ nvme_dma_alloc(uint64_t n)
     return s_dma_nc ? kva_alloc_pages_low_nc(n) : kva_alloc_pages_low(n);
 }
 
-/* iobuf_alloc — (re)allocate the bounce page set and rewrite the PRP list.
- * Falls back to a single page (s_max_xfer = 4096) if the low pool cannot
- * supply the full set.  Returns -1 only if not even one page is available.
- * The PRP list page itself is allocated once and rewritten in place. */
-static void *alloc_queue_page(uint64_t *phys_out);
+/* The controller can still fetch its PRP list after a timeout. Allocate
+ * the list and bounce pages as one unit so both can be quarantined.
+ * One- and two-page transfers encode the pages directly in the SQE. */
 static int
 iobuf_alloc(void)
 {
     uint32_t pages = NVME_BOUNCE_PAGES;
-    uint8_t *va = (uint8_t *)nvme_dma_alloc(pages);
-    if (va == NULL) {
-        pages = 1u;
-        va = (uint8_t *)nvme_dma_alloc(1);
-        if (va == NULL)
-            return -1;
-    }
-    if (pages > 1u && s_prplist == NULL) {
-        s_prplist = (uint64_t *)alloc_queue_page(&s_prplist_phys);
-        if (s_prplist == NULL)
-            pages = 1u;               /* no PRP list page → single-page mode */
+    while (pages > 1u && pages * 4096u > s_mdts_max)
+        pages /= 2;
+    uint8_t *va;
+    while ((va = nvme_dma_alloc(pages + (pages > 2u))) == NULL) {
+        if (pages == 1u) return -1;
+        pages /= 2;
     }
     for (uint32_t i = 0; i < pages; i++)
         s_iobuf_page_phys[i] = kva_page_phys(va + (uint64_t)i * 4096u) + s_dma_offset;
-    for (uint32_t i = 1; i < pages; i++)
-        s_prplist[i - 1u] = s_iobuf_page_phys[i];
+    s_prplist_phys = 0;
+    if (pages > 2u) {
+        uint64_t *list = (uint64_t *)(va + pages * 4096u);
+        __builtin_memset(list, 0, 4096);
+        for (uint32_t i = 1; i < pages; i++)
+            list[i - 1u] = s_iobuf_page_phys[i];
+        s_prplist_phys = kva_page_phys(list) + s_dma_offset;
+    }
     s_iobuf      = va;
     s_iobuf_phys = s_iobuf_page_phys[0];
     uint32_t bounce_bytes = pages * 4096u;
-    s_max_xfer = (bounce_bytes < s_mdts_max) ? bounce_bytes : s_mdts_max;
+    __atomic_store_n(&s_max_xfer, bounce_bytes < s_mdts_max ? bounce_bytes : s_mdts_max,
+                     __ATOMIC_RELAXED);
     return 0;
 }
 
@@ -187,31 +188,19 @@ alloc_queue_page(uint64_t *phys_out)
     return va;
 }
 
-/* Quarantine the shared I/O bounce buffer after a failed completion.
- *
- * A timed-out (or CID-mismatched) command was never aborted at the
- * controller — it may still complete later and DMA into its data buffer at
- * an unpredictable time.  If we kept using the same bounce page, that late
- * DMA could land mid-way through a subsequent command's memcpy (silently
- * corrupting a read) or between a write's memcpy-in and the controller's
- * fetch (silently corrupting data written to disk).  Replace the page and
- * leak the old one: failures are rare (seconds-scale poll budget) and a
- * 4KB leak per event is bounded and harmless next to silent corruption.
- *
- * The replacement page comes from alloc_queue_page → kva_alloc_pages_low, so
- * it stays in the <4GB DMA-safe pool exactly like the original.
- *
- * Locking: called under nvme_lock (IF=0).  kva_alloc_pages_low takes only the
- * leaf kva/pmm locks, which are never held while nvme_lock is taken. */
+/* A late DMA or PRP fetch must never access a subsequent command's
+ * memory. Keep the failed allocation pinned. If the low pool is empty,
+ * leave the slot unavailable and retry allocation on the next request.
+ * Called with nvme_lock held, like nvme_io_validate below. */
 static void
 iobuf_quarantine(void)
 {
-    /* Reallocate the whole bounce set (and rewrite the PRP list in place);
-     * the old pages are leaked exactly as before — bounded, rare, and
-     * harmless next to silent corruption.  On low-pool exhaustion keep the
-     * old set (same behavior as the old single-page path). */
+    s_iobuf = NULL;
+    __atomic_store_n(&s_max_xfer, 4096u, __ATOMIC_RELAXED);
     if (iobuf_alloc() == 0)
         printk("[NVME] WARN: bounce buffer quarantined after failed cmd\n");
+    else
+        printk("[NVME] WARN: no replacement DMA buffer available\n");
 }
 
 /* Poll for a CQE whose phase tag matches *phase.  On success, advances the
@@ -658,57 +647,29 @@ nvme_init(void)
  * blkdev read/write callbacks
  * ---------------------------------------------------------------------- */
 
-/* nvme_io_validate — vet a read/write request before it can build a malformed
- * SQE.  Returns the transfer length in bytes via *bytes_out, or -1 if the
- * request must be rejected.  Shared by the read and write paths so the two
- * cannot drift.
- *
- * Three distinct hazards, all reachable from on-disk metadata or a buggy
- * caller, all of which would otherwise reach the controller as a malformed
- * command against the single shared 4KB bounce buffer:
- *
- *   1. count == 0.  The SQE encodes NLB as a 0-based count (cdw12 = count-1).
- *      A zero count underflows to 0xFFFFFFFF, whose low 16 bits (the NLB
- *      field) are 0xFFFF — a 65536-block transfer — DMA'd into a 4KB page.
- *      Reject up front; a zero-length block I/O is meaningless anyway.
- *
- *   2. bytes overflow.  bytes = count * block_size is uint32 arithmetic.
- *      The old `bytes > 4096` page guard is defeated when the product wraps
- *      (e.g. count = 0x800000, block_size = 512 → 0), letting a huge NLB
- *      through.  Compute the length in 64-bit and bound it to one page; this
- *      also makes the NLB field provably ≤ 8, so the 16-bit field can never
- *      overflow (the original audit concern).
- *
- *   3. lba + count out of device range / 64-bit wrap.  The whole-disk nvme0
- *      device has no upstream range check (only the GPT partition shim does).
- *      A bad LBA from corrupted ext2 metadata would issue an out-of-range
- *      read at an attacker-influenced offset.  Reject lba+count past the
- *      namespace size, computed in 64-bit so the addition itself can't wrap.
- *
- * On success the request fits one page (bytes ≤ 4096), NLB = count-1 ≤ 7,
- * and the LBA range lies wholly within the namespace. */
+/* The caller holds nvme_lock from validation through completion. A failed
+ * command can replace the buffer with a smaller one during quarantine,
+ * so the splitter's earlier size estimate is not sufficient. */
 static int
 nvme_io_validate(const struct blkdev *dev, uint64_t lba, uint32_t count,
                  uint32_t *bytes_out)
 {
-    if (count == 0u)
-        return -1;                       /* hazard 1: NLB underflow */
+    if (count == 0u || count > 65536u)
+        return -1;                       /* 16-bit, zero-based NLB */
 
-    /* hazard 2: 64-bit length, bounded to the bounce buffer / MDTS.
-     * s_max_xfer ≤ 128 KiB, so with 512-byte blocks count ≤ 256 and the
-     * 16-bit NLB field (count-1 ≤ 255) still can never overflow. */
+    /* Compute in 64 bits before checking both MDTS and DMA capacity. */
     uint64_t bytes64 = (uint64_t)count * (uint64_t)dev->block_size;
-    if (bytes64 == 0u || bytes64 > (uint64_t)s_max_xfer)
+    if (bytes64 == 0u || bytes64 > s_mdts_max)
         return -1;                       /* too large / overflow rejected */
 
-    /* hazard 3: range check in 64-bit (lba + count cannot wrap a uint64
-     * for any count that survived the page bound above, but compute defensively
-     * and also guard block_count == 0). */
+    /* Check the entire command against the namespace without wrapping. */
     if (dev->block_count == 0u ||
         lba >= dev->block_count ||
         count > dev->block_count - lba)
         return -1;                       /* out of namespace range */
 
+    if ((!s_iobuf && iobuf_alloc() != 0) || bytes64 > s_max_xfer)
+        return -1;
     *bytes_out = (uint32_t)bytes64;
     return 0;
 }
@@ -724,12 +685,12 @@ nvme_read_one(struct blkdev *dev, uint64_t lba, uint32_t count, void *buf)
     nvme_sqe_t *sqe;
     int         rc;
 
-    if (nvme_io_validate(dev, lba, count, &bytes) != 0)
-        return -1;   /* zero/overflow/out-of-range — see nvme_io_validate */
-
     irqflags_t fl = spin_lock_irqsave(&nvme_lock);
+    if (nvme_io_validate(dev, lba, count, &bytes) != 0) {
+        spin_unlock_irqrestore(&nvme_lock, fl);
+        return -1;
+    }
 
-    /* Bounce buffer: shared single page allocated in nvme_init() */
     tmp = s_iobuf;
     uint64_t buf_phys = s_iobuf_phys;
 
@@ -767,7 +728,7 @@ nvme_read_one(struct blkdev *dev, uint64_t lba, uint32_t count, void *buf)
 
 /* nvme_blkdev_read — read `count` native LBAs from LBA into buf, splitting into
  * per-command chunks of at most s_max_xfer bytes.  Callers (sys_disk's
- * whole-disk copy, ext2's contiguous run reads) issue up to 64 KiB at once;
+ * whole-disk copy, ext2's contiguous run reads) can issue larger requests;
  * on a controller whose MDTS clamps s_max_xfer below that, a single command
  * would be rejected — so the driver, which alone knows the limit, chunks here
  * rather than making every caller track MDTS. */
@@ -775,7 +736,7 @@ static int
 nvme_blkdev_read(struct blkdev *dev, uint64_t lba, uint32_t count, void *buf)
 {
     uint32_t bs = dev->block_size ? dev->block_size : 512u;
-    uint32_t max_lbas = s_max_xfer / bs;
+    uint32_t max_lbas = __atomic_load_n(&s_max_xfer, __ATOMIC_RELAXED) / bs;
     if (max_lbas == 0u) max_lbas = 1u;
     for (uint32_t done = 0; done < count; ) {
         uint32_t n = count - done;
@@ -836,12 +797,12 @@ nvme_write_one(struct blkdev *dev, uint64_t lba, uint32_t count,
     void      *tmp;
     nvme_sqe_t *sqe;
 
-    if (nvme_io_validate(dev, lba, count, &bytes) != 0)
-        return -1;   /* zero/overflow/out-of-range — see nvme_io_validate */
-
     irqflags_t fl = spin_lock_irqsave(&nvme_lock);
+    if (nvme_io_validate(dev, lba, count, &bytes) != 0) {
+        spin_unlock_irqrestore(&nvme_lock, fl);
+        return -1;
+    }
 
-    /* Bounce buffer: shared single page allocated in nvme_init() */
     tmp = s_iobuf;
     uint64_t buf_phys = s_iobuf_phys;
     __builtin_memcpy(tmp, buf, bytes);
@@ -883,7 +844,7 @@ nvme_blkdev_write(struct blkdev *dev, uint64_t lba, uint32_t count,
                   const void *buf)
 {
     uint32_t bs = dev->block_size ? dev->block_size : 512u;
-    uint32_t max_lbas = s_max_xfer / bs;
+    uint32_t max_lbas = __atomic_load_n(&s_max_xfer, __ATOMIC_RELAXED) / bs;
     if (max_lbas == 0u) max_lbas = 1u;
     for (uint32_t done = 0; done < count; ) {
         uint32_t n = count - done;

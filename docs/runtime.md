@@ -5,6 +5,9 @@ PID 1. It exercises ordinary user requests through the syscall interface.
 The test program and its capability policy live only on the test filesystem.
 The release kernel has no benchmark mode or timing probes.
 
+For large read-only mappings backed by NVMe, use the separate
+[file first-touch benchmark](file-faults.md).
+
 ## Run one kernel
 
 Use the [normal build environment](../README.md#build-and-test) with the full

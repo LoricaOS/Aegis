@@ -36,9 +36,9 @@ void       ext2_lock_release(irqflags_t fl);
 #define CACHE_SLOTS 16
 #endif
 
-/* Match the 128 KiB NVMe bounce limit for sequential faults. Drivers
+/* Match the 256 KiB NVMe bounce limit for sequential faults. Drivers
  * with smaller command limits split the request at the device layer. */
-#define EXT2_READ_RUN_BYTES 131072u
+#define EXT2_READ_RUN_BYTES 262144u
 
 /* A second level for repeated reads from installed roots. Only the small
  * write-back cache can own mutable blocks. Keep its scan cost independent

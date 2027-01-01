@@ -288,6 +288,7 @@ int main(void) {
     assert(sys_mmap_impl(0,4096,PROT_READ,MAP_PRIVATE,3,0,&fd) == SYS_ERR(ENOCAP));
     allowed = 1U << CAP_KIND_VFS_READ;
     assert(sys_mmap_impl(0,4096,PROT_WRITE,MAP_PRIVATE,3,0,&fd) == 123);
+    assert(sys_mmap_impl(0,8192,PROT_READ,MAP_PRIVATE,3,UINT64_MAX-4095,&fd) == SYS_ERR(EINVAL));
     fd.flags = VFS_O_WRONLY;
     assert(sys_mmap_impl(0,4096,PROT_READ,MAP_PRIVATE,3,0,&fd) == SYS_ERR(EACCES));
     fd.flags = VFS_O_RDWR;

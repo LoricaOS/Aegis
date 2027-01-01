@@ -1096,7 +1096,7 @@ int ext2_read_validated(uint32_t inode_num, void *buf, uint64_t offset,
         return -1;
     irqflags_t fl = ext2_lock_acquire();
     ext2_inode_t inode;
-    if (ext2_read_inode(inode_num, &inode) < 0) {
+    if (ext2_read_inode_impl(inode_num, &inode) < 0) {
         ext2_lock_release(fl);
         return -1;
     }
@@ -1104,7 +1104,9 @@ int ext2_read_validated(uint32_t inode_num, void *buf, uint64_t offset,
         ext2_lock_release(fl);
         return EXT2_EGEN;                 /* inode recycled — fault, don't leak */
     }
-    int r = ext2_read(inode_num, buf, offset, len);  /* recursive lock OK */
+    /* The validated snapshot is still protected by the root lock. Pass it
+     * to the same block reader as ext2_read without a second inode lookup. */
+    int r = ext2_volume_read(&ext2_root, inode_num, &inode, buf, offset, len);
     ext2_lock_release(fl);
     return r;
 }

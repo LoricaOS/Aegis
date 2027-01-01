@@ -4,7 +4,7 @@ MKE2FS ?= mke2fs
 USER_CFLAGS = -ffreestanding -nostdlib -static -fno-pie -no-pie \
               -fno-stack-protector -O2 $(TEST_ARCH_FLAGS)
 TEST_PROGRAMS := $(BUILD)/test-init $(BUILD)/test-exectgt
-GUEST_PROGRAMS := $(TEST_PROGRAMS) $(BUILD)/test-runtime
+GUEST_PROGRAMS := $(TEST_PROGRAMS) $(BUILD)/test-runtime $(BUILD)/test-file_fault_guest
 
 -include $(addsuffix .d,$(GUEST_PROGRAMS))
 $(GUEST_PROGRAMS): $(BUILD)/test-%: test/%.c tools/test-rootfs.mk $(firstword $(MAKEFILE_LIST)) $(BUILD_FLAGS)

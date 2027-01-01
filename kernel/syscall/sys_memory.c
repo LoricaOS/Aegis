@@ -19,19 +19,14 @@
  * See proc.h. */
 int g_lazyfile = 1;
 
-/* Per-CPU bounce buffers for fault-time file-page reads (lazy file-backed
- * mmap). Previously a single global buffer + spinlock serialized EVERY file
- * demand-fault across all CPUs — directly on the big-port startup path (mmap a
- * large file, touch many pages). Each CPU now owns its own bounce page indexed
- * by cpu_id, so concurrent file faults on different CPUs proceed in parallel
- * with no lock at all: a slot is read/written only by its owning CPU, and the
- * demand-fault path runs with IF=0 (interrupt-gate #PF / IF=0 syscall context),
- * so there is no same-CPU re-entry on the buffer either.
- *
- * Allocate on first use and remember the capacity. Under KVA pressure
- * a CPU may keep the smaller window for the rest of this boot. */
+/* IF=0 protects each CPU's private fault buffer from re-entry. Large
+ * read-only mappings can also borrow one larger buffer. The operation
+ * lock already serializes CLONE_VM readers, so additional readers can
+ * reuse the same buffer. Unrelated address spaces never wait for this slot. */
 static uint8_t *s_filebuf[AEGIS_MAX_CPUS];
 static uint8_t s_filebuf_pages[AEGIS_MAX_CPUS];
+static uint8_t *s_filebuf_bulk;
+static spinlock_t s_bulk_lock = SPINLOCK_INIT;
 
 /* MM_MAX_RANGE_PAGES — hard ceiling on the per-page work ONE syscall may do.
  *
@@ -64,6 +59,8 @@ static uint8_t s_filebuf_pages[AEGIS_MAX_CPUS];
 /* A read-only scan can fill one 128 KiB NVMe command. Keep the usual
  * 64 KiB window for isolated faults, writable mappings and executables. */
 #define MM_STREAM_CLUSTER 32u
+/* Only a dense region of a large read-only mapping can use this tier. */
+#define MM_BULK_CLUSTER 64u
 /* Large private buffers tend to be written in order. After two consecutive
  * resident pages, fault in up to 32 KiB at a time. Keep isolated touches
  * cheap, especially in sparse allocator arenas. */
@@ -309,8 +306,8 @@ sys_mmap_impl(uint64_t arg1, uint64_t arg2, uint64_t arg3,
     int file_backed = !(flags & MAP_ANONYMOUS) && fd != -1;
     if (!file_backed && !(flags & MAP_ANONYMOUS))
         return SYS_ERR(EINVAL);
-    if (file_backed && (off & 0xFFFUL))
-        return SYS_ERR(EINVAL);   /* EINVAL — offset not page-aligned */
+    if (file_backed && ((off & 0xFFFUL) || off > UINT64_MAX - (len - 1)))
+        return SYS_ERR(EINVAL);   /* unaligned or wrapping file range */
 
     /* Mapping file bytes is a read, including private writable copies and
      * lazy mappings whose first read happens after the fd is closed. */
@@ -739,74 +736,135 @@ mm_populate_fault_impl(aegis_process_t *proc, uint64_t va)
     if (vmm_phys_of_user_raw(proc->pml4_phys, va))
         return 0;
 
-    /* SMP: two CLONE_VM/CLONE_THREAD threads sharing one PML4 can fault the SAME
-     * lazy page on different CPUs at once. Both pass the check above and both
-     * allocate a frame — but vmm_try_map_user_page resolves the race atomically
-     * under vmm_window_lock: exactly one thread installs its frame (returns 0),
-     * the other observes the PTE already present (returns 1) and frees its frame.
-     * No extra lock is needed — the window lock already serializes every PTE
-     * mutation. For VMA_FILE the frame is FULLY populated (file data read in)
-     * BEFORE this map, so the racing sibling never observes a half-filled page.
-     * Reproducer: user/bin/mmfaultstress. */
+    /* vma_op_lock serializes faults sharing this address space. Reserve
+     * the demand frame before doing any speculative work. Still publish
+     * each fully initialized page with the atomic no-replace operation. */
     uint64_t phys = pmm_alloc_page();
     if (!phys)
         return -1;                       /* OOM → fault */
-    /* VMA_FILE: cluster read — up to MM_STREAM_CLUSTER pages of the backing
-     * file in ONE generation-validated ext2 read (see MM_FAULT_CLUSTER).
-     * Bytes past EOF stay zero (file hole / partial last page).  `got` is the
-     * number of file bytes read into buf; pages of the cluster beyond it are
-     * not prefetched (they fault + zero-fill later if legitimately mapped). */
-    uint32_t cluster = 1;
-    uint32_t got     = 0;
-    uint8_t *buf     = NULL;
+    uint32_t cluster = 1, pivot = 0, got = 0;
+    uint8_t *buf = NULL;
+    int borrowed = 0, direct = 0, result = 0;
     if (vtype == VMA_FILE && fino) {
         uint64_t fpos = foff + (va - vbase);
-        /* Readahead window: clamp to the VMA end (never touch pages of a
-         * neighboring mapping) — EOF is handled by the read length below. */
-        uint64_t vma_pages_left = (vbase + vlen - va) >> 12;
-        cluster = MM_FAULT_CLUSTER;
-        if (vprot == PROT_READ && va > vbase && vma_pages_left > MM_FAULT_CLUSTER &&
-            vmm_phys_of_user_raw(proc->pml4_phys, va - 4096))
-            cluster = MM_STREAM_CLUSTER;
-        if ((uint64_t)cluster > vma_pages_left)
-            cluster = (uint32_t)vma_pages_left;
-        if (cluster == 0)
-            cluster = 1;
         if (fpos < fsize) {
-            /* Per-CPU bounce buffer — no lock (see s_filebuf comment). The
-             * fault path is IF=0, so this CPU can't be preempted mid-read and
-             * no other CPU touches this slot. */
-            uint32_t cpu = percpu_self()->cpu_id;
-            buf = s_filebuf[cpu];
-            if (!buf) {
-                unsigned pages = MM_STREAM_CLUSTER;
-                buf = kva_alloc_pages(pages);
-                if (!buf) {
-                    pages = MM_FAULT_CLUSTER;
-                    buf = kva_alloc_pages(pages);
+            int large = vprot == PROT_READ && vlen >= (2UL << 20);
+            uint32_t capacity = 1;
+            direct = large && pmm_free_pages() < 4096;
+            if (large && !direct && spin_trylock(&s_bulk_lock)) {
+                if (!s_filebuf_bulk)
+                    s_filebuf_bulk = kva_alloc_pages(MM_BULK_CLUSTER);
+                buf = s_filebuf_bulk;
+                if (buf) {
+                    borrowed = 1;
+                    capacity = MM_BULK_CLUSTER;
+                } else {
+                    spin_unlock(&s_bulk_lock);
                 }
-                if (!buf) {            /* KVA exhausted — clean fault, no leak */
+            }
+            if (!buf && !direct) {
+                uint32_t cpu = percpu_self()->cpu_id;
+                buf = s_filebuf[cpu];
+                if (!buf) {
+                    unsigned pages = MM_STREAM_CLUSTER;
+                    buf = kva_alloc_pages(pages);
+                    if (!buf) {
+                        pages = MM_FAULT_CLUSTER;
+                        buf = kva_alloc_pages(pages);
+                    }
+                    if (buf) {
+                        s_filebuf_pages[cpu] = pages;
+                        s_filebuf[cpu] = buf;
+                    }
+                }
+                if (buf) {
+                    capacity = s_filebuf_pages[cpu];
+                } else if (large) {
+                    direct = 1;
+                } else {
                     pmm_free_page(phys);
                     return -1;
                 }
-                s_filebuf_pages[cpu] = pages;
-                s_filebuf[cpu] = buf;
             }
-            if (cluster > s_filebuf_pages[cpu])
-                cluster = s_filebuf_pages[cpu];
-            uint64_t avail = fsize - fpos;
-            uint64_t want  = (uint64_t)cluster * 4096u;
-            if (want > avail) want = avail;
-            /* secfix M2: generation-validated read. If the backing inode
-             * number was recycled for a different file since mmap, fault
-             * instead of leaking the new file's contents through this mapping
-             * (the original open()'s DAC check no longer applies to it). */
-            int g = g_rootfs->read_validated(fino, buf, fpos, (uint32_t)want, fgen);
-            if (g == EXT2_EGEN) {
+            uint64_t left = (vlen - (va - vbase)) >> 12;
+            if (direct) {
+                /* No speculative memory required. The reserved frame is
+                 * private until the validated read and zero fill finish. */
+                buf = vmm_window_map(phys);
+            } else if (large) {
+                uint64_t root = proc->pml4_phys;
+                const uint64_t band = MM_FAULT_CLUSTER * 4096UL;
+                const uint64_t area = 8UL << 20;
+                uint64_t low = va - (va - vbase) % area;
+                uint64_t high = low + area;
+                if (high > vbase + vlen) high = vbase + vlen;
+                /* Look for three consecutive resident 64 KiB bands in
+                 * this part of the VMA. Sampling the first page of each
+                 * band is only a hint. Every triple contains an aligned
+                 * pair, so check the other bands only after a hit. Allow
+                 * an established stream to cross an 8 MiB boundary. */
+                cluster = MM_FAULT_CLUSTER;
+                if ((va == low && low > vbase && vmm_phys_of_user_raw(root, low - 4096)) ||
+                    (va + 4096 == high && high < vbase + vlen && vmm_phys_of_user_raw(root, high))) {
+                    cluster = capacity;
+                } else if (capacity > MM_FAULT_CLUSTER) {
+                    for (uint64_t h = low; h + band < high; h += 2 * band) {
+                        if (vmm_phys_of_user_raw(root, h) &&
+                            vmm_phys_of_user_raw(root, h + band) &&
+                            ((h > low && vmm_phys_of_user_raw(root, h - band)) ||
+                             (h + 2 * band < high && vmm_phys_of_user_raw(root, h + 2 * band)))) {
+                            cluster = capacity;
+                            break;
+                        }
+                    }
+                }
+                /* Never span an earlier install. Shrink by aligned halves
+                 * around the demand, including at the VMA's partial end. */
+                while (cluster > 1) {
+                    uint32_t back = ((va - vbase) >> 12) % cluster;
+                    uint64_t start = va - back * 4096UL;
+                    uint64_t end = start + cluster * 4096UL;
+                    if (end > vbase + vlen) end = vbase + vlen;
+                    if (!vmm_user_pte_conflict(root, start, end)) {
+                        pivot = back;
+                        break;
+                    }
+                    cluster = cluster > MM_FAULT_CLUSTER ? cluster / 2 : 1;
+                }
+            } else {
+                cluster = MM_FAULT_CLUSTER;
+                if (vprot == PROT_READ && va > vbase && left > MM_FAULT_CLUSTER &&
+                    vmm_phys_of_user_raw(proc->pml4_phys, va - 4096))
+                    cluster = capacity;
+            }
+            if (cluster > left + pivot)
+                cluster = (uint32_t)left + pivot;
+            uint64_t start = fpos - pivot * 4096UL;
+            uint32_t want = cluster * 4096u;
+            if (want > fsize - start) want = (uint32_t)(fsize - start);
+            /* secfix M2: generation-validated read. Never interpret a short
+             * prefix before the demand page as its contents. Revalidate on
+             * retry, and never retry a generation mismatch. */
+            int g = g_rootfs->read_validated(fino, buf, start, want, fgen);
+            if (g != EXT2_EGEN && ((pivot && g < (int)want) ||
+                                   (g < 0 && large && want > 4096))) {
+                pivot = 0;
+                cluster = 1;
+                want = fsize - fpos < 4096 ? (uint32_t)(fsize - fpos) : 4096;
+                g = g_rootfs->read_validated(fino, buf, fpos, want, fgen);
+            }
+            if (direct) {
+                if (g >= 0 && g < 4096)
+                    __builtin_memset(buf + g, 0, 4096 - g);
+                vmm_window_unmap();
+            }
+            if (g < 0) {
                 pmm_free_page(phys);
-                return -1;               /* recycled inode → SIGSEGV */
+                result = -1;
+                goto out;
             }
-            got = (g > 0) ? (uint32_t)g : 0;
+            got = (uint32_t)g;
+            va -= pivot * 4096UL;
         }
     }
 
@@ -827,7 +885,10 @@ mm_populate_fault_impl(aegis_process_t *proc, uint64_t va)
     }
 
     for (uint32_t i = 0; i < cluster; i++) {
-        uint64_t page_off = (uint64_t)i * 4096u;
+        /* Install the demand first even if there is only one frame or
+         * the speculative part crosses into a missing page table. */
+        uint32_t index = i == 0 ? pivot : i <= pivot ? i - 1 : i;
+        uint64_t page_off = (uint64_t)index * 4096u;
         uint64_t frame;
         if (i == 0) {
             frame = phys;
@@ -848,10 +909,12 @@ mm_populate_fault_impl(aegis_process_t *proc, uint64_t va)
          * pages, holes beyond EOF and the unread tail of any short read
          * before publishing the mapping, as for an isolated fault. */
         uint32_t n = page_off < got ? (uint32_t)(got - page_off) : 0;
-        if (n < 4096u)
-            vmm_zero_page(frame);
-        if (n)
-            vmm_write_phys_bytes(frame, 0, buf + page_off, n < 4096u ? n : 4096u);
+        if (!direct) {
+            if (n < 4096u)
+                vmm_zero_page(frame);
+            if (n)
+                vmm_write_phys_bytes(frame, 0, buf + page_off, n < 4096u ? n : 4096u);
+        }
         int r = vmm_try_map_user_page(proc->pml4_phys, va + page_off, frame, mf);
         if (r != 0) {
             /* r==1: lost the populate race, page already present → free our
@@ -859,13 +922,18 @@ mm_populate_fault_impl(aegis_process_t *proc, uint64_t va)
              * r==-1: OOM allocating a page table → real fault for page 0,
              * end of readahead otherwise. */
             pmm_free_page(frame);
-            if (i == 0)
-                return (r == 1) ? 0 : -1;
+            if (i == 0) {
+                result = r == 1 ? 0 : -1;
+                break;
+            }
             if (r == -1)
                 break;
         }
     }
-    return 0;
+out:
+    if (borrowed)
+        spin_unlock(&s_bulk_lock);
+    return result;
 }
 
 int

@@ -166,10 +166,12 @@ static void ipc(void)
          CHECK(!sys3(SYS_ppoll, (long)set, 32, (long)zero)));
     long ep = sys3(SYS_epoll_create1, 0, 0, 0);
     CHECK(ep >= 0);
-    struct __attribute__((packed)) {
+    /* Zero these arrays in BSS. Large automatic initializers can lower
+     * to a libc memset in the freestanding guest on newer GCC. */
+    static struct __attribute__((packed)) {
         unsigned events;
         unsigned long data;
-    } ev[32] = {{0}}; /* x86-64 epoll_event ABI */
+    } ev[32]; /* x86-64 epoll_event ABI */
     for (int k = 0; k < 32; ++k) {
         ev[0].events = 1;
         ev[0].data = 100 + k;
@@ -189,7 +191,7 @@ static void ipc(void)
          CHECK(sys6(SYS_epoll_pwait, ep, (long)ev, 32, 0, 0, 0) == 1 &&
                ev[0].data == 131 && ev[0].events == 1));
     close_fd(ep);
-    unsigned long readfds[16] = {0};
+    static unsigned long readfds[16];
     CHECK(set[31].fd < 64);
     unsigned long bit = 1UL << set[31].fd;
     TIME("pselect-sparse", 4000,

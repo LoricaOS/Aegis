@@ -150,6 +150,9 @@ static void setup(void)
     file.i_size = LARGE_SIZE; /* sparse: no large allocation needed */
     memcpy(disk[INODE_TABLE] + (LARGE_INO - 1) * sizeof(file), &file, sizeof(file));
     file.i_size = 5;
+    file.i_generation = 23;
+    file.i_block[0] = 6;
+    memcpy(disk[6], "hello", 5);
     memcpy(disk[INODE_TABLE] + (SMALL_INO - 1) * sizeof(file), &file, sizeof(file));
 }
 
@@ -216,6 +219,18 @@ int main(int argc, char **argv)
     puts("small inode size: PASS");
     assert(ext2_file_size(0) == -1);
     puts("invalid inode size: PASS");
+
+    uint8_t readbuf[8];
+    memset(readbuf, 0x5a, sizeof(readbuf));
+    assert(ext2_inode_gen(SMALL_INO) == 23);
+    assert(ext2_read_validated(SMALL_INO, readbuf, 1, 8, 22) == EXT2_EGEN);
+    assert(ext2_read_validated(0, readbuf, 0, 8, 0) < 0);
+    assert(!host_locks && readbuf[0] == 0x5a);
+    assert(ext2_read_validated(SMALL_INO, readbuf, 1, 8, 23) == 4);
+    assert(!memcmp(readbuf, "elloZZZZ", 8));
+    assert(!ext2_read_validated(SMALL_INO, readbuf, 5, 8, 23));
+    assert(!host_locks && !memcmp(readbuf, "elloZZZZ", 8));
+    puts("ext2 generation, EOF, error paths and lock release: PASS");
 
     vfs_file_t f;
     assert(vfs_open("/large", VFS_O_WRONLY | VFS_O_APPEND, 0, &f) == 0);
