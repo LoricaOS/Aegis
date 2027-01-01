@@ -65,6 +65,7 @@ static long sys3(long n, long a, long b, long c) { return sys6(n, a, b, c, 0, 0,
 #define SYS_rt_sigreturn 139
 #define SYS_sigaltstack  132
 #define SYS_memfd_create     279
+#define SYS_ftruncate        46
 #define SYS_madvise          233
 #define SYS_mlock            228
 #define SYS_munlock          229
@@ -150,6 +151,7 @@ static long sys3(long n, long a, long b, long c) { return sys6(n, a, b, c, 0, 0,
 #define SYS_rt_sigreturn 15
 #define SYS_sigaltstack  131
 #define SYS_memfd_create     319
+#define SYS_ftruncate        77
 #define SYS_madvise          28
 #define SYS_mlock            149
 #define SYS_munlock          150

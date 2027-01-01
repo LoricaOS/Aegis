@@ -259,7 +259,9 @@ vfork_is_frozen(uint32_t tgid)
 static inline int
 task_pickable(aegis_task_t *t, int me)
 {
-    return t != &s_run_sentinel &&
+    /* A task about to block is still linked so RR can start from its
+     * successor. Never pick it on wraparound instead of runnable work. */
+    return t != &s_run_sentinel && t->state == TASK_RUNNING &&
            (t->on_cpu < 0 || t->on_cpu == me) &&
            !(t->is_user && vfork_is_frozen(((aegis_process_t *)t)->tgid));
 }
@@ -292,13 +294,13 @@ rr_run_list_next_locked(aegis_task_t *cur)
      * ~5x slower at smp2. Two round-robin passes from `start`:
      *
      *  Pass 1 — OWN CORE (last_cpu == me): warm cache/TLB, no cross-core cost.
-     *  Pass 2 — STEAL, but ONLY a task whose home core is right now running a
-     *  DIFFERENT non-idle task (so the owner won't reclaim it soon). A task whose
-     *  home core is idle is left for that core's own pass 1 — this is exactly
-     *  what keeps a lone task from bouncing. home < 0 (never ran) is free to grab.
+     *  Pass 2 — STEAL work from a core running a different non-idle task
+     *  or take a task without a home core (home < 0).
      *
-     * A task waits at most ~one tick for its home core, so pass 2's restraint
-     * never starves it. Nothing pickable → this CPU's idle. */
+     * On ticks and yields, leave an idle owner's work for its own pass 1,
+     * keeping a lone task from bouncing. When the caller leaves the run
+     * list, remember the first such peer as a last resort. Idling both
+     * cores until the next tick would stall each blocking IPC handoff. */
     aegis_task_t *t = start;
     do {
         if (task_pickable(t, me) && t->last_cpu == me)
@@ -306,6 +308,7 @@ rr_run_list_next_locked(aegis_task_t *cur)
         t = t->next_run;
     } while (t != start);
 
+    aegis_task_t *handoff = NULL;
     t = start;
     do {
         if (task_pickable(t, me)) {
@@ -314,6 +317,8 @@ rr_run_list_next_locked(aegis_task_t *cur)
             if (!steal && home < (int)MAX_CPUS) {
                 aegis_task_t *hc = (aegis_task_t *)g_percpu[home].current_task;
                 steal = (hc && !hc->is_idle && hc != t);
+                if (!handoff && hc && hc->is_idle && cur && cur->state != TASK_RUNNING)
+                    handoff = t;
             }
             if (steal) {
                 t->last_cpu = (int16_t)me;  /* migrate: this core is its new home */
@@ -323,7 +328,11 @@ rr_run_list_next_locked(aegis_task_t *cur)
         t = t->next_run;
     } while (t != start);
 
-    return this_cpu_idle();   /* nothing pickable — this CPU's idle */
+    if (handoff) {
+        handoff->last_cpu = (int16_t)me;
+        return handoff;
+    }
+    return this_cpu_idle();
 }
 
 /* ── Fair policy ───────────────────────────────────────────────────────────
@@ -601,11 +610,39 @@ run_list_next_locked(aegis_task_t *cur)
          : fair_pick_next_locked(cur);
 }
 
-static void
-sched_put_prev_locked(aegis_task_t *task)
+/* Tick and voluntary yield both finish a slice and select its successor.
+ * RR keeps the current task linked. Fair normally queues it by vruntime. */
+static aegis_task_t *
+sched_reschedule_locked(aegis_task_t *task)
 {
-    if (s_sched_policy == SCHED_POLICY_FAIR)
-        fair_put_prev_locked(task);
+    int me = (int)percpu_self()->cpu_id;
+    if (s_sched_policy == SCHED_POLICY_RR) {
+        /* No peer can take a slice when the current task is the sole
+         * member of the circular queue. Still respect vfork freezes. */
+        if (task && task->next_run == &s_run_sentinel &&
+            task->prev_run == &s_run_sentinel && task->last_cpu == me &&
+            task_pickable(task, me))
+            return task;
+        return rr_run_list_next_locked(task);
+    }
+
+    fair_runq_t *rq = &s_fair_rq[me];
+    if (task && task->state == TASK_RUNNING && !task->is_idle &&
+        !task->sched_queued && task->on_cpu == me && task->last_cpu == me &&
+        !rq->head && task_pickable(task, me)) {
+        /* The local queue would contain just this task. A pickable local
+         * task always precedes stealing. Apply the same elapsed service,
+         * wakeup floor and empty-queue frontier as insert + take, without
+         * linking the task and immediately unlinking it under sched_lock. */
+        fair_account_current_locked(task);
+        if (task->sched_vruntime < rq->min_vruntime)
+            task->sched_vruntime = rq->min_vruntime;
+        rq->min_vruntime = task->sched_vruntime;
+        task->sched_exec_start = arch_clock_mono_ns();
+        return task;
+    }
+    fair_put_prev_locked(task);
+    return fair_pick_next_locked(task);
 }
 
 static void
@@ -1251,11 +1288,8 @@ sched_block_locked(irqflags_t fl)
 
     old->state = TASK_BLOCKED;
 
-    /* Pick the next runnable task, skipping any running on another CPU, from
-     * old's run-list position (round-robin preserved).  Must run BEFORE
-     * removing old so run_list_next_locked starts from old->next_run.  If old
-     * is the only candidate it returns, fall back to this CPU's idle (old is
-     * about to block and must not be switched to). */
+    /* Pick before unlinking old so round-robin starts at old->next_run.
+     * Its blocked state excludes old even if the walk wraps around. */
     aegis_task_t *next = run_list_next_locked(old);
     run_list_remove_locked(old);
 
@@ -1455,20 +1489,12 @@ sched_yield_to_next(void)
     irqflags_t fl = spin_lock_irqsave(&sched_lock);
 
     aegis_task_t *old = sched_current();
-    /* Fair tasks are not queued while executing. Account and return the
-     * yielding task to its local queue before selecting its successor. */
-    sched_put_prev_locked(old);
-    /* old may or may not still be in the run list (zombie callers remove
-     * it before invoking us).  run_list_next_locked handles both, and
-     * falls back to the idle task when the run list is empty. */
-    aegis_task_t *next = run_list_next_locked(old);
+    /* Zombie callers have already removed themselves from the run list. */
+    aegis_task_t *next = sched_reschedule_locked(old);
     if (next == (aegis_task_t *)0)
         panic_halt("[SCHED] FAIL: sched_yield_to_next with no runnable task and no idle task");
     if (next == old) {
-        /* Only one runnable task (old itself) — nothing to switch to.
-         * Caller is expected to have removed old from the run list before
-         * calling; if we end up with old still as the only option, just
-         * return and let the original context continue. */
+        /* The current task won the next slice. */
         spin_unlock_irqrestore(&sched_lock, fl);
         return;
     }
@@ -1578,12 +1604,7 @@ sched_tick(void)
     }
 
     aegis_task_t *old = cur;
-    /* Return the current task to its policy queue, then choose the next task.
-     * Round-robin keeps the current task linked and rotates from its successor;
-     * fair scheduling accounts runtime, inserts it by vruntime, and takes the
-     * least-served task.  Neither policy scans blocked/zombie/stopped tasks. */
-    sched_put_prev_locked(old);
-    aegis_task_t *next = run_list_next_locked(old);
+    aegis_task_t *next = sched_reschedule_locked(old);
     if (next == (aegis_task_t *)0 || next == old) {
         /* Nothing else runnable — stay on `cur`. */
         spin_unlock(&sched_lock);

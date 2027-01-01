@@ -519,29 +519,31 @@ static uint64_t pmm_alloc_scan(uint64_t start_pg, uint64_t end_pg,
         return 0;
     uint64_t start_byte = start_pg / 8;
     uint64_t end_byte   = (end_pg + 7) / 8;
-    uint64_t nbytes     = end_byte - start_byte;
+    uint64_t first = hint_byte ? *hint_byte : start_byte;
+    if (first < start_byte || first >= end_byte)
+        first = start_byte;
 
-    uint64_t h = 0;
-    if (hint_byte) {
-        h = *hint_byte;
-        if (h < start_byte || h >= end_byte)
-            h = start_byte;
-        h -= start_byte;                       /* relative to the range */
-    }
-
-    for (uint64_t k = 0; k < nbytes; k++) {
-        uint64_t rb = h + k;
-        if (rb >= nbytes)
-            rb -= nbytes;                      /* wrap within the range */
-        uint64_t i = start_byte + rb;
-        if (s_bitmap[i] == 0xFF)
-            continue;
-        for (int bit = 0; bit < 8; bit++) {
-            if (s_bitmap[i] & (1U << bit))
+    /* Search from the hint to the end, then wrap exactly once. Skip
+     * groups of 64 occupied frames, especially on first-fit DMA scans. */
+    for (int pass = 0; pass < 2; ++pass) {
+        uint64_t begin = pass ? start_byte : first;
+        uint64_t limit = pass ? first : end_byte;
+        for (uint64_t i = begin; i < limit; ++i) {
+            unsigned avail = s_bitmap[i] ^ 0xffu;
+            if (!avail) {
+                if (limit - i >= 8) {
+                    uint64_t word;
+                    __builtin_memcpy(&word, s_bitmap + i, sizeof(word));
+                    if (word == UINT64_MAX) i += 7;
+                }
                 continue;
-            uint64_t pg = i * 8 + (uint64_t)bit;
-            if (pg < start_pg || pg >= end_pg)
-                continue;                      /* outside the requested range */
+            }
+            if (i == start_byte)
+                avail &= 0xffu << (start_pg & 7);
+            if (!avail) continue;
+            unsigned bit = __builtin_ctz(avail);
+            uint64_t pg = i * 8 + bit;
+            if (pg >= end_pg) continue;
             s_bitmap[i] |= (uint8_t)(1U << bit);
             s_free_pages--;
             /* Fresh allocation: implicit refcount 1 (not stored). */
@@ -700,6 +702,49 @@ uint16_t pmm_page_refcount(uint64_t addr)
     return cur == 0 ? 1 : cur;          /* 0 slot → implicit single owner */
 }
 
+/* Drop exactly one reference to a managed frame under pmm_lock.
+ * A clear bitmap bit is diagnostic only. Never print while locked. */
+static int
+release_frame_locked(uint64_t idx)
+{
+    uint8_t bit = (uint8_t)(1U << (idx % 8));
+    if (!(s_bitmap[idx / 8] & bit)) {
+        /* Not allocated — MMIO mapped into user space, or a double-free.
+         * Silently skip (MMIO pages are legitimately freed at process exit).
+         * MMIO physical addresses are already filtered out above (idx >=
+         * s_scan_max_pages), so a managed-RAM page that is bitmap-clear here is
+         * almost certainly a genuine double-free (or a free of a never-allocated
+         * page) — a wrong-physical-frame producer once the frame is recycled. */
+        if (s_pmm_acct) s_acct_dblfree++;      /* T1 accounting (pmm_lock held) */
+        return -1;
+    }
+    /* Refcount: only the last owner actually frees the page. An allocated page
+     * absent from the table has the implicit refcount 1, so this is the common
+     * 1→free path; shared pages (count >= 2) just decrement, and drop out of
+     * the table when they return to a single owner. */
+    uint16_t cur = refcount_get(idx);
+    if (cur <= 1) {
+        /* Single (or implicit single) owner → free the page. */
+        if (cur == 1)
+            refcount_set(idx, 0);              /* shouldn't be stored, defensive */
+        s_bitmap[idx / 8] &= (uint8_t)~bit;
+        s_free_pages++;
+        /* Only a final release creates a hole below the allocation hint.
+         * Decrementing a shared reference leaves the page occupied. */
+        if (idx / 8 < s_alloc_hint_byte)
+            s_alloc_hint_byte = idx / 8;
+        if (s_pmm_acct) s_acct_frees++;        /* T1 accounting (pmm_lock held) */
+    } else {
+        uint16_t nv = (uint16_t)(cur - 1);
+        if (nv == 1)
+            refcount_set(idx, 0);              /* back to implicit single owner */
+        else
+            refcount_set(idx, nv);
+        if (s_pmm_acct) s_acct_unrefs++;       /* T1 accounting (pmm_lock held) */
+    }
+    return 0;
+}
+
 void pmm_free_page(uint64_t addr)
 {
     if (addr & (PAGE_SIZE - 1)) {
@@ -714,52 +759,46 @@ void pmm_free_page(uint64_t addr)
         return;
     }
     irqflags_t fl  = spin_lock_irqsave(&pmm_lock);
-    uint8_t    bit = (uint8_t)(1U << (idx % 8));
-    if (!(s_bitmap[idx / 8] & bit)) {
-        /* Not allocated — MMIO mapped into user space, or a double-free.
-         * Silently skip (MMIO pages are legitimately freed at process exit).
-         * MMIO physical addresses are already filtered out above (idx >=
-         * s_scan_max_pages), so a managed-RAM page that is bitmap-clear here is
-         * almost certainly a genuine double-free (or a free of a never-allocated
-         * page) — a wrong-physical-frame producer once the frame is recycled. */
-        if (s_pmm_acct) s_acct_dblfree++;      /* T1 accounting (pmm_lock held) */
-        spin_unlock_irqrestore(&pmm_lock, fl);
-        if (s_pmm_debug) {
-            /* Diagnostic only (gated OFF by default → oracle-safe). Emit AFTER
-             * releasing pmm_lock: printk + the frame-pointer walk must not run
-             * under the leaf lock. __builtin_frame_address(0) gives this frame's
-             * rbp; print_backtrace_from symbolizes the chain to the caller. */
-            printk("[PMM] WARN: double-free / free of unallocated page phys=0x%lx\n",
-                   addr);
-            print_backtrace_from((uint64_t)(uintptr_t)__builtin_frame_address(0), 12);
-        }
-        return;
-    }
-    /* Refcount: only the last owner actually frees the page. An allocated page
-     * absent from the table has the implicit refcount 1, so this is the common
-     * 1→free path; shared pages (count >= 2) just decrement, and drop out of
-     * the table when they return to a single owner. */
-    uint16_t cur = refcount_get(idx);
-    if (cur <= 1) {
-        /* Single (or implicit single) owner → free the page. */
-        if (cur == 1)
-            refcount_set(idx, 0);              /* shouldn't be stored, defensive */
-        s_bitmap[idx / 8] &= (uint8_t)~bit;
-        s_free_pages++;
-        if (s_pmm_acct) s_acct_frees++;        /* T1 accounting (pmm_lock held) */
-    } else {
-        uint16_t nv = (uint16_t)(cur - 1);
-        if (nv == 1)
-            refcount_set(idx, 0);              /* back to implicit single owner */
-        else
-            refcount_set(idx, nv);
-        if (s_pmm_acct) s_acct_unrefs++;       /* T1 accounting (pmm_lock held) */
-    }
-    /* A free below the hint creates a free page the next-fit scan would skip;
-     * pull the hint back so it's reconsidered. */
-    if (idx / 8 < s_alloc_hint_byte)
-        s_alloc_hint_byte = idx / 8;
+    int rc = release_frame_locked(idx);
     spin_unlock_irqrestore(&pmm_lock, fl);
+    if (rc == 0) return;
+    if (s_pmm_debug) {
+        /* Diagnostic only (gated OFF by default → oracle-safe). Emit AFTER
+         * releasing pmm_lock: printk + the frame-pointer walk must not run
+         * under the leaf lock. __builtin_frame_address(0) gives this frame's
+         * rbp; print_backtrace_from symbolizes the chain to the caller. */
+        printk("[PMM] WARN: double-free / free of unallocated page phys=0x%lx\n",
+               addr);
+        print_backtrace_from((uint64_t)(uintptr_t)__builtin_frame_address(0), 12);
+    }
+}
+
+/* Expected input is an array of aligned, detached frames. Repeated
+ * addresses are separate references. Bound the time in this leaf lock,
+ * and use the single-page diagnostic path when tracing is enabled. */
+void
+pmm_free_batch(const uint64_t frames[], unsigned count)
+{
+    unsigned i = 0;
+    while (i < count) {
+        if (count - i == 1 || s_pmm_debug) {
+            pmm_free_page(frames[i++]);
+            continue;
+        }
+        unsigned n = count - i > 64 ? 64 : count - i;
+        irqflags_t fl = spin_lock_irqsave(&pmm_lock);
+        for (unsigned j = 0; j < n; ++j) {
+            uint64_t addr = frames[i++];
+            if (addr & (PAGE_SIZE - 1)) {
+                spin_unlock_irqrestore(&pmm_lock, fl);
+                panic_halt("[PMM] FAIL: pmm_free_batch called with unaligned addr");
+            }
+            uint64_t idx = addr / PAGE_SIZE;
+            if (idx < s_scan_max_pages)
+                release_frame_locked(idx);
+        }
+        spin_unlock_irqrestore(&pmm_lock, fl);
+    }
 }
 
 /*

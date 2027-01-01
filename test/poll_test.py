@@ -41,8 +41,13 @@ static const void *short_copy;
 #define UACCESS_H
 #define ARCH_H
 #define USER_ADDR_MAX UINT64_C(0x00007fffffffffff)
-#define copy_to_user(dst, src, n) ((void)(dst), (void)(src), (n))
+static uintptr_t user_set;
+static uint64_t user_bytes;
+static int denied, short_write, unmap_on_wake, wait_pins;
+static waitq_t fd_queue;
 int uaccess_range_accessible(uint64_t p, uint64_t n, uint32_t prot) {
+    if (user_set && p == user_set)
+        return n == user_bytes && (!denied || prot != (unsigned)denied);
     return !n || (p == (uintptr_t)&event && n == sizeof(event)) ||
            (prot != 2 && (p == (uintptr_t)wrapper || p == (uintptr_t)ts) && n == 16);
 }
@@ -55,9 +60,14 @@ static uint64_t copy_from_user(void *dst, const void *src, uint64_t n) {
     memcpy(dst, src, n - residual);
     return residual;
 }
+static uint64_t copy_to_user(void *dst, const void *src, uint64_t n) {
+    assert(uaccess_range_accessible((uintptr_t)dst, n, 2));
+    memcpy(dst, src, n - short_write);
+    return short_write;
+}
 #include "kernel/mm/uaccess_user.h"
 
-/* Run the real wait loops with no fds. A timer wake advances the clock. */
+/* Run the real wait loops. A timer wake advances the clock. */
 static uint64_t ticks = 100, step = 1;
 static uint64_t mono_ns, ns_step = 10000000;
 static unsigned blocks;
@@ -79,11 +89,29 @@ void waitq_remove(waitq_t *q, waitq_entry_t *entry) {
 void waitq_wake_all(waitq_t *q) { (void)q; }
 static void sched_block(void) {
     assert(++blocks < 10 && g_timer_waitq.head);
+    if (unmap_on_wake) {
+        assert(wait_pins == 1 && fd_queue.head);
+        denied = 1;
+    }
     ticks += step;
     mono_ns += ns_step;
 }
 int fd_waitq_pin(int fd, fd_pin_t *pin) { (void)fd; (void)pin; assert(0); return 0; }
-void fd_waitq_unpin(fd_pin_t *pin) { (void)pin; assert(0); }
+void fd_waitq_unpin(fd_pin_t *pin) {
+    assert(wait_pins == 1 && pin->q == &fd_queue && !fd_queue.head);
+    fd_table_unpin_object(&pin->object);
+}
+static int is_ready;
+static void dup_watch(void *p) { assert(!p && !wait_pins); wait_pins++; }
+static void close_watch(void *p) { assert(!p && !fd_queue.head && wait_pins == 1); wait_pins--; }
+static waitq_t *queue_watch(void *p) { assert(!p && wait_pins == 1); return &fd_queue; }
+static uint16_t poll_watch(void *p) {
+    assert(!p && wait_pins == 1 && fd_queue.head); /* register before checking */
+    return is_ready;
+}
+static const vfs_ops_t watched = {
+    .poll = poll_watch, .dup = dup_watch, .close = close_watch, .get_waitq = queue_watch
+};
 static uint32_t epoll_compute_readiness(uint32_t fd, aegis_process_t *proc) {
     (void)fd; (void)proc;
     assert(0); /* Empty watch list. */
@@ -91,7 +119,7 @@ static uint32_t epoll_compute_readiness(uint32_t fd, aegis_process_t *proc) {
 }
 uint64_t sys_poll(uint64_t, uint64_t, uint64_t);
 '''
-for name in ("fd_table_pin", "fd_table_unpin", "fd_table_install"):
+for name in ("pin_slot", "fd_table_pin", "fd_table_unpin", "fd_table_pin_object", "fd_table_unpin_object", "fd_table_install"):
     program += kernel_function("kernel/fs/fd_table.c", name)
 for name in ("epoll_alloc", "epoll_free", "epoll_open_fd", "epoll_id_from_file",
              "epoll_get", "epoll_ctl_impl", "epoll_wait_impl"):
@@ -124,6 +152,58 @@ int main(void)
     assert(!s_epoll[0].in_use && !table.fds[0].ops);
     assert(sys_epoll_create1(0) == 0);
     assert(table.fds[0].ops == &s_epoll_ops && !table.fds[0].flags);
+    /* Exercise both the maximum size and an array unmapped during sleep.
+     * The mocks accept only full, correctly directed array transfers. */
+    k_pollfd_t set[64];
+    for (int i = 0; i < 64; ++i) set[i] = (k_pollfd_t){-1, POLLIN, 0xffff};
+    set[0].fd = 0;
+    set[63].fd = 1;
+    user_set = (uintptr_t)set;
+    user_bytes = sizeof(set);
+    assert(sys_poll(UINT64_MAX, 0, 0) == SYS_ERR(EFAULT));
+    assert(sys_poll(user_set, 65, 0) == SYS_ERR(EINVAL));
+    assert(sys_poll(user_set, 64, 0) == 2);
+    assert(set[0].revents == POLLIN && set[63].revents == POLLNVAL);
+    for (int i = 1; i < 63; ++i) assert(set[i].fd == -1 && !set[i].revents);
+    short_copy = set;
+    assert(sys_poll(user_set, 64, 0) == SYS_ERR(EFAULT));
+    short_copy = NULL;
+    short_write = 1;
+    assert(sys_poll(user_set, 64, 0) == SYS_ERR(EFAULT));
+    short_write = 0;
+    for (denied = 1; denied <= 2; ++denied)
+        assert(sys_poll(user_set, 64, 0) == SYS_ERR(EFAULT));
+    denied = 0;
+    table.fds[0].ops = &watched;
+    user_bytes = sizeof(set[0]);
+    is_ready = POLLIN;
+    assert(sys_poll(user_set, 1, UINT64_MAX) == 1 && !blocks);
+    assert(!wait_pins && !fd_queue.head);
+    is_ready = 0;
+    short_write = 1;
+    assert(sys_poll(user_set, 1, UINT64_MAX) == SYS_ERR(EFAULT) && !blocks);
+    assert(!wait_pins && !fd_queue.head);
+    short_write = 0;
+    interrupted = 1;
+    assert(sys_poll(user_set, 1, UINT64_MAX) == SYS_ERR(EINTR) && blocks == 1);
+    assert(!wait_pins && !g_timer_waitq.head && !fd_queue.head);
+    blocks = interrupted = 0;
+    unmap_on_wake = 1;
+    assert(sys_poll(user_set, 1, UINT64_MAX) == SYS_ERR(EFAULT));
+    assert(blocks == 1 && !wait_pins && !g_timer_waitq.head && !fd_queue.head);
+    denied = unmap_on_wake = blocks = 0;
+    table.fds[0].ops = &s_epoll_ops;
+    /* Sparse select, including a set bit beyond nfds in the final byte. */
+    k_fd_set sparse = {{1, 1 | 128}};
+    user_set = (uintptr_t)&sparse;
+    user_bytes = 9;
+    table.fds[64].ops = &s_epoll_ops;
+    assert(sys_select(65, user_set, 0, 0, timeout) == 2);
+    assert(sparse.w[0] == 1 && sparse.w[1] == 1);
+    sparse.w[0] = UINT64_MAX;
+    assert(sys_select(65, user_set, 0, 0, timeout) == SYS_ERR(EINVAL));
+    table.fds[64].ops = NULL;
+    user_set = 0;
     assert(sys_epoll_create1(0x80000) == 1);
     assert(table.fds[1].ops == &s_epoll_ops && table.fds[1].flags == VFS_FD_CLOEXEC);
     for (unsigned i = 2; i < PROC_MAX_FDS; ++i) table.fds[i].ops = &s_epoll_ops;

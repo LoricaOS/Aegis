@@ -57,7 +57,7 @@ static uint64_t copy_to_user(void *dst, const void *src, uint64_t n) {
     return 0;
 }
 '''
-for name in ("fd_table_pin", "fd_table_unpin", "fd_table_advance_offset", "fd_table_set_offset"):
+for name in ("pin_slot", "fd_table_pin", "fd_table_unpin", "fd_table_advance_offset", "fd_table_set_offset"):
     program += kernel_function("kernel/fs/fd_table.c", name)
 program += kernel_function("kernel/syscall/sys_dir.c", "sys_getdents64")
 program += kernel_function("kernel/syscall/sys_file.c", "sys_lseek")

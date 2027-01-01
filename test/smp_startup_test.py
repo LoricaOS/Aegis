@@ -122,3 +122,44 @@ int main(void) {
 '''
 run_host_c(program, "-I", arch, "-O2", "-fsanitize=undefined", "-fno-sanitize-recover=all")
 print("x86 idle IPI targeting, busy ICR, IRQ state and EOI before idle-only scheduling: ok")
+
+# Exhaust sparse topologies including disabled slots, a high AP, and the BSP.
+program = r'''
+#include <assert.h>
+#include "tlb.h"
+#define MAX_CPUS 1024
+static uint32_t g_smp_cpu_count, g_cpu_count;
+static uint8_t g_ap_online[MAX_CPUS];
+static uint64_t g_cpu_cr3[MAX_CPUS];
+''' + kernel_function(arch / "tlb.c", "tlb_target_mask") + r'''
+int main(void) {
+    for (unsigned slots = 2; slots <= TLB_MAX_SHOOTDOWN_CPUS; ++slots) {
+        g_smp_cpu_count = slots;
+        uint64_t online = 0, match = 0;
+        g_cpu_count = 0;
+        for (unsigned i = 0; i < 64; ++i) {
+            g_ap_online[i] = i < slots && (i % 3 == 0 || i == slots - 1);
+            g_cpu_cr3[i] = i % 2 ? 4096 : 8192;
+            if (g_ap_online[i]) {
+                ++g_cpu_count;
+                online |= 1ULL << i;
+                if (g_cpu_cr3[i] == 4096) match |= 1ULL << i;
+            }
+        }
+        for (unsigned i = 0; i < slots; ++i) {
+            if (!g_ap_online[i]) continue;
+            uint64_t other = ~(1ULL << i);
+            assert(tlb_target_mask(i, TLB_TARGET_ALL) == (online & other));
+            assert(tlb_target_mask(i, 4096) == (match & other));
+            assert(tlb_target_mask(i, 8192) == (online & ~match & other));
+            assert(!tlb_target_mask(i, 12288));
+        }
+        g_smp_cpu_count = 0;
+        assert(tlb_target_mask(0, TLB_TARGET_ALL) == (online & ~1ULL));
+        g_smp_cpu_count = MAX_CPUS;
+        assert(tlb_target_mask(0, TLB_TARGET_ALL) == (online & ~1ULL));
+    }
+}
+'''
+run_host_c(program, "-I", arch)
+print("Sparse TLB targets and full-width fallback: ok")

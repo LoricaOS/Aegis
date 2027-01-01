@@ -57,6 +57,13 @@ typedef struct {
     uint8_t    referenced;
 } fd_table_pin_t;
 
+/* Readiness and wait queues use only these two fields. No offset, flags
+ * or capability metadata, so this cannot be used for an I/O decision. */
+typedef struct {
+    const vfs_ops_t *ops;
+    void *priv;
+} fd_object_pin_t;
+
 #define FD_TABLE_MAGIC   0xFD7AB1EEu
 #define FD_TABLE_POISON  0xDEADFD7Au
 
@@ -68,6 +75,8 @@ fd_table_t *fd_table_copy(fd_table_t *src);
 int fd_table_install(fd_table_t *t, const vfs_file_t *file);
 int  fd_table_pin(fd_table_t *t, int fd, fd_table_pin_t *out);
 void fd_table_unpin(fd_table_pin_t *pin);
+int  fd_table_pin_object(fd_table_t *t, int fd, fd_object_pin_t *out);
+void fd_table_unpin_object(fd_object_pin_t *pin);
 void fd_table_advance_offset(fd_table_t *t, int fd,
                              const fd_table_pin_t *pin, uint64_t delta);
 void fd_table_set_offset(fd_table_t *t, int fd,

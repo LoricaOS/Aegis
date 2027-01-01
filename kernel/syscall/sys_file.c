@@ -214,28 +214,8 @@ sys_open(uint64_t arg1, uint64_t arg2, uint64_t arg3)
         return SYS_ERR(ENOCAP);
 
     char kpath[256] = {0};
-    /* arg3 = mode: applied only when O_CREAT actually creates the file.
-     * Threaded through so e.g. herald-installed executables land 0755. */
-    if (!user_ptr_readable(arg1, 1))
+    if (copy_user_string(kpath, arg1, sizeof(kpath)) < 0)
         return SYS_ERR(EFAULT);
-    /* Copy byte-by-byte until null terminator — never read past the string.
-     * A bulk 256-byte copy can cross a page boundary if the path string is
-     * placed near the end of the mapped user stack (e.g. argv[1] from execve
-     * is placed within 256 bytes of USER_STACK_TOP), causing a kernel #PF.
-     * Stopping at the null avoids reading into the unmapped page above the stack. */
-    {
-        uint64_t i;
-        for (i = 0; i < 255; i++) {
-            if (!user_ptr_readable(arg1 + i, 1))
-                return SYS_ERR(EFAULT);
-            char c = 0;
-            if (copy_from_user(&c, (const void *)(uintptr_t)(arg1 + i), 1) != 0)
-                return SYS_ERR(EFAULT);
-            kpath[i] = c;
-            if (c == '\0') break;
-        }
-        kpath[255] = '\0';
-    }
     return open_kernel_path(kpath, arg2, arg3);
 }
 
@@ -255,15 +235,8 @@ uint64_t
 sys_openat(uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4)
 {
     char path[256] = {0};
-    uint32_t i;
-    for (i = 0; i < sizeof(path) - 1; i++) {
-        if (!user_ptr_readable(arg2 + i, 1))
-            return SYS_ERR(EFAULT);
-        if (copy_from_user(&path[i], (const void *)(uintptr_t)(arg2 + i), 1) != 0)
-            return SYS_ERR(EFAULT);
-        if (path[i] == '\0') break;
-    }
-    path[sizeof(path) - 1] = '\0';
+    if (copy_user_string(path, arg2, sizeof(path)) < 0)
+        return SYS_ERR(EFAULT);
     if (path[0] == '/' || (int64_t)(int32_t)arg1 == -100)
         return open_kernel_path(path, arg3, arg4);
     if (path[0] == '\0')
@@ -340,51 +313,26 @@ sys_openat(uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4)
 int
 stat_copy_path(uint64_t user_ptr, char *out, uint32_t bufsz)
 {
-    /* bufsz is uint32 and the loop runs to `bufsz - 1`, so a zero bufsz would
-     * underflow to 0xFFFFFFFF iterations of OOB writes. Not reachable today
-     * (every caller passes a compile-time sizeof), but the guard costs nothing
-     * and the next runtime-bufsz caller would not think to add it. (audit L3) */
-    if (bufsz == 0)
-        return -EINVAL;
-    uint32_t i;
-    /* user_ptr_valid walks page tables; cache the validated page so a
-     * path costs at most two walks, not one per byte. */
-    uint64_t valid_pg = ~0ULL;
-    for (i = 0; i < bufsz - 1; i++) {
-        uint8_t c = 0;
-        uint64_t pg = (user_ptr + i) & ~0xFFFULL;
-        if (pg != valid_pg) {
-            if (!user_ptr_readable(user_ptr + i, 1))
-                return -EFAULT;
-            valid_pg = pg;
-        }
-        if (copy_from_user(&c, (const void *)(uintptr_t)(user_ptr + i), 1) != 0)
-            return -EFAULT;
-        out[i] = (char)c;
-        if (c == 0) {
-            /* Resolve relative paths against proc->cwd, matching sys_open, so
-             * stat/access/lstat work after chdir (tinysshd stats a relative
-             * "authorized_keys"). */
-            if (out[0] != '/' && out[0] != '\0') {
-                aegis_process_t *proc = current_proc();
-                char tmp[256];
-                uint32_t n = 0, k;
-                for (k = 0; proc->cwd[k] && n < sizeof(tmp) - 1; k++)
-                    tmp[n++] = proc->cwd[k];
-                if (n == 0)                          tmp[n++] = '/';
-                if (tmp[n - 1] != '/' && n < sizeof(tmp) - 1) tmp[n++] = '/';
-                for (k = 0; out[k] && n < sizeof(tmp) - 1; k++)
-                    tmp[n++] = out[k];
-                tmp[n] = '\0';
-                for (k = 0; k <= n && k < bufsz; k++) out[k] = tmp[k];
-                out[bufsz - 1] = '\0';
-            }
-            return 0;
-        }
+    int rc = copy_path_from_user(out, user_ptr, bufsz);
+    if (rc) return rc;
+    /* Resolve relative paths against proc->cwd, matching sys_open, so
+     * stat/access/lstat work after chdir (tinysshd stats a relative
+     * "authorized_keys"). */
+    if (out[0] != '/' && out[0] != '\0') {
+        aegis_process_t *proc = current_proc();
+        char tmp[256];
+        uint32_t n = 0, k;
+        for (k = 0; proc->cwd[k] && n < sizeof(tmp) - 1; k++)
+            tmp[n++] = proc->cwd[k];
+        if (n == 0)                          tmp[n++] = '/';
+        if (tmp[n - 1] != '/' && n < sizeof(tmp) - 1) tmp[n++] = '/';
+        for (k = 0; out[k] && n < sizeof(tmp) - 1; k++)
+            tmp[n++] = out[k];
+        tmp[n] = '\0';
+        for (k = 0; k <= n && k < bufsz; k++) out[k] = tmp[k];
+        out[bufsz - 1] = '\0';
     }
-    out[bufsz - 1] = '\0';
-    /* Loop completed without finding null — path was truncated */
-    return -ENAMETOOLONG;
+    return 0;
 }
 
 /*
@@ -1117,38 +1065,13 @@ sys_getrusage(uint64_t who, uint64_t ubuf)
     return SYS_ERR(ENOSYS);
 }
 
-/*
- * copy_path_from_user — copy a null-terminated path string from user space.
- *
- * Uses the same byte-by-byte pattern as sys_open to avoid crossing unmapped
- * pages near the top of the user stack.  Returns 0 on success, -14 (EFAULT)
- * if any byte is in kernel space.
- */
+/* Unlike legacy open and exec, these callers reject a truncated path. */
 int
 copy_path_from_user(char *kpath, uint64_t user_ptr, uint32_t bufsz)
 {
-    if (bufsz == 0)
-        return -EINVAL;                 /* `bufsz - 1` underflow — audit L3 */
-    uint32_t i;
-    /* user_ptr_valid walks page tables; cache the validated page so a
-     * path costs at most two walks, not one per byte. */
-    uint64_t valid_pg = ~0ULL;
-    for (i = 0; i < bufsz - 1; i++) {
-        uint64_t pg = (user_ptr + i) & ~0xFFFULL;
-        if (pg != valid_pg) {
-            if (!user_ptr_readable(user_ptr + i, 1))
-                return -EFAULT;
-            valid_pg = pg;
-        }
-        char c;
-        if (copy_from_user(&c, (const void *)(uintptr_t)(user_ptr + i), 1))
-            return -EFAULT;
-        kpath[i] = c;
-        if (c == '\0') return 0;
-    }
-    kpath[bufsz - 1] = '\0';
-    /* Loop completed without finding null — path was truncated */
-    return -ENAMETOOLONG;
+    int rc = copy_user_string(kpath, user_ptr, bufsz);
+    if (rc < 0) return rc;
+    return rc ? 0 : -ENAMETOOLONG;
 }
 
 /* copy_path_from_user + resolve a relative result against proc->cwd (as sys_open

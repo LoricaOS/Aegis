@@ -147,28 +147,16 @@ arch_xstate_activate(void)
     xstate_enable(g_xsave_mask);
 }
 
-static int
-cpuid_smap_supported(void)
-{
-    uint32_t eax, ebx, ecx, edx;
-    /* CPUID leaf 7, subleaf 0, EBX bit 20 = SMAP.
-     * cpuid overwrites all four registers; declare them all as outputs so
-     * the compiler does not assume EAX/ECX retain their input values.
-     * "0"(7) places leaf 7 in EAX (same register as output operand 0);
-     * "2"(0) places subleaf 0 in ECX (same register as output operand 2). */
-    __asm__ volatile (
-        "cpuid"
-        : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
-        : "0"(7), "2"(0)
-    );
-    (void)eax; (void)ecx; (void)edx;
-    return (ebx >> 20) & 1;
-}
+/* Enhanced REP MOVSB is a performance hint only. The exception handling
+ * and access checks are identical with either transfer width. */
+static int x86_erms;
 
 void
 arch_smap_init(void)
 {
-    if (!cpuid_smap_supported()) {
+    uint32_t features = xstate_cpuid(0, 0).eax >= 7 ? xstate_cpuid(7, 0).ebx : 0;
+    x86_erms = !!(features & (1u << 9));
+    if (!(features & (1u << 20))) {
         printk("[SMAP] WARN: not supported by CPU\n");
         return;
     }
@@ -232,60 +220,122 @@ arch_smep_init(void)
  * function call) to honor the arch.h "no call between stac/clac" rule.
  *
  * Returns the number of bytes NOT copied (0 = full success, Linux convention).
- * On a fault, rcx holds the remaining count at the faulting iteration. */
+ * On a fault, rcx holds the remaining element count at the faulting
+ * iteration. Convert it back to bytes before returning. */
 uint64_t
 __uaccess_copy(void *dst, const void *src, uint64_t len)
 {
-    uint64_t remaining = len;
+    /* Every transfer has one faulting instruction. A fixup resumes at
+     * label 2 with RCX, RSI and RDI exactly as the CPU left them. */
+#define UACCESS_MOVS(insn, count)                                       \
+    __asm__ volatile (                                                  \
+        "   test %3, %3\n"                                              \
+        "   jz 1f\n"                                                    \
+        "   stac\n"                                                     \
+        "1: " insn "\n"                                                 \
+        "2: test %3, %3\n"                                              \
+        "   jz 3f\n"                                                    \
+        "   clac\n"                                                     \
+        "3:\n"                                                          \
+        ".pushsection __ex_table,\"a\"\n"                               \
+        "   .align 8\n"                                                 \
+        "   .quad 1b, 2b\n"                                             \
+        ".popsection\n"                                                 \
+        : "+&c"(count), "+&D"(dst), "+&S"(src)                          \
+        : "r"(arch_smap_enabled)                                        \
+        : "memory", "cc")
+
     /* Futex comparisons and clear_child_tid need one aligned word load
      * and store. A fault skips the count clear and reports all four bytes. */
     if (len == 4 && !(((uintptr_t)dst | (uintptr_t)src) & 3)) {
-        __asm__ volatile (
-            "   test %3, %3\n"
-            "   jz 1f\n"
-            "   stac\n"
-            "1: movsl\n"
-            "   xor %%ecx, %%ecx\n"
-            "2: test %3, %3\n"
-            "   jz 3f\n"
-            "   clac\n"
-            "3:\n"
-            ".pushsection __ex_table,\"a\"\n"
-            "   .align 8\n"
-            "   .quad 1b, 2b\n"
-            ".popsection\n"
-            : "+c"(remaining), "+D"(dst), "+S"(src)
-            : "r"(arch_smap_enabled)
-            : "memory", "cc");
-        return remaining;
+        UACCESS_MOVS("movsl\n   xor %%ecx, %%ecx", len);
+        return len;
     }
-    if (arch_smap_enabled) {
-        __asm__ volatile (
-            "   stac\n"
-            "1: rep movsb\n"
-            "2: clac\n"
-            ".pushsection __ex_table,\"a\"\n"
-            "   .align 8\n"
-            "   .quad 1b\n"   /* fault_pc: the user-touching rep movsb        */
-            "   .quad 2b\n"   /* fixup_pc: clac + fall through (rcx=remaining) */
-            ".popsection\n"
-            : "+c"(remaining), "+D"(dst), "+S"(src)
-            :
-            : "memory");
-    } else {
-        __asm__ volatile (
-            "1: rep movsb\n"
-            "2:\n"
-            ".pushsection __ex_table,\"a\"\n"
-            "   .align 8\n"
-            "   .quad 1b\n"
-            "   .quad 2b\n"
-            ".popsection\n"
-            : "+c"(remaining), "+D"(dst), "+S"(src)
-            :
-            : "memory");
+    if (len == 8 && !(((uintptr_t)dst | (uintptr_t)src) & 7)) {
+        UACCESS_MOVS("movsq\n   xor %%ecx, %%ecx", len);
+        return len;
     }
-    return remaining;
+    /* ERMS helps short and differently aligned copies. For bulk data
+     * use words if the 8-byte alignments match outside the first 32
+     * bytes of a page delta, or when the destination follows
+     * the source by less than 16 bytes modulo a page. That last case can
+     * stall byte strings on a false 4 KiB alias even across user/kernel
+     * buffers. These are throughput hints, never permission checks. */
+    uintptr_t delta = ((uintptr_t)dst - (uintptr_t)src) & 4095;
+    int bulk_words = len >= 2048 && (delta < 16 || (delta >= 32 && !(delta & 7)));
+    if (x86_erms && !bulk_words) {
+        UACCESS_MOVS("rep movsb", len);
+        return len;
+    }
+    while (len) {
+        uint64_t bytes = len;
+        if (len >= 8) {
+            /* An aligned word never straddles pages. For misaligned
+             * buffers stop at either page boundary and finish the
+             * fragment with MOVSB. Even on a fault the byte prefix and
+             * residual are exact, including after a COW retry. */
+            if ((uintptr_t)src & 7) {
+                uint64_t left = 4096 - ((uintptr_t)src & 4095);
+                if (bytes > left) bytes = left;
+            }
+            if ((uintptr_t)dst & 7) {
+                uint64_t left = 4096 - ((uintptr_t)dst & 4095);
+                if (bytes > left) bytes = left;
+            }
+            if (bytes >= 8) {
+                uint64_t words = bytes / 8;
+                UACCESS_MOVS("rep movsq", words);
+                len -= bytes & ~7ULL;
+                if (words) return words * 8 + len;
+                bytes &= 7;
+                if (!bytes) continue;
+            }
+        }
+
+        uint64_t remaining = bytes;
+        UACCESS_MOVS("rep movsb", remaining);
+        len -= bytes;
+        if (remaining) return remaining + len;
+    }
+    return 0;
+#undef UACCESS_MOVS
+}
+
+/* A single SMAP window for a checked page fragment. Stop on the NUL
+ * itself: no second read of user memory, and no read past the string.
+ * Either faulting instruction returns zero via the common CLAC path. */
+uint64_t
+copy_string_chunk(char *dst, const char *src, uint64_t limit)
+{
+    if (!limit) return 0;
+    uint64_t used = 0;
+    __asm__ volatile (
+        "   test %[smap], %[smap]\n"
+        "   jz 1f\n"
+        "   stac\n"
+        "1: movzbl (%[src],%[used]), %%eax\n"
+        "2: movb %%al, (%[dst],%[used])\n"
+        "   inc %[used]\n"
+        "   test %%al, %%al\n"
+        "   jz 4f\n"
+        "   cmp %[limit], %[used]\n"
+        "   jb 1b\n"
+        "   jmp 4f\n"
+        "3: xor %[used], %[used]\n"
+        "4: test %[smap], %[smap]\n"
+        "   jz 5f\n"
+        "   clac\n"
+        "5:\n"
+        ".pushsection __ex_table,\"a\"\n"
+        "   .align 8\n"
+        "   .quad 1b, 3b\n"
+        "   .quad 2b, 3b\n"
+        ".popsection\n"
+        : [used] "+&r"(used)
+        : [src] "r"(src), [dst] "r"(dst), [limit] "r"(limit),
+          [smap] "r"(arch_smap_enabled)
+        : "rax", "memory", "cc");
+    return used;
 }
 
 /* ex_table entry layout must match the .quad pairs emitted above. */

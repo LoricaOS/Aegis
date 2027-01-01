@@ -64,6 +64,7 @@ jobs:
           python3 test/string_test.py
           python3 test/trace_test.py
           python3 test/iso_inputs_test.py
+          python3 test/runtime_harness_test.py
           python3 test/procfs_test.py
           python3 test/getdents_test.py
           python3 test/fat_time_test.py
@@ -72,7 +73,13 @@ jobs:
           python3 test/fcntl_test.py
           python3 test/pipe2_test.py
           python3 test/poll_test.py
+          python3 test/poll_wakeup_test.py
+          python3 test/fd_lifetime_static_test.py
+          python3 test/fd_snapshot_test.py
+          python3 test/futex_pool_test.py
           python3 test/net_link_test.py
+          python3 test/net_security_test.py
+          python3 test/tcp_audit_test.py
           python3 test/socket_uaccess_test.py
           python3 test/time_syscall_test.py
           python3 test/tty_pgrp_authority_test.py
@@ -127,9 +134,16 @@ jobs:
           python3 test/usb_debug_host_test.py
           python3 test/scsi_geometry_test.py
           python3 test/fs_security_test.py
+          python3 test/chdir_test.py
           python3 test/process_lifecycle_test.py
           python3 test/scheduler_policy_test.py
           python3 test/x86_xstate_test.py
+          python3 test/x86_uaccess_test.py
+          python3 test/uaccess_short_copy_test.py
+          python3 test/syscall_validation_host_test.py
+          python3 test/memory_security_test.py
+          python3 test/kva_stack_test.py
+          python3 test/exec_args_test.py
           python3 test/smp_startup_test.py
           python3 test/spinlock_shootdown_test.py
           python3 test/vma_shootdown_test.py
@@ -156,6 +170,11 @@ jobs:
           echo "kvm available: $([ -e /dev/kvm ] && echo yes || echo no)"
       - name: Boot + capability tests (captest + ktest under QEMU/TCG)
         run: make CC=gcc-14 LD=ld OBJCOPY=objcopy NM=nm test
+      - name: Exercise runtime workloads with SMAP and SMEP
+        # Check guest results only. Shared runners have no timing threshold.
+        run: |
+          make CC=gcc-14 LD=ld OBJCOPY=objcopy NM=nm build/aegis-runtime.iso
+          python3 tools/bench-runtime.py --cpu max --runs 1
       - name: Stage release artifact
         # The release asset is the STRIPPED image: that is what `make dist`
         # documents, and LoricaOS embeds the fetched file in a 3 MiB ESP slot

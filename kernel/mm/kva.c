@@ -94,9 +94,7 @@ release_pages(uint64_t base, uint64_t reserved, uint64_t first, uint64_t mapped)
 {
     for (uint64_t i = 0; i < mapped; i++) {
         uint64_t va = first + i * 4096UL;
-        uint64_t phys = vmm_phys_of(va);
-        vmm_unmap_page_noshoot(va);
-        pmm_free_page(phys);
+        pmm_free_page(vmm_unmap_page_noshoot(va));
     }
     if (mapped)
         tlb_shootdown_kernel(first, first + mapped * 4096UL);

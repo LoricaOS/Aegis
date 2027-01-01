@@ -5,6 +5,7 @@
 #include "proc.h"
 #include "vmm.h"
 #include "vma.h"
+#include "sys_impl.h"
 
 int
 uaccess_range_accessible(uint64_t addr, uint64_t len, uint32_t prot)
@@ -40,4 +41,28 @@ int
 uaccess_range_mapped(uint64_t addr, uint64_t len)
 {
     return uaccess_range_accessible(addr, len, 0);
+}
+
+/* VMA permissions and PTEs are page-granular. Check each page before
+ * touching it, and still use fault-contained copies for concurrent unmap.
+ * Stop at the first NUL, including when it ends a readable mapping. */
+int
+copy_user_string(char *dst, uint64_t src, uint32_t capacity)
+{
+    if (!capacity || capacity > INT32_MAX) return -EINVAL;
+    uint32_t used = 0;
+    while (used < capacity - 1) {
+        if (src >= USER_ADDR_MAX) return -EFAULT;
+        uint32_t n = 4096 - (src & 4095);
+        if (n > capacity - 1 - used) n = capacity - 1 - used;
+        if (n > USER_ADDR_MAX - src) n = USER_ADDR_MAX - src;
+        if (!user_ptr_readable(src, n)) return -EFAULT;
+        uint32_t copied = copy_string_chunk(dst + used, (const char *)(uintptr_t)src, n);
+        if (!copied) return -EFAULT;
+        used += copied;
+        src += copied;
+        if (!dst[used - 1]) return (int)used;
+    }
+    dst[used] = '\0';
+    return 0;
 }

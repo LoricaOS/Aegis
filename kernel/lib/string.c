@@ -19,7 +19,18 @@ copy_word(unsigned char *d, const unsigned char *s)
 static inline void
 copy_forward(unsigned char *d, const unsigned char *s, size_t n)
 {
-    while (n >= 32) {
+    while (n >= 64) {
+        copy_word(d, s);
+        copy_word(d + 8, s + 8);
+        copy_word(d + 16, s + 16);
+        copy_word(d + 24, s + 24);
+        copy_word(d + 32, s + 32);
+        copy_word(d + 40, s + 40);
+        copy_word(d + 48, s + 48);
+        copy_word(d + 56, s + 56);
+        d += 64; s += 64; n -= 64;
+    }
+    if (n >= 32) {
         copy_word(d, s);
         copy_word(d + 8, s + 8);
         copy_word(d + 16, s + 16);

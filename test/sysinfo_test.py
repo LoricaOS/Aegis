@@ -82,8 +82,45 @@ static void check(uint64_t total, uint64_t avail, uint64_t seconds) {
     assert(!memcmp(result, expected, sizeof(result)));
 }
 
+/* Compare the selected frame, bitmap and next-fit hint with a bitwise
+ * scan. Exercise unaligned zone edges, wrapping, full runs and holes. */
+static void check_scan(void) {
+    uint8_t *saved = s_bitmap;
+    uint8_t bitmap[43], expect[43];
+    s_bitmap = bitmap;
+    for (unsigned t = 0; t < 20000; ++t) {
+        memset(bitmap, 0xff, sizeof(bitmap));
+        for (unsigned k = 0; k < t % 13; ++k)
+            bitmap[rand() % sizeof(bitmap)] = (uint8_t)rand();
+        memcpy(expect, bitmap, sizeof(expect));
+        unsigned start = 1 + rand() % 180;
+        unsigned end = start + rand() % (sizeof(bitmap) * 8 - start + 1);
+        unsigned first = start / 8, past = (end + 7) / 8;
+        uint64_t hint = rand() % 50, want = hint;
+        int hinted = t & 1;
+        unsigned head = hinted && hint >= first && hint < past ? hint : first;
+        uint64_t expected = 0;
+        for (unsigned k = 0; k < (past - first) * 8; ++k) {
+            unsigned pg = head * 8 + k;
+            if (pg >= past * 8) pg -= (past - first) * 8;
+            if (pg < start || pg >= end || (expect[pg / 8] & (1U << (pg % 8)))) continue;
+            expect[pg / 8] |= 1U << (pg % 8);
+            if (hinted) want = pg / 8;
+            expected = pg * PAGE_SIZE;
+            break;
+        }
+        s_free_pages = 99;
+        assert(pmm_alloc_scan(start, end, hinted ? &hint : NULL) == expected);
+        assert(hint == want && s_free_pages == 99u - !!expected);
+        assert(!memcmp(bitmap, expect, sizeof(bitmap)));
+    }
+    s_bitmap = saved;
+    s_free_pages = 0;
+}
+
 int main(int argc, char **argv) {
     (void)argv;
+    check_scan();
     high = argc > 1;
     fail_bitmap = argc > 2;
     pmm_init();
@@ -104,6 +141,35 @@ int main(int argc, char **argv) {
     pmm_free_page(page);        /* already clear */
     ticks++;
     check(total, total - 1, 3);
+
+    /* Batch boundaries, repeated references, MMIO and diagnostic mode
+     * must have the same accounting as individual releases. */
+    for (int debug = 0; debug < 2; ++debug) {
+        pmm_set_debug(debug);
+        pmm_set_acct(1);
+        uint64_t frames[132];
+        page = pmm_alloc_page();
+        assert(page);
+        for (int i = 0; i < 130; ++i) {
+            assert(!pmm_ref_page(page));
+            frames[i] = page;
+        }
+        frames[130] = s_scan_max_pages * PAGE_SIZE;
+        frames[131] = page;
+        uint64_t frees = s_acct_frees, unrefs = s_acct_unrefs, dbl = s_acct_dblfree;
+        pmm_free_batch(frames, 0);
+        pmm_free_batch(frames, 129);
+        assert(pmm_page_refcount(page) == 2 && s_acct_unrefs == unrefs + 129);
+        assert(s_acct_frees == frees && s_acct_dblfree == dbl);
+        pmm_free_batch(frames + 129, 3);
+        assert(s_acct_frees == frees + 1 && s_acct_unrefs == unrefs + 130);
+        assert(s_acct_dblfree == dbl);
+        pmm_free_batch(frames + 130, 2);
+        assert(s_acct_dblfree == dbl + 1 && !pmm_lock);
+        pmm_set_acct(0);
+        check(total, total - 1, 3);
+    }
+    pmm_set_debug(0);
 
     uint64_t run = pmm_alloc_contig_low(3);
     assert(run && !pmm_alloc_contig_low(5));

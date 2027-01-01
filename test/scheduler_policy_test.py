@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise fair scheduler accounting and guard boot policy and SMP wiring."""
+"""Exercise scheduler accounting, SMP placement and round-robin handoffs."""
 
 from c_source import ROOT, function, run_host_c
 
@@ -49,15 +49,122 @@ static void arch_wake_idle_cpu(unsigned cpu) {
     assert(cpu == 1 && s_fair_rq[cpu].nr_queued == 1);
     kicks++;
 }
-#define vfork_is_frozen(tgid) 0
+static uint32_t frozen;
+#define vfork_is_frozen(tgid) (frozen && (tgid) == frozen)
+static unsigned g_cpu_count = 2;
 '''
-program += function(sched, "task_pickable")
+for name in ("task_pickable", "rr_run_list_next_locked", "rr_run_list_insert_locked",
+             "rr_run_list_remove_locked"):
+    program += function(sched, name)
 begin = sched.index(function(sched, "fair_cpu_load"))
 end = sched.index(function(sched, "sched_policy_name"))
 program += sched[begin:end]
 program += function(sched, "sched_take_locked")
+program += function(sched, "sched_reschedule_locked")
 
 program += r'''
+static void check_reselection(void) {
+    s_sched_cpu_count = 2;
+    s_sched_cpu_ids[1] = 1;
+    fake_cpu.cpu_id = 0;
+    s_fair_rq[0] = s_fair_rq[1] = (fair_runq_t){0};
+    fair_runq_t *rq = &s_fair_rq[0];
+    aegis_process_t p = {.tgid = 7, .task = {.is_user = 1, .on_cpu = 0, .last_cpu = 0,
+                                             .sched_rq_cpu = -1, .sched_exec_start = 1}};
+    aegis_task_t *cur = &p.task;
+    aegis_task_t remote = {.on_cpu = -1, .last_cpu = 1};
+    fair_insert_cpu_locked(&remote, 1);
+    /* Compare both the task and the fairness frontier to enqueue + pick. */
+    for (unsigned i = 1; i < 4096; ++i) {
+        now_ns = i * 13;
+        if (i % 17 == 0) rq->min_vruntime += i;
+        aegis_task_t copy = *cur;
+        uint64_t before = rq->min_vruntime;
+        fair_put_prev_locked(&copy);
+        assert(fair_pick_next_locked(&copy) == &copy);
+        uint64_t after = rq->min_vruntime;
+        rq->min_vruntime = before;
+        assert(sched_reschedule_locked(cur) == cur);
+        assert(rq->min_vruntime == after && !rq->head && !rq->tail && !rq->nr_queued);
+        assert(copy.sched_vruntime == cur->sched_vruntime && copy.sched_exec_start == cur->sched_exec_start);
+        assert(!cur->sched_queued && cur->sched_rq_cpu == -1 && remote.sched_queued);
+    }
+    /* A queued peer wins a tie, and a vfork-frozen task cannot run. */
+    aegis_task_t peer = {.on_cpu = -1, .last_cpu = 0};
+    fair_insert_cpu_locked(&peer, 0);
+    assert(sched_reschedule_locked(cur) == &peer && cur->sched_queued);
+    assert(fair_pick_next_locked(&peer) == cur);
+    frozen = p.tgid;
+    assert(sched_reschedule_locked(cur) == &remote && cur->sched_queued);
+    frozen = 0;
+    fair_remove_locked(cur);
+    cur->state = TASK_BLOCKED;
+    assert(!sched_reschedule_locked(cur) && !cur->sched_queued);
+    cur->state = TASK_RUNNING;
+    cur->is_idle = 1;
+    assert(!sched_reschedule_locked(cur) && !cur->sched_queued);
+}
+
+static void check_round_robin(void) {
+    s_sched_policy = SCHED_POLICY_RR;
+    fake_cpu.cpu_id = 0;
+    s_run_sentinel.next_run = s_run_sentinel.prev_run = &s_run_sentinel;
+    aegis_task_t idle = {.is_idle = 1, .on_cpu = 1, .last_cpu = 1};
+    g_percpu[1].current_task = &idle;
+    aegis_task_t cur = {.on_cpu = 0, .last_cpu = 0};
+    aegis_process_t peer = {.tgid = 9, .task = {.is_user = 1, .on_cpu = -1, .last_cpu = 1}};
+    aegis_task_t other = {.on_cpu = -1, .last_cpu = 1};
+    rr_run_list_insert_locked(&cur);
+    assert(sched_reschedule_locked(&cur) == &cur);
+    rr_run_list_insert_locked(&peer.task);
+    rr_run_list_insert_locked(&other);
+    peer.task.last_cpu = 0;
+    assert(sched_reschedule_locked(&cur) == &peer.task);
+    peer.task.last_cpu = 1;
+    /* A running task or idle tick still respects an idle owner's affinity. */
+    assert(sched_reschedule_locked(&cur) == &cur);
+    assert(peer.task.last_cpu == 1 && other.last_cpu == 1);
+    cur.state = TASK_BLOCKED;
+    assert(!rr_run_list_next_locked(NULL));
+    /* Prefer queued local work, then normal steals over a handoff. */
+    other.last_cpu = 0;
+    assert(rr_run_list_next_locked(&cur) == &other);
+    other.last_cpu = -1;
+    assert(rr_run_list_next_locked(&cur) == &other && other.last_cpu == 0);
+    other.last_cpu = 1;
+    assert(rr_run_list_next_locked(&cur) == &peer.task);
+    assert(peer.task.last_cpu == 0 && other.last_cpu == 1);
+    /* No migration of a live stack, a frozen vfork sibling, a stopped
+     * task, or work whose home CPU has not published its idle task. */
+    rr_run_list_remove_locked(&other);
+    peer.task.last_cpu = 1;
+    peer.task.on_cpu = 1;
+    assert(!rr_run_list_next_locked(&cur));
+    peer.task.on_cpu = -1;
+    frozen = peer.tgid;
+    assert(!rr_run_list_next_locked(&cur));
+    frozen = 0;
+    peer.task.state = TASK_STOPPED;
+    assert(!rr_run_list_next_locked(&cur));
+    peer.task.state = TASK_RUNNING;
+    g_percpu[1].current_task = NULL;
+    assert(!rr_run_list_next_locked(&cur));
+    g_cpu_count = 1;
+    assert(rr_run_list_next_locked(&cur) == &peer.task);
+    rr_run_list_remove_locked(&peer.task);
+    assert(!rr_run_list_next_locked(&cur));
+    rr_run_list_remove_locked(&cur);
+    g_cpu_count = 2;
+    rr_run_list_insert_locked(&peer.task);
+    peer.task.last_cpu = peer.task.on_cpu = 0;
+    frozen = peer.tgid;
+    assert(!sched_reschedule_locked(&peer.task));
+    frozen = 0;
+    assert(sched_reschedule_locked(&peer.task) == &peer.task);
+    rr_run_list_remove_locked(&peer.task);
+    s_sched_policy = SCHED_POLICY_FAIR;
+}
+
 static void check_parallel_wake(void) {
     s_sched_cpu_count = 2;
     s_sched_cpu_ids[1] = 1;
@@ -179,6 +286,8 @@ int main(void) {
     assert(rq->head == &sleeper && rq->tail == &b && rq->nr_queued == 2);
     check_migration();
     check_parallel_wake();
+    check_reselection();
+    check_round_robin();
     puts("scheduler complete");
 }
 '''

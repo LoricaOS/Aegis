@@ -341,12 +341,9 @@ vmm_map_page(uint64_t virt, uint64_t phys, uint64_t flags)
     }
 }
 
-/* unmap_page_inner — clear the PTE + local invlpg; returns 1 if a present
- * mapping was removed.  The cross-CPU shootdown is the caller's job (either
- * per-page via vmm_unmap_page, or ONE ranged shootdown for a batch via
- * vmm_unmap_page_noshoot — see kva_free_pages). */
-static int
-unmap_page_inner(uint64_t virt)
+/* The caller handles cross-CPU invalidation after the page-table unlock. */
+uint64_t
+vmm_unmap_page_noshoot(uint64_t virt)
 {
     if (virt & ~VMM_PAGE_MASK) {
         printk("[VMM] FAIL: vmm_unmap_page virt not aligned\n");
@@ -401,13 +398,12 @@ unmap_page_inner(uint64_t virt)
         printk("[VMM] FAIL: vmm_unmap_page not mapped (pt)\n");
         panic_halt("[VMM] FAIL: vmm_unmap_page not mapped (pt)");
     }
-    int did_unmap = (pt[pt_idx] != 0);
     pt[pt_idx] = 0;
     vmm_window_unmap();          /* single unmap at the end of the walk */
     arch_vmm_invlpg(virt);
 
     spin_unlock_irqrestore(&vmm_window_lock, fl);
-    return did_unmap;
+    return ARCH_PTE_ADDR(pte);
 }
 
 void
@@ -422,14 +418,8 @@ vmm_unmap_page(uint64_t virt)
      * concurrent-startup image-corruption bug).  Use TLB_TARGET_ALL because
      * the range is global, not bound to one pml4.  Called after releasing
      * vmm_window_lock (shootdown deadlock rule). */
-    if (unmap_page_inner(virt))
-        tlb_shootdown_kernel(virt, virt + VMM_PAGE_SIZE);
-}
-
-void
-vmm_unmap_page_noshoot(uint64_t virt)
-{
-    unmap_page_inner(virt);
+    vmm_unmap_page_noshoot(virt);
+    tlb_shootdown_kernel(virt, virt + VMM_PAGE_SIZE);
 }
 
 uint64_t
@@ -521,49 +511,44 @@ vmm_create_user_pml4(void)
      * This makes the kernel higher-half accessible in every user process's
      * address space, so syscall handlers can execute after SYSCALL without
      * a CR3 switch. */
-    uint64_t tmp[256];
-    uint64_t *master = vmm_window_map(s_pml4_phys);
-    int i;
-    for (i = 0; i < 256; i++)
-        tmp[i] = master[256 + i];
-    vmm_window_unmap();
-
+    const uint64_t *master = vmm_window_map(s_pml4_phys);
     uint64_t *newpml = vmm_window_map(new_pml4_phys);
-    for (i = 0; i < 256; i++)
-        newpml[256 + i] = tmp[i];
-    vmm_window_unmap();
+    __builtin_memcpy(newpml + 256, master + 256, 256 * sizeof(*master));
 
     spin_unlock_irqrestore(&vmm_window_lock, fl);
     return new_pml4_phys;
 }
 
-/* vmm_map_user_page_nolock — internal helper, caller must hold vmm_window_lock.
- * Honor absent PRESENT for forked PROT_NONE pages; public map adds PRESENT.
- * Returns 0 on success, -1 on OOM (page table allocation failure). */
-static int
-vmm_map_user_page_nolock(uint64_t pml4_phys, uint64_t virt,
-                         uint64_t phys, uint64_t flags)
+/* Both the fault and fork paths need USER on every intermediate level.
+ * The returned leaf table is valid under vmm_window_lock only. */
+static uint64_t *
+ensure_user_pt(uint64_t root, uint64_t va)
 {
-    uint64_t pml4_idx = (virt >> 39) & 0x1FF;
-    uint64_t pdpt_idx = (virt >> 30) & 0x1FF;
-    uint64_t pd_idx   = (virt >> 21) & 0x1FF;
-    uint64_t pt_idx   = (virt >> 12) & 0x1FF;
+    uint64_t pdpt = ensure_table_phys(root, (va >> 39) & 511, VMM_FLAG_USER);
+    if (!pdpt) return NULL;
+    uint64_t pd = ensure_table_phys(pdpt, (va >> 30) & 511, VMM_FLAG_USER);
+    if (!pd) return NULL;
+    uint64_t pt = ensure_table_phys(pd, (va >> 21) & 511, VMM_FLAG_USER);
+    return pt ? vmm_window_map(pt) : NULL;
+}
 
-    uint64_t pdpt_phys = ensure_table_phys(pml4_phys,  pml4_idx, VMM_FLAG_USER);
-    if (pdpt_phys == 0) return -1;
-    uint64_t pd_phys   = ensure_table_phys(pdpt_phys,  pdpt_idx, VMM_FLAG_USER);
-    if (pd_phys == 0) return -1;
-    uint64_t pt_phys   = ensure_table_phys(pd_phys,    pd_idx,   VMM_FLAG_USER);
-    if (pt_phys == 0) return -1;
-
-    uint64_t *pt = vmm_window_map(pt_phys);
-    if (pt[pt_idx] & VMM_FLAG_PRESENT) {
-        vmm_window_unmap();
+/* Within one source leaf table, fork can reuse the corresponding child
+ * table. Reset *pt at every table boundary and whenever the lock drops.
+ * Keep non-present PROT_NONE entries intact. The public API adds PRESENT. */
+static int
+vmm_map_user_page_nolock(uint64_t root, uint64_t va, uint64_t phys,
+                         uint64_t flags, uint64_t **pt)
+{
+    if (!*pt) {
+        *pt = ensure_user_pt(root, va);
+        if (!*pt) return -1;
+    }
+    uint64_t *pte = &(*pt)[(va >> 12) & 511];
+    if (*pte & VMM_FLAG_PRESENT) {
         printk("[VMM] FAIL: vmm_map_user_page double-map\n");
         panic_halt("[VMM] FAIL: vmm_map_user_page double-map");
     }
-    pt[pt_idx] = phys | arch_pte_from_flags(flags);
-    vmm_window_unmap();
+    *pte = phys | arch_pte_from_flags(flags);
     return 0;
 }
 
@@ -581,7 +566,8 @@ vmm_map_user_page(uint64_t pml4_phys, uint64_t virt,
     }
 
     irqflags_t fl = spin_lock_irqsave(&vmm_window_lock);
-    if (vmm_map_user_page_nolock(pml4_phys, virt, phys, flags | VMM_FLAG_PRESENT) < 0) {
+    uint64_t *pt = NULL;
+    if (vmm_map_user_page_nolock(pml4_phys, virt, phys, flags | VMM_FLAG_PRESENT, &pt) < 0) {
         spin_unlock_irqrestore(&vmm_window_lock, fl);
         printk("[VMM] FAIL: out of memory in vmm_map_user_page\n");
         panic_halt("[VMM] FAIL: out of memory in vmm_map_user_page");
@@ -619,19 +605,12 @@ vmm_try_install_user_pte(uint64_t pml4_phys, uint64_t virt,
 
     irqflags_t fl = spin_lock_irqsave(&vmm_window_lock);
 
-    uint64_t pml4_idx = (virt >> 39) & 0x1FF;
-    uint64_t pdpt_idx = (virt >> 30) & 0x1FF;
-    uint64_t pd_idx   = (virt >> 21) & 0x1FF;
-    uint64_t pt_idx   = (virt >> 12) & 0x1FF;
-
-    uint64_t pdpt_phys = ensure_table_phys(pml4_phys, pml4_idx, VMM_FLAG_USER);
-    if (pdpt_phys == 0) { spin_unlock_irqrestore(&vmm_window_lock, fl); return -1; }
-    uint64_t pd_phys   = ensure_table_phys(pdpt_phys, pdpt_idx, VMM_FLAG_USER);
-    if (pd_phys == 0)   { spin_unlock_irqrestore(&vmm_window_lock, fl); return -1; }
-    uint64_t pt_phys   = ensure_table_phys(pd_phys,   pd_idx,   VMM_FLAG_USER);
-    if (pt_phys == 0)   { spin_unlock_irqrestore(&vmm_window_lock, fl); return -1; }
-
-    uint64_t *pt = vmm_window_map(pt_phys);
+    uint64_t *pt = ensure_user_pt(pml4_phys, virt);
+    if (!pt) {
+        spin_unlock_irqrestore(&vmm_window_lock, fl);
+        return -1;
+    }
+    uint64_t pt_idx = (virt >> 12) & 511;
     int already = (pt[pt_idx] & VMM_FLAG_PRESENT) || ARCH_PTE_ADDR(pt[pt_idx]);
     if (!already)
         pt[pt_idx] = phys | arch_pte_from_flags(flags);
@@ -661,62 +640,82 @@ vmm_get_master_pml4(void)
  * page-table pointer and double-free 512 ghost frames. */
 #define PTE_PS (1UL << 7)
 
+/* The direct map is permanent. The returned pointer may only be used
+ * while holding vmm_window_lock. Never descend through a huge page. */
+static uint64_t *
+walk_to_pte(uint64_t root_phys, uint64_t va)
+{
+    uint64_t *pml4 = vmm_window_map(root_phys);
+    uint64_t e = pml4[(va >> 39) & 511];
+    if (!(e & VMM_FLAG_PRESENT)) return NULL;
+    uint64_t *pdpt = vmm_window_map(ARCH_PTE_ADDR(e));
+    e = pdpt[(va >> 30) & 511];
+    if (!(e & VMM_FLAG_PRESENT) || (e & PTE_PS)) return NULL;
+    uint64_t *pd = vmm_window_map(ARCH_PTE_ADDR(e));
+    e = pd[(va >> 21) & 511];
+    if (!(e & VMM_FLAG_PRESENT) || (e & PTE_PS)) return NULL;
+    uint64_t *pt = vmm_window_map(ARCH_PTE_ADDR(e));
+    return &pt[(va >> 12) & 511];
+}
+
+static void
+finish_user_pt(uint64_t root, uint64_t low, uint64_t high, irqflags_t fl)
+{
+    /* tlb_shootdown includes local INVLPG. Never wait for remote
+     * acknowledgements under the window lock. */
+    spin_unlock_irqrestore(&vmm_window_lock, fl);
+    if (high) tlb_shootdown(root, low, high);
+}
+
+#include "user_pt.h"
+
+/* Exec reuses its page tables, exit releases the whole tree. Both
+ * release exactly one reference per owned leaf, including PROT_NONE.
+ * Drop a bounded set at a time without holding the PMM lock while
+ * walking sparse tables. Driver-owned pages are never ours to free. */
+static void
+release_user_pt(uint64_t *pt, int clear)
+{
+    uint64_t frames[64];
+    unsigned count = 0;
+    for (unsigned i = next_leaf(pt, 0, 512); i < 512; i = next_leaf(pt, i + 1, 512)) {
+        uint64_t pte = pt[i];
+        if (clear) pt[i] = 0;
+        if ((pte & VMM_FLAG_SHARED) || !ARCH_PTE_ADDR(pte)) continue;
+        frames[count++] = ARCH_PTE_ADDR(pte);
+        if (count == 64) {
+            pmm_free_batch(frames, count);
+            count = 0;
+        }
+    }
+    if (count) pmm_free_batch(frames, count);
+}
+
 void
 vmm_free_user_pml4(uint64_t pml4_phys)
 {
     irqflags_t fl = spin_lock_irqsave(&vmm_window_lock);
-    int i, j, k, l;
+    int i, j, k;
 
-    /* Read all 256 user-half PML4 entries in one window mapping. */
-    uint64_t pml4_entries[256];
-    uint64_t *pml4 = vmm_window_map(pml4_phys);
-    for (i = 0; i < 256; i++)
-        pml4_entries[i] = pml4[i];
-    vmm_window_unmap();
-
+    /* All four levels remain directly mapped under the window lock.
+     * Read each entry in place and release tables bottom-up. Copying the
+     * ancestor tables used 10 KiB of a 16 KiB kernel stack here. */
+    const uint64_t *pml4 = vmm_window_map(pml4_phys);
     for (i = 0; i < 256; i++) {
-        uint64_t pml4e = pml4_entries[i];
+        uint64_t pml4e = pml4[i];
         if (!(pml4e & VMM_FLAG_PRESENT)) continue;
         uint64_t pdpt_phys = ARCH_PTE_ADDR(pml4e);
-
-        /* Read all 512 PDPT entries in one window mapping. */
-        uint64_t pdpt_entries[512];
-        uint64_t *pdpt = vmm_window_map(pdpt_phys);
-        for (j = 0; j < 512; j++)
-            pdpt_entries[j] = pdpt[j];
-        vmm_window_unmap();
-
+        const uint64_t *pdpt = vmm_window_map(pdpt_phys);
         for (j = 0; j < 512; j++) {
-            uint64_t pdpte = pdpt_entries[j];
-            if (!(pdpte & VMM_FLAG_PRESENT)) continue;
-            if (pdpte & PTE_PS) continue; /* 1GB page — unexpected, skip */
+            uint64_t pdpte = pdpt[j];
+            if (!(pdpte & VMM_FLAG_PRESENT) || (pdpte & PTE_PS)) continue;
             uint64_t pd_phys = ARCH_PTE_ADDR(pdpte);
-
-            /* Read all 512 PD entries in one window mapping. */
-            uint64_t pd_entries[512];
-            uint64_t *pd = vmm_window_map(pd_phys);
-            for (k = 0; k < 512; k++)
-                pd_entries[k] = pd[k];
-            vmm_window_unmap();
-
+            const uint64_t *pd = vmm_window_map(pd_phys);
             for (k = 0; k < 512; k++) {
-                uint64_t pde = pd_entries[k];
-                if (!(pde & VMM_FLAG_PRESENT)) continue;
-                if (pde & PTE_PS) continue; /* 2MB page — unexpected, skip */
+                uint64_t pde = pd[k];
+                if (!(pde & VMM_FLAG_PRESENT) || (pde & PTE_PS)) continue;
                 uint64_t pt_phys = ARCH_PTE_ADDR(pde);
-
-                uint64_t *pt = vmm_window_map(pt_phys);
-                for (l = 0; l < 512; l++) {
-                    uint64_t pte = pt[l];
-                    if (pte == 0) continue;
-                    /* VMM_FLAG_SHARED: driver-owned RAM (sys_fb_map fb backing).
-                     * The process maps it but does not own it — freeing it here
-                     * recycled the live framebuffer (graphical #GP). Leave it. */
-                    if (pte & VMM_FLAG_SHARED) continue;
-                    uint64_t phys = ARCH_PTE_ADDR(pte);
-                    if (phys) pmm_free_page(phys);
-                }
-                vmm_window_unmap();
+                release_user_pt(vmm_window_map(pt_phys), 0);
                 pmm_free_page(pt_phys);
             }
             pmm_free_page(pd_phys);
@@ -771,45 +770,20 @@ vmm_write_phys_bytes(uint64_t phys, uint32_t off, const void *src, uint32_t len)
 void
 vmm_copy_from_phys(void *dst, uint64_t phys, uint32_t off, uint32_t len)
 {
+    if ((uint64_t)off + len > 4096)
+        return;
     irqflags_t fl = spin_lock_irqsave(&vmm_window_lock);
     const uint8_t *src = (const uint8_t *)vmm_window_map(phys);
-    uint8_t *d = (uint8_t *)dst;
-    for (uint32_t i = 0; i < len; i++)
-        d[i] = src[off + i];
+    __builtin_memcpy(dst, src + off, len);
     vmm_window_unmap();
     spin_unlock_irqrestore(&vmm_window_lock, fl);
 }
 
-/* vmm_phys_of_user_nolock — internal helper, caller must hold vmm_window_lock. */
 static uint64_t
 vmm_phys_of_user_nolock(uint64_t pml4_phys, uint64_t virt)
 {
-    uint64_t pml4_idx = (virt >> 39) & 0x1FF;
-    uint64_t pdpt_idx = (virt >> 30) & 0x1FF;
-    uint64_t pd_idx   = (virt >> 21) & 0x1FF;
-    uint64_t pt_idx   = (virt >> 12) & 0x1FF;
-
-    /* Walk-overwrite pattern: overwrite window PTE at each level, single unmap. */
-    uint64_t *pml4  = vmm_window_map(pml4_phys);
-    uint64_t  pml4e = pml4[pml4_idx];
-    if (!(pml4e & VMM_FLAG_PRESENT)) { vmm_window_unmap(); return 0; }
-
-    uint64_t *pdpt  = vmm_window_map(ARCH_PTE_ADDR(pml4e));
-    uint64_t  pdpte = pdpt[pdpt_idx];
-    if (!(pdpte & VMM_FLAG_PRESENT)) { vmm_window_unmap(); return 0; }
-
-    uint64_t *pd  = vmm_window_map(ARCH_PTE_ADDR(pdpte));
-    uint64_t  pde = pd[pd_idx];
-    if (!(pde & VMM_FLAG_PRESENT) || (pde & PTE_PS)) {
-        vmm_window_unmap(); return 0;
-    }
-
-    uint64_t *pt  = vmm_window_map(ARCH_PTE_ADDR(pde));
-    uint64_t  pte = pt[pt_idx];
-    vmm_window_unmap();
-
-    /* PROT_NONE keeps its frame. Use the raw lookup to recover it on unmap. */
-    return (pte & VMM_FLAG_PRESENT) ? ARCH_PTE_ADDR(pte) : 0;
+    uint64_t *pte = walk_to_pte(pml4_phys, virt);
+    return (pte && (*pte & VMM_FLAG_PRESENT)) ? ARCH_PTE_ADDR(*pte) : 0;
 }
 
 uint64_t
@@ -847,185 +821,54 @@ vmm_user_range_mapped(uint64_t pml4_phys, uint64_t addr, uint64_t len)
     return 1;
 }
 
-/* H4: vmm_phys_of_user_raw — like vmm_phys_of_user but returns the physical
- * address for ANY non-zero leaf PTE regardless of PRESENT bit. This finds
- * physical frames backing PROT_NONE pages (PRESENT cleared by mprotect) so
- * munmap can free them instead of leaking. */
-uint64_t
-vmm_phys_of_user_raw(uint64_t pml4_phys, uint64_t virt)
-{
-    irqflags_t fl = spin_lock_irqsave(&vmm_window_lock);
-
-    uint64_t pml4_idx = (virt >> 39) & 0x1FF;
-    uint64_t pdpt_idx = (virt >> 30) & 0x1FF;
-    uint64_t pd_idx   = (virt >> 21) & 0x1FF;
-    uint64_t pt_idx   = (virt >> 12) & 0x1FF;
-
-    uint64_t *pml4  = vmm_window_map(pml4_phys);
-    uint64_t  pml4e = pml4[pml4_idx];
-    if (!(pml4e & VMM_FLAG_PRESENT)) { vmm_window_unmap(); spin_unlock_irqrestore(&vmm_window_lock, fl); return 0; }
-
-    uint64_t *pdpt  = vmm_window_map(ARCH_PTE_ADDR(pml4e));
-    uint64_t  pdpte = pdpt[pdpt_idx];
-    if (!(pdpte & VMM_FLAG_PRESENT)) { vmm_window_unmap(); spin_unlock_irqrestore(&vmm_window_lock, fl); return 0; }
-
-    uint64_t *pd  = vmm_window_map(ARCH_PTE_ADDR(pdpte));
-    uint64_t  pde = pd[pd_idx];
-    if (!(pde & VMM_FLAG_PRESENT) || (pde & PTE_PS)) {
-        vmm_window_unmap(); spin_unlock_irqrestore(&vmm_window_lock, fl); return 0;
-    }
-
-    uint64_t *pt  = vmm_window_map(ARCH_PTE_ADDR(pde));
-    uint64_t  pte = pt[pt_idx];
-    vmm_window_unmap();
-
-    spin_unlock_irqrestore(&vmm_window_lock, fl);
-
-    /* Return phys for any non-zero PTE, even if PRESENT is clear (PROT_NONE). */
-    return pte ? ARCH_PTE_ADDR(pte) : 0;
-}
-
-/* vmm_pte_of_user_raw — like vmm_phys_of_user_raw but returns the FULL leaf PTE
- * (flags included) so callers can inspect software bits such as VMM_FLAG_SHARED.
- * Returns 0 if no leaf PTE maps the VA. Used by sys_munmap to avoid freeing
- * driver-owned (VMM_FLAG_SHARED) frames — same guard the teardown walks apply. */
 uint64_t
 vmm_pte_of_user_raw(uint64_t pml4_phys, uint64_t virt)
 {
     irqflags_t fl = spin_lock_irqsave(&vmm_window_lock);
-
-    uint64_t pml4_idx = (virt >> 39) & 0x1FF;
-    uint64_t pdpt_idx = (virt >> 30) & 0x1FF;
-    uint64_t pd_idx   = (virt >> 21) & 0x1FF;
-    uint64_t pt_idx   = (virt >> 12) & 0x1FF;
-
-    uint64_t *pml4  = vmm_window_map(pml4_phys);
-    uint64_t  pml4e = pml4[pml4_idx];
-    if (!(pml4e & VMM_FLAG_PRESENT)) { vmm_window_unmap(); spin_unlock_irqrestore(&vmm_window_lock, fl); return 0; }
-
-    uint64_t *pdpt  = vmm_window_map(ARCH_PTE_ADDR(pml4e));
-    uint64_t  pdpte = pdpt[pdpt_idx];
-    if (!(pdpte & VMM_FLAG_PRESENT)) { vmm_window_unmap(); spin_unlock_irqrestore(&vmm_window_lock, fl); return 0; }
-
-    uint64_t *pd  = vmm_window_map(ARCH_PTE_ADDR(pdpte));
-    uint64_t  pde = pd[pd_idx];
-    if (!(pde & VMM_FLAG_PRESENT) || (pde & PTE_PS)) {
-        vmm_window_unmap(); spin_unlock_irqrestore(&vmm_window_lock, fl); return 0;
-    }
-
-    uint64_t *pt  = vmm_window_map(ARCH_PTE_ADDR(pde));
-    uint64_t  pte = pt[pt_idx];
-    vmm_window_unmap();
-
+    uint64_t *pte = walk_to_pte(pml4_phys, virt);
+    uint64_t raw = pte ? *pte : 0;
     spin_unlock_irqrestore(&vmm_window_lock, fl);
-    return pte;
+    return raw;
+}
+
+uint64_t
+vmm_phys_of_user_raw(uint64_t pml4_phys, uint64_t virt)
+{
+    /* Include non-present PROT_NONE leaves retaining a physical frame. */
+    return ARCH_PTE_ADDR(vmm_pte_of_user_raw(pml4_phys, virt));
 }
 
 void
 vmm_unmap_user_page(uint64_t pml4_phys, uint64_t virt)
 {
     irqflags_t fl = spin_lock_irqsave(&vmm_window_lock);
-
-    uint64_t pml4_idx = (virt >> 39) & 0x1FF;
-    uint64_t pdpt_idx = (virt >> 30) & 0x1FF;
-    uint64_t pd_idx   = (virt >> 21) & 0x1FF;
-    uint64_t pt_idx   = (virt >> 12) & 0x1FF;
-
-    /* Walk-overwrite pattern. Silent no-op if any level is absent. */
-    uint64_t *pml4  = vmm_window_map(pml4_phys);
-    uint64_t  pml4e = pml4[pml4_idx];
-    if (!(pml4e & VMM_FLAG_PRESENT)) { vmm_window_unmap(); spin_unlock_irqrestore(&vmm_window_lock, fl); return; }
-
-    uint64_t *pdpt  = vmm_window_map(ARCH_PTE_ADDR(pml4e));
-    uint64_t  pdpte = pdpt[pdpt_idx];
-    if (!(pdpte & VMM_FLAG_PRESENT)) { vmm_window_unmap(); spin_unlock_irqrestore(&vmm_window_lock, fl); return; }
-
-    uint64_t *pd  = vmm_window_map(ARCH_PTE_ADDR(pdpte));
-    uint64_t  pde = pd[pd_idx];
-    if (!(pde & VMM_FLAG_PRESENT) || (pde & PTE_PS)) {
-        vmm_window_unmap(); spin_unlock_irqrestore(&vmm_window_lock, fl); return;
-    }
-
-    uint64_t *pt  = vmm_window_map(ARCH_PTE_ADDR(pde));
-    int did_unmap = 0;
-    /* Clear ANY non-zero leaf PTE, not only PRESENT ones. A PROT_NONE page
-     * (mprotect stored its phys in the PTE with PRESENT cleared — see
-     * vmm_set_user_prot) is non-zero but not present. Every caller pairs this
-     * with vmm_phys_of_user_raw()+pmm_free_page(phys): if we leave the PTE
-     * holding the (now-freed) phys, the exit-time teardown (vmm_free_user_pml4,
-     * which frees every pte != 0) frees that frame a SECOND time — a double-free
-     * of a possibly-reallocated frame (heap corruption). Reachable via
-     * mmap → mprotect(PROT_NONE) → munmap → exit. */
-    if (pt[pt_idx] != 0) {
-        pt[pt_idx] = 0;
-        did_unmap = 1;
-    }
-    vmm_window_unmap();
+    uint64_t *pte = walk_to_pte(pml4_phys, virt);
+    int changed = pte && *pte;
+    /* A non-present PROT_NONE leaf must also be detached before its
+     * frame can be released or exit will release it a second time. */
+    if (changed) *pte = 0;
     arch_vmm_invlpg(virt);
-
     spin_unlock_irqrestore(&vmm_window_lock, fl);
-
-    /* TLB shootdown: other CPUs may have this VA cached.
-     * Called outside vmm_window_lock to avoid deadlock. */
-    if (did_unmap)
+    if (changed)
         tlb_shootdown(pml4_phys, virt, virt + VMM_PAGE_SIZE);
 }
 
-int
-vmm_set_user_prot(uint64_t pml4_phys, uint64_t virt, uint64_t flags)
+uint64_t
+vmm_user_pte_conflict(uint64_t root, uint64_t start, uint64_t end)
 {
-    irqflags_t fl = spin_lock_irqsave(&vmm_window_lock);
+    return user_pt_conflict(&vmm_window_lock, root, start, end);
+}
 
-    uint64_t pml4_idx = (virt >> 39) & 0x1FF;
-    uint64_t pdpt_idx = (virt >> 30) & 0x1FF;
-    uint64_t pd_idx   = (virt >> 21) & 0x1FF;
-    uint64_t pt_idx   = (virt >> 12) & 0x1FF;
+unsigned
+vmm_unmap_user_batch(uint64_t root, uint64_t first, unsigned count, uint64_t frames[])
+{
+    return user_pt_unmap(&vmm_window_lock, root, first, count, frames);
+}
 
-    /* Walk-overwrite pattern. Return -1 if any level is absent. */
-    uint64_t *pml4  = vmm_window_map(pml4_phys);
-    uint64_t  pml4e = pml4[pml4_idx];
-    if (!(pml4e & VMM_FLAG_PRESENT)) { vmm_window_unmap(); spin_unlock_irqrestore(&vmm_window_lock, fl); return -1; }
-
-    uint64_t *pdpt  = vmm_window_map(ARCH_PTE_ADDR(pml4e));
-    uint64_t  pdpte = pdpt[pdpt_idx];
-    if (!(pdpte & VMM_FLAG_PRESENT)) { vmm_window_unmap(); spin_unlock_irqrestore(&vmm_window_lock, fl); return -1; }
-
-    uint64_t *pd  = vmm_window_map(ARCH_PTE_ADDR(pdpte));
-    uint64_t  pde = pd[pd_idx];
-    if (!(pde & VMM_FLAG_PRESENT) || (pde & PTE_PS)) {
-        vmm_window_unmap(); spin_unlock_irqrestore(&vmm_window_lock, fl); return -1;
-    }
-
-    uint64_t *pt  = vmm_window_map(ARCH_PTE_ADDR(pde));
-    uint64_t  old = pt[pt_idx];
-
-    uint64_t phys = ARCH_PTE_ADDR(old);
-    if (!phys) {
-        vmm_window_unmap();
-        spin_unlock_irqrestore(&vmm_window_lock, fl);
-        return flags == 0 ? 0 : -1;
-    }
-
-    /* COW records permission to write, not merely shared ownership. Revoke
-     * it with WRITE; derive it again for private frames on a write upgrade,
-     * including read-only fork mappings and saved PROT_NONE PTEs. */
-    uint64_t shared = old & (VMM_FLAG_SHARED | VMM_FLAG_SHARED_OWNED);
-    uint64_t newpte = phys | shared;
-    if (flags) {
-        newpte |= arch_pte_from_flags(flags) & ~(uint64_t)VMM_FLAG_COW;
-        if ((flags & VMM_FLAG_WRITABLE) && !shared &&
-            pmm_page_refcount(phys) > 1)
-            newpte = (newpte & ~(uint64_t)VMM_FLAG_WRITABLE) | VMM_FLAG_COW;
-    }
-    pt[pt_idx] = newpte;
-    vmm_window_unmap();
-    arch_vmm_invlpg(virt);
-    spin_unlock_irqrestore(&vmm_window_lock, fl);
-
-    /* TLB shootdown: other CPUs may have stale permissions cached.
-     * Called outside vmm_window_lock to avoid deadlock. */
-    tlb_shootdown(pml4_phys, virt, virt + VMM_PAGE_SIZE);
-    return 0;
+int
+vmm_set_user_prot_range(uint64_t root, uint64_t start, uint64_t end, uint64_t flags)
+{
+    return user_pt_protect(&vmm_window_lock, root, start, end, flags);
 }
 
 /* Eager fork copies private frames, preserves shared RAM and skips MMIO. */
@@ -1059,10 +902,10 @@ vmm_copy_user_pages(uint64_t src_pml4, uint64_t dst_pml4)
                 if (!(pde & VMM_FLAG_PRESENT)) continue;
 
                 uint64_t pt_phys = ARCH_PTE_ADDR(pde);
-                for (pti = 0; pti < 512; pti++) {
-                    uint64_t *pgtbl = vmm_window_map(pt_phys);
+                uint64_t *dst_pt = NULL;
+                uint64_t *pgtbl = vmm_window_map(pt_phys);
+                for (pti = next_leaf(pgtbl, 0, 512); pti < 512; pti = next_leaf(pgtbl, pti + 1, 512)) {
                     uint64_t pte = pgtbl[pti];
-                    vmm_window_unmap();
                     /* A saved PROT_NONE PTE still owns its physical frame. */
                     if (!ARCH_PTE_ADDR(pte)) continue;
                     if ((pte & VMM_FLAG_PRESENT) && !(pte & VMM_FLAG_USER)) continue;
@@ -1087,13 +930,14 @@ vmm_copy_user_pages(uint64_t src_pml4, uint64_t dst_pml4)
                             spin_unlock_irqrestore(&vmm_window_lock, fl);
                             return -1;
                         }
-                        if (vmm_map_user_page_nolock(dst_pml4, va, src_phys, flags) < 0) {
+                        if (vmm_map_user_page_nolock(dst_pml4, va, src_phys, flags, &dst_pt) < 0) {
                             if (flags & VMM_FLAG_SHARED_OWNED) pmm_free_page(src_phys);
                             spin_unlock_irqrestore(&vmm_window_lock, fl);
                             return -1;
                         }
                         if (++batch >= FORK_BATCH_SIZE) {
                             batch = 0;
+                            dst_pt = NULL;
                             spin_unlock_irqrestore(&vmm_window_lock, fl);
                             fl = spin_lock_irqsave(&vmm_window_lock);
                         }
@@ -1113,7 +957,7 @@ vmm_copy_user_pages(uint64_t src_pml4, uint64_t dst_pml4)
                     vmm_window_unmap2();
                     vmm_window_unmap();
 
-                    if (vmm_map_user_page_nolock(dst_pml4, va, dst_phys, flags) < 0) {
+                    if (vmm_map_user_page_nolock(dst_pml4, va, dst_phys, flags, &dst_pt) < 0) {
                         pmm_free_page(dst_phys);
                         spin_unlock_irqrestore(&vmm_window_lock, fl);
                         return -1;
@@ -1133,6 +977,7 @@ vmm_copy_user_pages(uint64_t src_pml4, uint64_t dst_pml4)
                      * claimed to "yield to interrupts"; it never did. */
                     if (++batch >= FORK_BATCH_SIZE) {
                         batch = 0;
+                        dst_pt = NULL;
                         spin_unlock_irqrestore(&vmm_window_lock, fl);
                         fl = spin_lock_irqsave(&vmm_window_lock);
                     }
@@ -1179,10 +1024,10 @@ vmm_cow_user_pages(uint64_t src_pml4, uint64_t dst_pml4)
                 if (!(pde & VMM_FLAG_PRESENT)) continue;
 
                 uint64_t pt_phys = ARCH_PTE_ADDR(pde);
-                for (pti = 0; pti < 512; pti++) {
-                    uint64_t *pgtbl = vmm_window_map(pt_phys);
+                uint64_t *dst_pt = NULL;
+                uint64_t *pgtbl = vmm_window_map(pt_phys);
+                for (pti = next_leaf(pgtbl, 0, 512); pti < 512; pti = next_leaf(pgtbl, pti + 1, 512)) {
                     uint64_t pte = pgtbl[pti];
-                    vmm_window_unmap();
                     /* A saved PROT_NONE PTE still owns its physical frame. */
                     if (!ARCH_PTE_ADDR(pte)) continue;
                     if ((pte & VMM_FLAG_PRESENT) && !(pte & VMM_FLAG_USER)) continue;
@@ -1205,11 +1050,9 @@ vmm_cow_user_pages(uint64_t src_pml4, uint64_t dst_pml4)
                     if (!(flags & (VMM_FLAG_SHARED | VMM_FLAG_SHARED_OWNED)) &&
                         (flags & VMM_FLAG_WRITABLE)) {
                         flags = (flags & ~(uint64_t)VMM_FLAG_WRITABLE) | VMM_FLAG_COW;
-                        uint64_t *src_pgtbl = vmm_window_map(pt_phys);
-                        src_pgtbl[pti] = phys | flags;
-                        vmm_window_unmap();
+                        pgtbl[pti] = phys | flags;
                     }
-                    if (vmm_map_user_page_nolock(dst_pml4, va, phys, flags) < 0) {
+                    if (vmm_map_user_page_nolock(dst_pml4, va, phys, flags, &dst_pt) < 0) {
                         if (owns_ref) pmm_free_page(phys);
                         spin_unlock_irqrestore(&vmm_window_lock, fl);
                         tlb_flush_all_cpus();
@@ -1223,6 +1066,7 @@ vmm_cow_user_pages(uint64_t src_pml4, uint64_t dst_pml4)
                      * vmm_copy_user_pages). */
                     if (++batch >= COW_BATCH_SIZE) {
                         batch = 0;
+                        dst_pt = NULL;
                         /* SMP fairness: drop+retake the window lock so other
                          * CPUs can progress. Use RAW spin_unlock/spin_lock —
                          * NOT irqrestore/irqsave — so IRQs stay OFF (the outer
@@ -1418,7 +1262,7 @@ void
 vmm_free_user_pages(uint64_t pml4_phys)
 {
     irqflags_t fl = spin_lock_irqsave(&vmm_window_lock);
-    uint64_t pml4i, pdpti, pdi, pti;
+    uint64_t pml4i, pdpti, pdi;
     uint32_t batch = 0;
     for (pml4i = 0; pml4i < 256; pml4i++) {
         uint64_t *pml4 = vmm_window_map(pml4_phys);
@@ -1443,22 +1287,7 @@ vmm_free_user_pages(uint64_t pml4_phys)
                 if (pde & PTE_PS) continue; /* 2MB page — unexpected, skip */
 
                 uint64_t pt_phys = ARCH_PTE_ADDR(pde);
-                uint64_t *pt = vmm_window_map(pt_phys);
-                for (pti = 0; pti < 512; pti++) {
-                    uint64_t pte = pt[pti];
-                    if (pte != 0) {
-                        pt[pti] = 0;
-                        /* VMM_FLAG_SHARED: driver-owned RAM (fb backing) — clear
-                         * the PTE for the new image but do NOT free the frame
-                         * (the GPU driver owns it; see vmm.h). */
-                        if (pte & VMM_FLAG_SHARED)
-                            continue;
-                        uint64_t phys = ARCH_PTE_ADDR(pte);
-                        if (phys)
-                            pmm_free_page(phys);
-                    }
-                }
-                vmm_window_unmap();
+                release_user_pt(vmm_window_map(pt_phys), 1);
 
                 /* Let other CPUs acquire the lock during a large teardown. */
                 if (++batch >= 32) {

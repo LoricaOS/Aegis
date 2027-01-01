@@ -46,6 +46,7 @@ typedef struct {
     spinlock_t lock;
     spinlock_t op_lock;
     uint64_t brk;  /* The heap and its limit belong to the same shared VM. */
+    uint32_t last_lookup;  /* Array index only, protected by lock. */
 } vma_hdr_t;
 #define VMA_CAPACITY (((VMA_TABLE_PAGES * PAGE_SIZE) - sizeof(vma_hdr_t)) / sizeof(vma_entry_t))
 #define VMA_HDR_OFFSET (VMA_CAPACITY * sizeof(vma_entry_t))
@@ -144,12 +145,57 @@ static void vma_shift_right(vma_entry_t *table, uint32_t count, uint32_t idx) {
     }
 }
 
-static void vma_shift_left(vma_entry_t *table, uint32_t count, uint32_t idx) {
-    uint32_t i = idx;
-    while (i + 1 < count) {
-        table[i] = table[i + 1];
-        i++;
+/* Move the suffix at most once when removing or coalescing a run. */
+static uint32_t vma_erase(vma_entry_t *table, uint32_t count,
+                          uint32_t first, uint32_t past)
+{
+    if (first == past) return count;
+    while (past < count)
+        table[first++] = table[past++];
+    return first;
+}
+
+/* Lower bound by base, under the shared table lock. New mappings
+ * often append at the end or just before the high user stack. */
+static uint32_t vma_lower_bound(const vma_entry_t *t, uint32_t count, uint64_t base)
+{
+    if (count && base >= t[count - 1].base)
+        return base == t[count - 1].base ? count - 1 : count;
+    if (count >= 2 && base >= t[count - 2].base)
+        return base == t[count - 2].base ? count - 2 : count - 1;
+    uint32_t lo = 0, hi = count;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (t[mid].base < base) lo = mid + 1;
+        else hi = mid;
     }
+    return lo;
+}
+
+/* For a range edit, include a predecessor straddling the left edge. */
+static uint32_t vma_first(const vma_entry_t *t, uint32_t count, uint64_t base)
+{
+    uint32_t i = vma_lower_bound(t, count, base);
+    if (i && t[i - 1].base + t[i - 1].len > base) --i;
+    return i;
+}
+
+static void vma_trim_front(vma_entry_t *v, uint64_t base)
+{
+    uint64_t trim = base - v->base;
+    if (v->type == VMA_FILE) v->file_off += trim;
+    v->base = base;
+    v->len -= trim;
+}
+
+/* Caller reserves capacity for every split before changing the table.
+ * Copy all backing metadata, including inode generation and EOF bounds. */
+static void vma_split(vma_entry_t *t, uint32_t count, uint32_t i, uint64_t at)
+{
+    vma_shift_right(t, count, i + 1);
+    t[i + 1] = t[i];
+    vma_trim_front(&t[i + 1], at);
+    t[i].len = at - t[i].base;
 }
 
 static int vma_can_merge(const vma_entry_t *a, const vma_entry_t *b) {
@@ -163,6 +209,34 @@ static int vma_can_merge(const vma_entry_t *a, const vma_entry_t *b) {
 }
 
 /* ── public API ──────────────────────────────────────────────────────── */
+
+/* Find a single address under the table lock. */
+static vma_entry_t *vma_find_locked(struct aegis_process *proc, uint64_t va)
+{
+    vma_entry_t *t = proc->vma_table;
+    int lo = 0, hi = (int)*vcnt(proc) - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        if (va < t[mid].base) hi = mid - 1;
+        else if (va >= t[mid].base + t[mid].len) lo = mid + 1;
+        else return &t[mid];
+    }
+    return (vma_entry_t *)0;
+}
+
+uint64_t vma_overlap_end(struct aegis_process *proc, uint64_t start, uint64_t end)
+{
+    if (!proc || !proc->vma_table || start >= end) return 0;
+    spinlock_t *lk = vlock(proc);
+    irqflags_t fl = spin_lock_irqsave(lk);
+    const vma_entry_t *t = proc->vma_table;
+    /* The last entry starting before end either intersects the request
+     * or ends before it. Skip all intersecting entries in one retry. */
+    uint32_t past = vma_lower_bound(t, *vcnt(proc), end);
+    uint64_t next = past ? t[past - 1].base + t[past - 1].len : 0;
+    spin_unlock_irqrestore(lk, fl);
+    return next > start ? next : 0;
+}
 
 /* vma_find — return the VMA entry containing va, or NULL. The table is kept
  * sorted by base with non-overlapping entries, so binary search is valid.
@@ -178,15 +252,7 @@ vma_entry_t *vma_find(struct aegis_process *proc, uint64_t va) {
     if (!proc || !proc->vma_table) return (vma_entry_t *)0;
     spinlock_t *lk = vlock(proc);
     irqflags_t fl = spin_lock_irqsave(lk);
-    vma_entry_t *t = proc->vma_table;
-    vma_entry_t *result = (vma_entry_t *)0;
-    int lo = 0, hi = (int)*vcnt(proc) - 1;
-    while (lo <= hi) {
-        int mid = (lo + hi) / 2;
-        if (va < t[mid].base) hi = mid - 1;
-        else if (va >= t[mid].base + t[mid].len) lo = mid + 1;
-        else { result = &t[mid]; break; }
-    }
+    vma_entry_t *result = vma_find_locked(proc, va);
     spin_unlock_irqrestore(lk, fl);
     return result;
 }
@@ -205,18 +271,23 @@ vma_entry_t *vma_find(struct aegis_process *proc, uint64_t va) {
  * backing at another file's offset. Returns 1 and fills *out on a hit. */
 int vma_find_copy(struct aegis_process *proc, uint64_t va, vma_entry_t *out) {
     if (!proc || !proc->vma_table || !out) return 0;
-    spinlock_t *lk = vlock(proc);
-    irqflags_t fl = spin_lock_irqsave(lk);
+    vma_hdr_t *hdr = vma_hdr(proc);
+    irqflags_t fl = spin_lock_irqsave(&hdr->lock);
+    /* Adjacent faults and repeated syscalls often use the same mapping.
+     * Recheck the current bounds under the lock even on a hit. A split,
+     * removal or exec may have changed the slot or its permissions. */
     vma_entry_t *t = proc->vma_table;
-    int found = 0;
-    int lo = 0, hi = (int)*vcnt(proc) - 1;
-    while (lo <= hi) {
-        int mid = (lo + hi) / 2;
-        if (va < t[mid].base) hi = mid - 1;
-        else if (va >= t[mid].base + t[mid].len) lo = mid + 1;
-        else { *out = t[mid]; found = 1; break; }
+    uint32_t i = hdr->last_lookup;
+    vma_entry_t *v;
+    if (i < hdr->count && va >= t[i].base && va - t[i].base < t[i].len) {
+        v = &t[i];
+    } else {
+        v = vma_find_locked(proc, va);
+        if (v) hdr->last_lookup = (uint32_t)(v - t);
     }
-    spin_unlock_irqrestore(lk, fl);
+    int found = v != 0;
+    if (found) *out = *v;
+    spin_unlock_irqrestore(&hdr->lock, fl);
     return found;
 }
 
@@ -277,6 +348,7 @@ int vma_init(struct aegis_process *proc) {
     vma_hdr_t *hdr = (vma_hdr_t *)((char *)table + VMA_HDR_OFFSET);
     refcount_init(&hdr->rc, 1);
     hdr->count = 0;
+    hdr->last_lookup = 0;
     hdr->brk = 0;
     hdr->lock = (spinlock_t)SPINLOCK_INIT;
     hdr->op_lock = (spinlock_t)SPINLOCK_INIT;
@@ -300,10 +372,7 @@ static int vma_insert_nolock(struct aegis_process *proc,
     if (!table || len == 0)
         return -1;
 
-    /* Find insertion point: first entry with base > our base */
-    uint32_t idx = 0;
-    while (idx < count && table[idx].base < base)
-        idx++;
+    uint32_t idx = vma_lower_bound(table, count, base);
 
     /* Reject a STRICT overlap with the predecessor or successor entry. This is
      * the atomicity guarantee for concurrent mmap reservation: two sibling
@@ -328,8 +397,7 @@ static int vma_insert_nolock(struct aegis_process *proc,
         /* Check if we can also merge with the next entry */
         if (idx < count && vma_can_merge(&table[idx - 1], &table[idx])) {
             table[idx - 1].len += table[idx].len;
-            vma_shift_left(table, count, idx);
-            *vcnt(proc) = count - 1;
+            *vcnt(proc) = vma_erase(table, count, idx, idx + 1);
         }
         return 0;
     }
@@ -376,14 +444,12 @@ void vma_set_file_backing(struct aegis_process *proc, uint64_t base,
     irqflags_t fl = spin_lock_irqsave(lk);
     vma_entry_t *t = proc->vma_table;
     uint32_t count = *vcnt(proc);
-    for (uint32_t i = 0; i < count; i++) {
-        if (t[i].base == base) {
-            t[i].file_ino  = ino;
-            t[i].file_off  = file_off;
-            t[i].file_size = file_size;
-            t[i].file_gen  = file_gen;
-            break;
-        }
+    uint32_t i = vma_lower_bound(t, count, base);
+    if (i < count && t[i].base == base) {
+        t[i].file_ino  = ino;
+        t[i].file_off  = file_off;
+        t[i].file_size = file_size;
+        t[i].file_gen  = file_gen;
     }
     spin_unlock_irqrestore(lk, fl);
 }
@@ -406,101 +472,29 @@ static int vma_remove_nolock(struct aegis_process *proc, uint64_t base, uint64_t
     if (!table || len == 0)
         return 0;  /* nothing to remove — vacuously successful */
 
-    /* PASS 1 (read-only): determine whether the operation needs a free table
-     * slot it cannot get, and bail out BEFORE mutating anything. Only the
-     * "range entirely within one entry" case splits the entry in two, needing
-     * one new slot. At most one entry can be split per call: a split entry
-     * satisfies e->base < base && e_end > end, so it spans the whole removal
-     * range — no other entry can overlap that range, hence no full-removal can
-     * coexist with (or precede) the split. So the conservative check
-     * (count == capacity at a split) is exact: it rejects only the genuinely
-     * impossible case, and rejecting here leaves the table untouched, giving
-     * the caller true all-or-nothing semantics. */
-    {
-        uint32_t i;
-        for (i = 0; i < count; i++) {
-            vma_entry_t *e = &table[i];
-            uint64_t e_end = e->base + e->len;
-            if (e->base < base && e_end > end) {       /* contained split */
-                if (count >= proc->vma_capacity)
-                    return -1;                          /* table full — no mutation */
-                break;  /* at most one split per call; no need to scan further */
-            }
-        }
+    uint32_t first = vma_first(table, count, base);
+    uint32_t past = vma_lower_bound(table, count, end);
+    if (first >= past) return 0;
+    vma_entry_t *left = &table[first], *right = &table[past - 1];
+
+    /* Only a hole strictly inside one entry needs a new slot. Reject
+     * before modifying either fragment if the table is already full. */
+    if (left == right && left->base < base && left->base + left->len > end) {
+        if (count >= proc->vma_capacity) return -1;
+        vma_split(table, count, first, end);
+        left->len = base - left->base;
+        *vcnt(proc) = count + 1;
+        return 0;
     }
-
-    uint32_t i = 0;
-    while (i < count) {
-        vma_entry_t *e = &table[i];
-        uint64_t e_end = e->base + e->len;
-
-        /* No overlap */
-        if (e_end <= base || e->base >= end) {
-            i++;
-            continue;
-        }
-
-        /* Fully contained — remove entire entry */
-        if (e->base >= base && e_end <= end) {
-            vma_shift_left(table, count, i);
-            count--;
-            continue;  /* don't increment i — next entry shifted into slot */
-        }
-
-        /* Remove range cuts the beginning of this entry */
-        if (e->base >= base && e->base < end) {
-            uint64_t trim = end - e->base;
-            e->base += trim;
-            e->len  -= trim;
-            if (e->type == VMA_FILE) e->file_off += trim;  /* track file pos */
-            i++;
-            continue;
-        }
-
-        /* Remove range cuts the end of this entry */
-        if (e_end > base && e_end <= end) {
-            e->len = base - e->base;
-            i++;
-            continue;
-        }
-
-        /* Remove range is entirely within this entry — split */
-        if (e->base < base && e_end > end) {
-            /* PASS 1 guaranteed room for this single split. The check below is
-             * defensive: if it ever fired it would mean the table changed
-             * under us — propagate failure rather than silently corrupt. */
-            if (count >= proc->vma_capacity)
-                return -1;
-            /* Create right fragment. Capture the parent's file backing BEFORE
-             * truncating the left fragment; the right fragment starts at `end`
-             * so its file offset advances by (end - e->base). */
-            uint8_t  ftype = e->type;
-            uint32_t fino  = e->file_ino;
-            uint32_t fgen  = e->file_gen;
-            uint64_t fsize = e->file_size;
-            uint64_t foff  = e->file_off;
-            uint64_t obase = e->base;
-            vma_shift_right(table, count, i + 1);
-            count++;
-            table[i + 1].base = end;
-            table[i + 1].len  = e_end - end;
-            table[i + 1].prot = e->prot;
-            table[i + 1].type = ftype;
-            table[i + 1].file_ino  = fino;
-            table[i + 1].file_gen  = fgen;
-            table[i + 1].file_size = fsize;
-            table[i + 1].file_off  = (ftype == VMA_FILE) ? foff + (end - obase) : 0;
-            __builtin_memset(table[i + 1]._pad, 0, sizeof(table[i + 1]._pad));
-            /* Truncate left fragment (base unchanged → file_off unchanged) */
-            e->len = base - e->base;
-            i += 2;  /* skip both fragments */
-            continue;
-        }
-
-        i++;
+    if (left->base < base) {
+        left->len = base - left->base;
+        ++first;
     }
-
-    *vcnt(proc) = count;
+    if (right->base + right->len > end) {
+        vma_trim_front(right, end);
+        --past;
+    }
+    *vcnt(proc) = vma_erase(table, count, first, past);
     return 0;
 }
 
@@ -522,176 +516,34 @@ static int vma_update_prot_nolock(struct aegis_process *proc,
     if (!table || len == 0)
         return 0;  /* nothing to update — vacuously successful */
 
-    /* PASS 1 (read-only): sum the new slots this operation will need and bail
-     * out BEFORE mutating anything if the table cannot hold them. This gives
-     * the caller true all-or-nothing semantics (mprotect must not change page
-     * protections and then fail to record the split). vma_update_prot never
-     * removes entries, so no slot is ever freed mid-call — the running total
-     * never dips, making this conservative sum exact. The classification here
-     * mirrors PASS 2 exactly; keep them in sync.
-     *   start-partial split  → +1
-     *   end-partial   split  → +1
-     *   middle three-way     → +2 */
-    {
-        uint32_t extra = 0;
-        uint32_t i;
-        for (i = 0; i < count; i++) {
-            vma_entry_t *e = &table[i];
-            uint64_t e_end = e->base + e->len;
-            if (e_end <= base || e->base >= end)
-                continue;                              /* no overlap */
-            if (e->prot == new_prot)
-                continue;                              /* unchanged — no split */
-            if (e->base >= base && e_end <= end)
-                continue;                              /* fully contained — in place */
-            if (e->base >= base && e->base < end && e_end > end)
-                extra += 1;                            /* start-partial */
-            else if (e->base < base && e_end > base && e_end <= end)
-                extra += 1;                            /* end-partial */
-            else if (e->base < base && e_end > end)
-                extra += 2;                            /* middle three-way */
-        }
-        if ((uint64_t)count + (uint64_t)extra > (uint64_t)proc->vma_capacity)
-            return -1;                                 /* table full — no mutation */
+    uint32_t first = vma_first(table, count, base);
+    uint32_t past = vma_lower_bound(table, count, end);
+    if (first >= past) return 0;
+
+    /* A split can only occur at one of the two boundaries. Count both
+     * before touching either, including two cuts in the same mapping. */
+    const vma_entry_t *left = &table[first], *right = &table[past - 1];
+    int cut_left = left->base < base && left->prot != new_prot;
+    int cut_right = right->base + right->len > end && right->prot != new_prot;
+    if (count + cut_left + cut_right > proc->vma_capacity) return -1;
+    if (cut_left) {
+        vma_split(table, count++, first, base);
+        ++first;
+        ++past;
     }
+    if (cut_right)
+        vma_split(table, count++, past - 1, end);
+    for (uint32_t i = first; i < past; ++i)
+        table[i].prot = new_prot;
 
-    uint32_t i = 0;
-    while (i < count) {
-        vma_entry_t *e = &table[i];
-        uint64_t e_end = e->base + e->len;
-
-        /* No overlap */
-        if (e_end <= base || e->base >= end) {
-            i++;
-            continue;
-        }
-
-        /* Already has the target permissions */
-        if (e->prot == new_prot) {
-            i++;
-            continue;
-        }
-
-        /* Fully contained */
-        if (e->base >= base && e_end <= end) {
-            e->prot = new_prot;
-            i++;
-            continue;
-        }
-
-        /* Partial overlap at the start of this entry.
-         * PASS 1 reserved a slot for this split; the capacity check below is
-         * defensive (propagate, never silently skip — silent-skip here would
-         * desync the table from the page protections just changed). */
-        if (e->base >= base && e->base < end && e_end > end) {
-            if (count >= proc->vma_capacity) {
-                return -1;
-            }
-            /* Split: [e->base..end) gets new_prot, [end..e_end) keeps old */
-            {
-            uint8_t  ftype = e->type;
-            uint32_t fino  = e->file_ino;
-            uint32_t fgen  = e->file_gen;
-            uint64_t fsize = e->file_size, foff = e->file_off, obase = e->base;
-            vma_shift_right(table, count, i + 1);
-            count++;
-            table[i + 1].base = end;
-            table[i + 1].len  = e_end - end;
-            table[i + 1].prot = e->prot;
-            table[i + 1].type = ftype;
-            table[i + 1].file_ino  = fino;
-            table[i + 1].file_gen  = fgen;
-            table[i + 1].file_size = fsize;
-            table[i + 1].file_off  = (ftype == VMA_FILE) ? foff + (end - obase) : 0;
-            __builtin_memset(table[i + 1]._pad, 0, sizeof(table[i + 1]._pad));
-            e->len  = end - e->base;   /* base unchanged → file_off unchanged */
-            e->prot = new_prot;
-            }
-            i += 2;
-            continue;
-        }
-
-        /* Partial overlap at the end of this entry.
-         * PASS 1 reserved a slot for this split; check is defensive. */
-        if (e->base < base && e_end > base && e_end <= end) {
-            if (count >= proc->vma_capacity) {
-                return -1;
-            }
-            /* Split: [e->base..base) keeps old, [base..e_end) gets new_prot */
-            {
-            uint8_t  ftype = e->type;
-            uint32_t fino  = e->file_ino;
-            uint32_t fgen  = e->file_gen;
-            uint64_t fsize = e->file_size, foff = e->file_off, obase = e->base;
-            vma_shift_right(table, count, i + 1);
-            count++;
-            table[i + 1].base = base;
-            table[i + 1].len  = e_end - base;
-            table[i + 1].prot = new_prot;
-            table[i + 1].type = ftype;
-            table[i + 1].file_ino  = fino;
-            table[i + 1].file_gen  = fgen;
-            table[i + 1].file_size = fsize;
-            table[i + 1].file_off  = (ftype == VMA_FILE) ? foff + (base - obase) : 0;
-            __builtin_memset(table[i + 1]._pad, 0, sizeof(table[i + 1]._pad));
-            e->len = base - e->base;   /* base unchanged → file_off unchanged */
-            }
-            i += 2;
-            continue;
-        }
-
-        /* Range is entirely within this entry — three-way split.
-         * PASS 1 reserved two slots for this split; check is defensive. */
-        if (e->base < base && e_end > end) {
-            if (count + 2 > proc->vma_capacity) {
-                return -1;
-            }
-            uint32_t old_prot = e->prot;
-            uint8_t  old_type = e->type;
-            uint32_t fino  = e->file_ino;
-            uint32_t fgen  = e->file_gen;
-            uint64_t fsize = e->file_size, foff = e->file_off, obase = e->base;
-            /* Insert two new entries after this one */
-            vma_shift_right(table, count, i + 1);
-            count++;
-            vma_shift_right(table, count, i + 2);
-            count++;
-            /* Middle fragment: [base..end) with new_prot */
-            table[i + 1].base = base;
-            table[i + 1].len  = len;
-            table[i + 1].prot = new_prot;
-            table[i + 1].type = old_type;
-            table[i + 1].file_ino  = fino;
-            table[i + 1].file_gen  = fgen;
-            table[i + 1].file_size = fsize;
-            table[i + 1].file_off  = (old_type == VMA_FILE) ? foff + (base - obase) : 0;
-            __builtin_memset(table[i + 1]._pad, 0, sizeof(table[i + 1]._pad));
-            /* Right fragment: [end..e_end) with old prot */
-            table[i + 2].base = end;
-            table[i + 2].len  = e_end - end;
-            table[i + 2].prot = old_prot;
-            table[i + 2].type = old_type;
-            table[i + 2].file_ino  = fino;
-            table[i + 2].file_gen  = fgen;
-            table[i + 2].file_size = fsize;
-            table[i + 2].file_off  = (old_type == VMA_FILE) ? foff + (end - obase) : 0;
-            __builtin_memset(table[i + 2]._pad, 0, sizeof(table[i + 2]._pad));
-            /* Left fragment: [e->base..base) keeps old (base unchanged) */
-            e->len = base - e->base;
-            i += 3;
-            continue;
-        }
-
-        i++;
-    }
-
-    /* An allocator can commit a PROT_NONE arena a page at a time. Once the
-     * new prefix has the same protection as its neighbor, merge the two.
-     * Otherwise a single large arena consumes the entire table. Only fold
-     * anonymous ranges, never mappings with file offsets or shared backing. */
-    uint32_t kept = 0;
-    for (i = 0; i < count; ++i) {
-        if (kept && table[i].type == VMA_MMAP &&
+    /* Inserts already coalesce adjacent identical anonymous mappings.
+     * Only pairs touching this edit can have become mergeable. Include
+     * both neighbors so committing an arena a page at a time stays cheap. */
+    uint32_t begin = first ? first - 1 : 0;
+    uint32_t stop = past < count ? past + 1 : count;
+    uint32_t kept = begin;
+    for (uint32_t i = begin; i < stop; ++i) {
+        if (kept > begin && table[i].type == VMA_MMAP &&
             vma_can_merge(&table[kept - 1], &table[i])) {
             table[kept - 1].len += table[i].len;
         } else {
@@ -699,7 +551,7 @@ static int vma_update_prot_nolock(struct aegis_process *proc,
             ++kept;
         }
     }
-    *vcnt(proc) = kept;
+    *vcnt(proc) = vma_erase(table, count, kept, stop);
     return 0;
 }
 
@@ -738,6 +590,7 @@ int vma_clone(struct aegis_process *dst, struct aegis_process *src) {
      * page's tail; the memcpy above copies only entry bytes. */
     refcount_init(vma_rc(dst), 1);
     *vcnt(dst) = count;
+    vma_hdr(dst)->last_lookup = 0;
     vma_set_brk(dst, limit);
     { spinlock_t init = SPINLOCK_INIT; vma_hdr(dst)->lock = init; }
     { spinlock_t init = SPINLOCK_INIT; vma_hdr(dst)->op_lock = init; }

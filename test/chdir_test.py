@@ -15,12 +15,18 @@ program = r'''
 typedef struct { char cwd[256]; } aegis_process_t;
 static aegis_process_t caller = {"/home/river"};
 #define current_proc() (&caller)
+static uintptr_t denied_page, fault_at;
+static unsigned checks;
 int uaccess_range_mapped(uint64_t p, uint64_t len) { return p && len; }
 int uaccess_range_accessible(uint64_t p, uint64_t len, uint32_t prot) {
-    assert(prot == 1);
+    assert(prot == 1 && len && len <= 4096 - (p & 4095));
+    ++checks;
+    if (p == denied_page) return 0;
     return uaccess_range_mapped(p, len);
 }
 static int copy_from_user(void *to, const void *from, size_t len) {
+    assert(len == 1 && (uintptr_t)from != denied_page);
+    if ((uintptr_t)from == fault_at) return 1;
     memcpy(to, from, len);
     return 0;
 }
@@ -48,6 +54,8 @@ static int vfs_stat_path(const char *path, k_stat_t *st) {
 }
 '''
 program += kernel_function("kernel/fs/vfs.c", "path_canonicalize")
+program += kernel_function("kernel/mm/uaccess.h", "copy_string_chunk")
+program += kernel_function("kernel/syscall/uaccess_check.c", "copy_user_string")
 for name in ("copy_path_from_user", "sys_chdir", "sys_getcwd"):
     program += kernel_function("kernel/syscall/sys_file.c", name)
 program += r'''
@@ -59,6 +67,27 @@ static void change(const char *arg, uint64_t result, const char *expected) {
     assert(!strcmp(actual, expected));
 }
 int main(void) {
+    static char pages[8192] __attribute__((aligned(4096)));
+    uintptr_t edge = (uintptr_t)&pages[4096];
+    char out[16];
+    denied_page = edge;
+    memset(pages, 'a', sizeof(pages));
+    pages[4095] = 0;
+    assert(copy_user_string(out, edge - 3, sizeof(out)) == 3 && !strcmp(out, "aa"));
+    assert(checks == 1); /* Last readable byte was the terminator. */
+    pages[4095] = 'x';
+    assert(copy_user_string(out, edge - 3, sizeof(out)) == -EFAULT && checks == 3);
+    denied_page = 0;
+    pages[4097] = 0;
+    assert(copy_user_string(out, edge - 3, sizeof(out)) == 5 && !strcmp(out, "aaxa"));
+    fault_at = edge + 1;
+    assert(copy_user_string(out, edge - 3, sizeof(out)) == -EFAULT);
+    fault_at = 0;
+    assert(copy_user_string(out, edge - 3, 4) == 0 && !strcmp(out, "aax"));
+    assert(copy_user_string(out, UINT64_MAX, sizeof(out)) == -EFAULT);
+    assert(copy_user_string(out, edge, 0) == -EINVAL);
+    assert(copy_user_string(out, edge, 1) == 0 && !out[0]);
+
     change("..", 0, "/home");
     change("...", 0, "/home/...");
     change("../river/.cache", 0, "/home/river/.cache");

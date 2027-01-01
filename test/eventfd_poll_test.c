@@ -25,16 +25,64 @@ uint64_t __uaccess_copy(void *dst, const void *src, uint64_t len);
 #include "../kernel/syscall/fd_waitq.c"
 
 static aegis_process_t process;
+static unsigned freed;
 spinlock_t sched_lock = SPINLOCK_INIT;
 
 static struct aegis_task_t *percpu_current(void) { return (aegis_task_t *)&process; }
 void *kva_alloc_pages(uint64_t n) { return calloc(n, AEGIS_PAGE_SIZE); }
-void kva_free_pages(void *va, uint64_t n) { (void)n; free(va); }
+void kva_free_pages(void *va, uint64_t n) {
+    if (va == process.fd_table) {
+        assert(n == FD_TABLE_PAGES);
+        for (size_t i = 0; i < sizeof(fd_table_t); i += 4) {
+            uint32_t word;
+            __builtin_memcpy(&word, (char *)va + i, 4);
+            assert(word == FD_TABLE_POISON);
+        }
+    }
+    ++freed;
+    free(va);
+}
 void printk(const char *fmt, ...) { (void)fmt; }
 void panic_halt(const char *msg) { fputs(msg, stderr); abort(); }
 int signal_fatal_pending(void) { return 0; }
 void sched_block(void) { abort(); }
 void sched_wake_locked(aegis_task_t *task) { task->wake_pending = 1; }
+
+static void
+check_reused_slot(void)
+{
+    fd_table_t *t = process.fd_table;
+    int fd = (int)sys_eventfd2(0, 0);
+    fd_pin_t pin;
+    assert(fd >= 0 && fd_waitq_pin(fd, &pin));
+    eventfd_t *original = pin.object.priv;
+    assert(refcount_read(&original->refs) == 2);
+    aegis_task_t poller = {0};
+    waitq_entry_t entry = { .task = &poller };
+    waitq_add(pin.q, &entry);
+
+    /* A CLONE_FILES sibling closes and reuses the descriptor. */
+    irqflags_t fl = spin_lock_irqsave(&t->lock);
+    vfs_file_t old = t->fds[fd];
+    t->fds[fd] = (vfs_file_t){0};
+    spin_unlock_irqrestore(&t->lock, fl);
+    unsigned before = freed;
+    old.ops->close(old.priv);
+    assert(freed == before && refcount_read(&original->refs) == 1);
+    assert((int)sys_eventfd2(1, 0) == fd);
+    fd_object_pin_t current;
+    assert(fd_table_pin_object(t, fd, &current));
+    assert(current.priv != original && current.ops->poll(current.priv) == 5);
+    assert(pin.object.ops->poll(original) == 4 && pin.q == &original->read_waiters);
+    waitq_remove(pin.q, &entry);
+    fd_waitq_unpin(&pin);
+    assert(freed == before + 1 && !pin.q && !pin.object.ops && !pin.object.priv);
+    fd_waitq_unpin(&pin);
+    fd_table_unpin_object(&current);
+    assert(freed == before + 1);
+    assert(!fd_table_pin_object(t, -1, &current));
+    assert(!current.ops && !current.priv);
+}
 
 static void
 check_eventfd_wake(uint32_t flags)
@@ -46,8 +94,8 @@ check_eventfd_wake(uint32_t flags)
 
     fd_pin_t pin;
     assert(fd_waitq_pin(fd, &pin));
-    const vfs_ops_t *ops = pin.file.file.ops;
-    eventfd_t *event = pin.file.file.priv;
+    const vfs_ops_t *ops = pin.object.ops;
+    eventfd_t *event = pin.object.priv;
     aegis_task_t poller = {0}, writer = {0};
     waitq_entry_t poll_entry = { .task = &poller };
     waitq_entry_t write_entry = { .task = &writer };
@@ -90,6 +138,7 @@ main(void)
     assert(process.fd_table);
     check_eventfd_wake(0);
     check_eventfd_wake(EFD_SEMAPHORE);
+    check_reused_slot();
     fd_table_unref(process.fd_table);
     puts("eventfd poll wakeups: PASS");
     return 0;

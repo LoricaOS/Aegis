@@ -31,7 +31,7 @@ static void spin_unlock_irqrestore(int *lock, int flags) {
     assert(*lock && !flags); *lock = 0;
 }
 static uint64_t pt[64], frames[64];
-static int fail_frame, fail_map, unflushed;
+static int fail_frame, fail_map, unflushed, lookups;
 static uint64_t cache_flags;
 static unsigned index_of(uint64_t va) {
     assert(!(va % 4096) && va >= ARCH_KVA_BASE && va < ARCH_KVA_BASE + sizeof(pt)/8*4096);
@@ -54,10 +54,13 @@ static int vmm_try_map_page(uint64_t va, uint64_t frame, uint64_t flags) {
     pt[i] = frame; return 0;
 }
 static uint64_t vmm_phys_of(uint64_t va) {
+    ++lookups;
     assert(pt[index_of(va)]); return pt[index_of(va)];
 }
-static void vmm_unmap_page_noshoot(uint64_t va) {
-    assert(pt[index_of(va)]); pt[index_of(va)] = 0; ++unflushed;
+static uint64_t vmm_unmap_page_noshoot(uint64_t va) {
+    uint64_t frame = pt[index_of(va)];
+    assert(frame); pt[index_of(va)] = 0; ++unflushed;
+    return frame;
 }
 static void tlb_shootdown_kernel(uint64_t va, uint64_t end) {
     assert(end-va == (uint64_t)unflushed*4096); unflushed = 0;
@@ -97,8 +100,10 @@ int main(void) {
         kva_free_stack(a, 4);
         void *ordinary = kva_alloc_pages(5);
         assert((uintptr_t)ordinary == ARCH_KVA_BASE && pt[0] && !pt[5]);
+        assert(kva_page_phys(ordinary) == pt[0]);
         kva_free_stack(b, 4);
         kva_free_pages(ordinary, 5);
+        assert(lookups == i + 1);
         empty(10);
         assert(s_kva_next == ARCH_KVA_BASE+10*4096);
     }

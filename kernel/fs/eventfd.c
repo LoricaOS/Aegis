@@ -65,11 +65,12 @@ eventfd_read_fn(void *priv, void *buf, uint64_t off, uint64_t len)
 
     for (;;) {
         irqflags_t fl = spin_lock_irqsave(&e->lock);
-        if (e->count == 0) {
+        uint64_t count = __atomic_load_n(&e->count, __ATOMIC_RELAXED);
+        if (count == 0) {
             spin_unlock_irqrestore(&e->lock, fl);
             if (sched_current()->read_nonblock)
                 return (eventfd_close_fn(priv), -EAGAIN);
-            wait_event(&e->read_waiters, e->count > 0);
+            wait_event(&e->read_waiters, __atomic_load_n(&e->count, __ATOMIC_ACQUIRE) > 0);
             /* Killed while parked: wait_event broke out without the condition
              * (see wait_event.h) — return so the kill is delivered instead of
              * spinning in kernel mode. The pin is still held, so e stays live. */
@@ -77,15 +78,9 @@ eventfd_read_fn(void *priv, void *buf, uint64_t off, uint64_t len)
                 return (eventfd_close_fn(priv), -EINTR);
             continue;
         }
-        int was_full = e->count == EFD_VALMAX;
-        uint64_t val;
-        if (e->flags & EFD_SEMAPHORE) {
-            val = 1;
-            e->count -= 1;
-        } else {
-            val = e->count;
-            e->count = 0;
-        }
+        int was_full = count == EFD_VALMAX;
+        uint64_t val = (e->flags & EFD_SEMAPHORE) ? 1 : count;
+        __atomic_store_n(&e->count, count - val, __ATOMIC_RELEASE);
         spin_unlock_irqrestore(&e->lock, fl);
 
         __builtin_memcpy(buf, &val, 8);
@@ -122,11 +117,12 @@ eventfd_write_fn(void *priv, const void *buf, uint64_t len)
         return -EINVAL;
 
     irqflags_t fl = spin_lock_irqsave(&e->lock);
-    if (val > EFD_VALMAX - e->count) {
+    uint64_t count = __atomic_load_n(&e->count, __ATOMIC_RELAXED);
+    if (val > EFD_VALMAX - count) {
         spin_unlock_irqrestore(&e->lock, fl);
         return -EAGAIN;
     }
-    e->count += val;
+    __atomic_store_n(&e->count, count + val, __ATOMIC_RELEASE);
     spin_unlock_irqrestore(&e->lock, fl);
 
     /* Deposited a signal — wake readers + POLLIN pollers. */
@@ -139,12 +135,13 @@ eventfd_poll_fn(void *priv)
 {
     eventfd_t *e = (eventfd_t *)priv;
     uint16_t events = 0;
-    irqflags_t fl = spin_lock_irqsave(&e->lock);
-    if (e->count > 0)
+    /* Readers and writers still serialize updates. Both readiness bits
+     * describe the same published count, even under concurrent I/O. */
+    uint64_t count = __atomic_load_n(&e->count, __ATOMIC_ACQUIRE);
+    if (count > 0)
         events |= 0x0001;          /* POLLIN  */
-    if (e->count < EFD_VALMAX)
+    if (count < EFD_VALMAX)
         events |= 0x0004;          /* POLLOUT */
-    spin_unlock_irqrestore(&e->lock, fl);
     return events;
 }
 
@@ -173,13 +170,10 @@ eventfd_close_fn(void *priv)
 static void
 eventfd_dup_fn(void *priv)
 {
-    /* Plain inc under the object lock: every caller (fd_table_copy, fork,
-     * fd_table_pin, and the read pin above) holds a reference for the whole
-     * inc, so the object cannot be at zero — no refcount_inc_not_zero needed. */
+    /* The caller holds a live reference through this atomic increment.
+     * No counter state is touched. Close uses the same atomic refcount. */
     eventfd_t *e = (eventfd_t *)priv;
-    irqflags_t fl = spin_lock_irqsave(&e->lock);
     refcount_inc(&e->refs);
-    spin_unlock_irqrestore(&e->lock, fl);
 }
 
 static int
@@ -189,7 +183,7 @@ eventfd_stat_fn(void *priv, k_stat_t *st)
     __builtin_memset(st, 0, sizeof(*st));
     st->st_mode = S_IFIFO | 0600;
     st->st_ino  = 0;
-    st->st_size = (int64_t)e->count;
+    st->st_size = (int64_t)__atomic_load_n(&e->count, __ATOMIC_ACQUIRE);
     return 0;
 }
 

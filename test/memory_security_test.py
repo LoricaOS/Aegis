@@ -29,7 +29,8 @@ static int vmm_window_lock, vmm_lock;
 static uint64_t pages[32][512];
 static unsigned refs[32], maps, fail_map, flushes, expect_old_pin;
 static uint64_t child_pte;
-static void spin_lock(int *l) { assert(!*l); *l = 1; }
+static unsigned lock_epoch, last_map_epoch;
+static void spin_lock(int *l) { assert(!*l); *l = 1; ++lock_epoch; }
 static void spin_unlock(int *l) { assert(*l); *l = 0; }
 static int spin_lock_irqsave(int *l) { spin_lock(l); return 0; }
 static void spin_unlock_irqrestore(int *l, int f) { (void)f; spin_unlock(l); }
@@ -63,8 +64,17 @@ static int map_page_in(uint64_t p, uint64_t v, uint64_t frame, uint64_t flags, i
     if (fail_map) return -1;
     maps++; child_pte = frame | arch_pte_from_flags(flags); return 0;
 }
-static int vmm_map_user_page_nolock(uint64_t p, uint64_t v, uint64_t f, uint64_t flags) {
-    return map_page_in(p, v, f, flags, 0);
+static int vmm_map_user_page_nolock(uint64_t p, uint64_t v, uint64_t f, uint64_t flags, uint64_t **pt) {
+    /* The cache must belong to this 2 MiB span and the current lock
+     * acquisition. Use disjoint destination tables for adjacent spans. */
+    assert(vmm_window_lock && (v >> 21) < 2);
+    uint64_t *dst = pages[(v >> 21) ? 15 : 12];
+    if (*pt) assert(*pt == dst && lock_epoch == last_map_epoch);
+    *pt = dst;
+    last_map_epoch = lock_epoch;
+    int rc = map_page_in(p, v, f, flags, 0);
+    if (!rc) dst[(v >> 12) & 511] = child_pte;
+    return rc;
 }
 #define VMM_PAGE_SIZE 4096UL
 #define PTE_PS (1UL << 7)
@@ -76,7 +86,16 @@ static void reset(uint64_t flags, unsigned count) {
     refs[9] = count; maps = fail_map = flushes = 0; child_pte = 0;
 }
 '''
+# Use the same range implementation for the single-page contract tests.
+def user_pt(path, *names):
+    return (function(path, 'finish_user_pt') + '#include "kernel/mm/user_pt.h"\n' +
+            ''.join(function(path, name) for name in names))
+
+
 main = r'''
+static int vmm_set_user_prot(uint64_t p, uint64_t v, uint64_t f) {
+    return vmm_set_user_prot_range(p, v, v + 4096, f);
+}
 int main(void) {
     const uint64_t ro = VMM_FLAG_PRESENT | VMM_FLAG_USER | VMM_FLAG_NX;
     const uint64_t rw = ro | VMM_FLAG_WRITABLE;
@@ -126,6 +145,23 @@ int main(void) {
             assert(!maps && refs[9] == 1023);
         }
     }
+#ifdef X86_TEST
+    /* Cross the eager and COW fairness windows, then switch tables
+     * with a sparse tail and saved non-present frame at the last slot. */
+    for (int eager = 0; eager < 2; ++eager) {
+        reset(rw | VMM_FLAG_SHARED_OWNED, 303);
+        for (int i = 1; i < 300; ++i) pages[4][i] = pages[4][0];
+        pages[4][511] = pages[4][0];
+        pages[3][1] = 6 * 4096 | 3;
+        pages[6][0] = pages[4][0];
+        pages[6][511] = 9 * 4096 | VMM_FLAG_SHARED_OWNED;
+        assert((eager ? vmm_copy_user_pages(4096, 5 * 4096)
+                      : vmm_cow_user_pages(4096, 5 * 4096)) == 0);
+        assert(maps == 303 && refs[9] == 606 && !vmm_window_lock);
+        assert(!memcmp(pages[4], pages[12], sizeof(pages[4])));
+        assert(!memcmp(pages[6], pages[15], sizeof(pages[6])));
+    }
+#endif
     /* PROT_NONE before fork still carries bytes and lifetime ownership. */
     for (int eager = 0; eager < 2; eager++) {
         reset(ro, 1); pages[9][0] = 0xabcdef;
@@ -148,7 +184,8 @@ int main(void) {
 for arch, path in (("x86_64", "kernel/mm/vmm.c"), ("arm64", "kernel/arch/arm64/vmm.c")):
     header = f'#include "kernel/arch/{arch}/arch_vmm.h"\n'
     header += '#define X86_TEST\n#define decode(x) (x)\n' if arch == 'x86_64' else '#define decode(x) arch_pte_to_flags(x)\n'
-    bodies = '\n'.join(function(path, f) for f in ('vmm_set_user_prot', 'vmm_copy_user_pages', 'vmm_cow_user_pages', 'vmm_cow_fault_handle'))
+    bodies = user_pt(path, 'vmm_set_user_prot_range')
+    bodies += '\n'.join(function(path, f) for f in ('vmm_copy_user_pages', 'vmm_cow_user_pages', 'vmm_cow_fault_handle'))
     # tlbi instructions cannot run on the host; the production call site remains.
     bodies = re.sub(r'__asm__ volatile\("dsb ishst.*?::: "memory"\);', 'tlb_flush_local();', bodies)
     run_c(header + common + bodies + main)
@@ -324,17 +361,81 @@ vma_test += 'struct aegis_process { vma_entry_t *vma_table; uint32_t vma_capacit
 vma_test += vma_body
 vma_test += r'''
 static struct aegis_process p;
+
+static void range_edits(void) {
+    assert(!vma_init(&p));
+    const uint64_t page = 4096;
+    assert(!vma_insert(&p, 3*page, 8*page, 1, VMA_FILE));
+    vma_set_file_backing(&p, 3*page, 99, page, 57000, 42);
+    assert(!vma_insert(&p, 16*page, page, 1, VMA_SHARED_RO));
+    assert(!vma_insert(&p, page, page, 3, VMA_MMAP));
+    vma_entry_t saved[3], *t = p.vma_table;
+    assert(vma_snapshot(&p, saved, 3) == 3);
+    p.vma_capacity = 3;
+    assert(vma_remove(&p, 4*page, page) == -1);
+    p.vma_capacity = 4;
+    assert(vma_update_prot(&p, 4*page, page, 3) == -1);
+    assert(vma_count_get(&p) == 3 && !__builtin_memcmp(t, saved, sizeof(saved)));
+    p.vma_capacity = 5;
+    assert(!vma_update_prot(&p, 4*page, 3*page, 3));
+    assert(vma_count_get(&p) == 5 && t[2].prot == 3);
+    assert(t[1].file_off == page && t[2].file_off == 2*page && t[3].file_off == 5*page);
+    for (int i = 1; i < 4; ++i)
+        assert(t[i].file_gen == 42 && t[i].file_ino == 99 && t[i].file_size == 57000);
+    /* Cut across three file fragments, retaining both partial ends. */
+    assert(!vma_remove(&p, 3*page + 1, 5*page));
+    assert(vma_count_get(&p) == 4 && t[1].len == 1 && t[2].len == 3*page - 1);
+    assert(t[2].file_off == 6*page + 1 && t[2].file_gen == 42);
+    assert(!__builtin_memcmp(&t[3], saved + 2, sizeof(*t)));
+    assert(!vma_remove(&p, 9*page, page));
+    assert(t[3].base == 10*page && t[3].file_off == 8*page && t[3].file_gen == 42);
+    assert(!vma_remove(&p, 3*page, 8*page));
+    assert(vma_count_get(&p) == 2 && t[1].type == VMA_SHARED_RO);
+    assert(!vma_insert(&p, 3*page, page, 3, VMA_MMAP));
+    assert(!vma_insert(&p, 2*page, page, 0, VMA_MMAP));
+    assert(!vma_update_prot(&p, 2*page, page, 3));
+    assert(vma_count_get(&p) == 2 && t[0].len == 3*page && t[1].type == VMA_SHARED_RO);
+    /* A repeated lookup must observe edits by a CLONE_VM sibling, even
+     * when the same array slot is reused for a different mapping. */
+    struct aegis_process sibling = {0};
+    vma_share(&sibling, &p);
+    vma_entry_t v;
+    assert(vma_find_copy(&p, 16*page, &v) && v.type == VMA_SHARED_RO);
+    assert(!vma_remove(&sibling, 16*page, page));
+    assert(!vma_find_copy(&p, 16*page, &v));
+    assert(!vma_insert(&sibling, 16*page, page, 3, VMA_MMAP));
+    assert(vma_find_copy(&p, 16*page, &v) && v.type == VMA_MMAP && v.prot == 3);
+    assert(!vma_update_prot(&sibling, 16*page, page, 0));
+    assert(vma_find_copy(&p, 16*page, &v) && !v.prot);
+    assert(!vma_insert(&sibling, 10*page, page, 1, VMA_MMAP));
+    assert(vma_find_copy(&p, 16*page, &v) && !v.prot);
+    vma_clear(&sibling);
+    assert(!vma_find_copy(&p, 16*page, &v));
+    vma_free(&sibling);
+    vma_free(&p);
+}
+
 static void *writer(void *arg) {
     (void)arg;
     for (int i = 0; i < 1000; i++) {
         assert(vma_init(&p) == 0);
         assert(vma_insert(&p, 4096, 4096, 3, VMA_MMAP) == 0);
         assert(vma_insert(&p, 12288, 4096, 3, VMA_MMAP) == 0);
+        assert(!vma_overlap_end(&p, 0, 4096));
+        assert(!vma_overlap_end(&p, 8192, 12288));
+        assert(!vma_overlap_end(&p, 16384, 1UL<<30));
+        assert(vma_overlap_end(&p, 8191, 12288) == 8192);
+        assert(vma_overlap_end(&p, 8192, 12289) == 16384);
+        assert(vma_overlap_end(&p, 8192, 1UL<<30) == 16384);
+        assert(vma_overlap_end(&p, 4096, 16384) == 16384);
+        assert(vma_overlap_end(&p, 4096, 12288) == 8192);
+        assert(vma_find(&p, 12288) && !vma_find(&p, 8192));
         vma_free(&p);
     }
     return NULL;
 }
 int main(void) {
+    range_edits();
     pthread_t t; assert(!pthread_create(&t, NULL, writer, NULL));
     for (int i = 0; i < 10000; i++) {
         vma_entry_t entries[1];
@@ -420,15 +521,233 @@ int main(void) {
     return 0;
 }
 '''
+# The permanent x86 direct map allows all four levels to be read in place.
+# Retire only the lower half, from the leaves up, including saved frames.
+retire = r'''
+#define PTE_PS (1UL << 7)
+static unsigned released[16], flushes, dumps;
+static uint64_t alloc_table(void) {
+    assert(vmm_window_lock);
+    return fail_alloc ? 0 : 5*4096;
+}
+static void pmm_free_page(uint64_t phys) {
+    unsigned n = phys / 4096;
+    assert(vmm_window_lock && n < 16 && phys == n*4096 && n != 0);
+    assert(n != 1 && n != 7 && n != 8 && n != 10);
+    if (n == 4) assert(released[9] && released[11]);
+    if (n == 6) assert(released[12]);
+    if (n == 3) assert(released[4] && released[6]);
+    if (n == 2) assert(released[3]);
+    if (n == 5) assert(released[2]);
+    assert(!released[n]++);
+    if (n < 9) memset(tables[n], 0xa5, sizeof(tables[n]));
+}
+static void pmm_free_batch(const uint64_t *frames, unsigned n) {
+    assert(n && n <= 64);
+    for (unsigned i = 0; i < n; ++i) pmm_free_page(frames[i]);
+}
+static void tlb_flush_cr3(uint64_t phys) {
+    assert(!vmm_window_lock && phys == 5*4096 && released[5]);
+    ++flushes;
+}
+static int pmm_acct_enabled(void) { return 1; }
+static void pmm_acct_dump(const char *reason) {
+    assert(!vmm_window_lock && flushes == 1 && !strcmp(reason, "teardown"));
+    ++dumps;
+}
+'''
+retire_main = r'''
+int main(void) {
+    reset();
+    fail_alloc = 1;
+    assert(!vmm_create_user_pml4() && !vmm_window_lock);
+    fail_alloc = 0;
+    for (unsigned i = 0; i < 512; ++i) tables[1][i] = (7*4096) | (i << 1) | 1;
+    assert(vmm_create_user_pml4() == 5*4096 && !vmm_window_lock);
+    for (unsigned i = 0; i < 512; ++i)
+        assert(tables[5][i] == (i < 256 ? 0 : tables[1][i]));
+    tables[5][255] = 2*4096 | 3;
+    tables[2][511] = 3*4096 | 3;
+    tables[2][12] = tables[3][12] = 8*4096 | 3 | PTE_PS;
+    tables[3][0] = 4*4096 | 3;
+    tables[3][511] = 6*4096 | 3;
+    tables[4][0] = 9*4096; /* PROT_NONE */
+    tables[4][1] = 10*4096 | VMM_FLAG_SHARED | 3;
+    tables[4][511] = 11*4096 | VMM_FLAG_SHARED_OWNED;
+    tables[6][511] = 12*4096 | VMM_FLAG_PRESENT | VMM_FLAG_COW;
+    vmm_free_user_pml4(5*4096);
+    assert(!vmm_window_lock && flushes == 1 && dumps == 1);
+    return 0;
+}
+'''
+x86_vmm = "kernel/mm/vmm.c"
+run_c('#include "kernel/arch/x86_64/arch_vmm.h"\n' + mapper_common + retire +
+      function(x86_vmm, 'vmm_create_user_pml4') + function('kernel/mm/user_pt.h', 'next_leaf') +
+      function(x86_vmm, 'release_user_pt') + function(x86_vmm, 'vmm_free_user_pml4') +
+      retire_main)
+
+# A range can cross a 2 MiB table boundary, a hole and an executable
+# mapping. Flushing one data page must never cover an executable transition.
+protect_common = r'''
+#define PTE_PS (1UL << 7)
+static unsigned flushes, refs;
+static uint64_t lo[32], hi[32];
+static unsigned pmm_page_refcount(uint64_t p) {
+    assert(vmm_lock || vmm_window_lock);
+    assert(p == 9*4096 || p == 12*4096);
+    ++refs;
+    return p == 9*4096 ? 2 : 1;
+}
+static void tlb_shootdown(uint64_t root, uint64_t start, uint64_t end) {
+    assert(!vmm_window_lock && root == 4096 && flushes < 32);
+    lo[flushes] = start / 4096;
+    hi[flushes++] = end / 4096;
+}
+static void arch_vmm_invlpg(uint64_t start) {
+    assert(vmm_lock && flushes < 32);
+    lo[flushes++] = start / 4096;
+}
+'''
+protect_main = r'''
+int main(void) {
+    const uint64_t ro = VMM_FLAG_PRESENT | VMM_FLAG_USER | VMM_FLAG_NX;
+    const uint64_t rw = ro | VMM_FLAG_WRITABLE, rx = ro & ~VMM_FLAG_NX;
+    reset();
+    tables[1][0] = 2*4096 | 3;
+    tables[2][0] = 3*4096 | 3;
+    tables[3][0] = 4*4096 | 3;
+    tables[3][1] = 6*4096 | 3;
+    uint64_t *a = tables[4], *b = tables[6];
+    a[509] = b[65] = 0xabc;
+    a[510] = 9*4096; /* saved private frame, shared after fork */
+    a[511] = 10*4096 | arch_pte_from_flags(VMM_FLAG_SHARED);
+    b[0] = 11*4096 | arch_pte_from_flags(ro | VMM_FLAG_SHARED_OWNED);
+    b[1] = 12*4096 | arch_pte_from_flags(rx);
+    b[2] = b[63] = b[64] = 12*4096 | arch_pte_from_flags(ro);
+    uint64_t start = 510*4096, end = (512+65)*4096;
+    assert(vmm_set_user_prot_range(4096, start, end, rw) == 0);
+    assert(decode(a[510]) == (9*4096 | ro | VMM_FLAG_COW));
+    assert(decode(a[511]) == (10*4096 | rw | VMM_FLAG_SHARED));
+    assert(decode(b[0]) == (11*4096 | rw | VMM_FLAG_SHARED_OWNED));
+    assert(decode(b[1]) == (12*4096 | rw) && b[1] == b[2]);
+    assert(b[2] == b[63] && b[2] == b[64] && !b[3] && refs == 5);
+    assert(flushes == 4 && lo[0] == 510 && lo[1] == 512 && lo[2] == 513 && lo[3] == 514);
+#ifdef X86_TEST
+    assert(hi[0] == 512 && hi[1] == 513 && hi[2] == 514 && hi[3] == 577);
+#endif
+    flushes = 0;
+    assert(vmm_set_user_prot_range(4096, start, end, 0) == 0);
+    assert(a[510] == 9*4096 && b[1] == 12*4096);
+    assert(decode(a[511]) == (10*4096 | VMM_FLAG_SHARED));
+    assert(decode(b[0]) == (11*4096 | VMM_FLAG_SHARED_OWNED));
+    assert(flushes == 3 && lo[0] == 510 && lo[1] == 512 && lo[2] == 576);
+    flushes = 0;
+    assert(vmm_set_user_prot_range(4096, start, end, rx) == 0);
+    assert(flushes == 7 && refs == 5 && decode(a[510]) == (9*4096 | rx));
+#ifdef X86_TEST
+    for (unsigned i = 0; i < flushes; ++i) assert(hi[i] == lo[i] + 1);
+#endif
+    assert(vmm_set_user_prot_range(4096, 515*4096, 516*4096, ro) == -1);
+    assert(vmm_set_user_prot_range(4096, 515*4096, 516*4096, 0) == 0);
+    assert(vmm_set_user_prot_range(4096, 4UL<<20, 1UL<<30, 0) == -1);
+    assert(a[509] == 0xabc && b[65] == 0xabc && flushes == 7);
+    assert(!vmm_window_lock && !vmm_lock);
+    return 0;
+}
+'''
+
+# Unmapping must retire translations before releasing frames. Place the
+# second leaf table in a nonadjacent physical page and leave holes in both.
+unmap_common = r'''
+#define PTE_PS (1UL << 7)
+static unsigned pmm_page_refcount(uint64_t p) { (void)p; abort(); }
+static const uint64_t first = 510UL * 4096;
+static unsigned flushed, dropped[16];
+static void check_flush(uint64_t start) {
+    assert(start == first + flushed * 64UL * 4096);
+    assert(!tables[4][510] && !tables[4][511] && !tables[6][0]);
+    assert(!tables[6][2] && !tables[6][61]);
+    if (!flushed) {
+        assert(!dropped[9] && !dropped[11] && tables[6][62]);
+    } else {
+        assert(!tables[6][62] && !tables[6][63]);
+        assert(dropped[9] == 1 && dropped[11] == 2 && !dropped[12]);
+    }
+    ++flushed;
+}
+static void arch_vmm_invlpg(uint64_t start) {
+    assert(vmm_lock);
+    check_flush(start);
+}
+static void tlb_shootdown(uint64_t root, uint64_t start, uint64_t end) {
+    assert(!vmm_window_lock && root == 4096);
+    assert(end == start + (flushed ? 2 : 64) * 4096);
+    check_flush(start);
+}
+static void pmm_free_page(uint64_t p) {
+    assert(!(p % 4096) && !vmm_window_lock && !vmm_lock);
+    assert(p == 9*4096 || p == 11*4096 || p == 12*4096);
+    assert(flushed == (p == 12*4096 ? 2 : 1));
+    ++dropped[p / 4096];
+}
+static void pmm_free_batch(const uint64_t *frames, unsigned n) {
+    assert(n <= 64);
+    for (unsigned i = 0; i < n; ++i) pmm_free_page(frames[i]);
+}
+'''
+unmap_main = r'''
+int main(void) {
+    reset();
+    uint64_t rw = VMM_FLAG_PRESENT | VMM_FLAG_USER | VMM_FLAG_WRITABLE;
+    tables[1][0] = 2*4096 | 3;
+    tables[2][0] = 3*4096 | 3;
+    tables[3][0] = 4*4096 | 3;
+    tables[3][1] = 6*4096 | 3;
+    tables[4][509] = tables[6][64] = tables[5][0] = 0xabc;
+    tables[4][510] = 9*4096 | arch_pte_from_flags(0);  /* PROT_NONE */
+    tables[4][511] = 10*4096 | arch_pte_from_flags(rw | VMM_FLAG_SHARED);
+    tables[6][0] = 11*4096 | arch_pte_from_flags(rw | VMM_FLAG_SHARED_OWNED);
+    tables[6][2] = tables[6][0]; /* two references to one memfd page */
+    tables[6][61] = 10*4096 | arch_pte_from_flags(VMM_FLAG_SHARED);
+    tables[6][62] = 12*4096 | arch_pte_from_flags(VMM_FLAG_PRESENT | VMM_FLAG_COW);
+    tables[6][63] = 10*4096 | arch_pte_from_flags(rw | VMM_FLAG_SHARED);
+    assert(vmm_user_pte_conflict(4096, first, first + 4096) == first + 4096);
+    assert(vmm_user_pte_conflict(4096, first + 4096, first + 8192) == first + 8192);
+    assert(!vmm_user_pte_conflict(4096, first + 5*4096, first + 63*4096));
+    assert(vmm_user_pte_conflict(4096, first + 5*4096, first + 64*4096) == first + 64*4096);
+    release_user_pages(4096, first, first + 66*4096 - 1);
+    assert(!vmm_user_pte_conflict(4096, first, first + 66*4096));
+    assert(vmm_user_pte_conflict(4096, first, first + 67*4096) == first + 67*4096);
+    assert(!vmm_user_pte_conflict(4096, 4UL<<20, 1UL<<30));
+    assert(dropped[9] == 1 && dropped[11] == 2 && dropped[12] == 1);
+    assert(!dropped[10] && flushed == 2);
+    assert(tables[4][509] == 0xabc && tables[6][64] == 0xabc && tables[5][0] == 0xabc);
+    /* Already absent leaves, a missing table, and an empty range. */
+    release_user_pages(4096, first, first + 66*4096);
+    release_user_pages(4096, 4UL<<20, 5UL<<20);
+    release_user_pages(4096, first, first);
+    assert(flushed == 2 && !vmm_window_lock && !vmm_lock);
+    return 0;
+}
+'''
 for arch, path in (("x86_64", "kernel/mm/vmm.c"), ("arm64", "kernel/arch/arm64/vmm.c")):
     mapper = 'vmm_map_user_page_nolock' if arch == 'x86_64' else 'map_page_in'
     header = f'#include "kernel/arch/{arch}/arch_vmm.h"\n'
-    header += '#define decode(x) (x)\n#define fork_map(p,v,f,flags) vmm_map_user_page_nolock(p,v,f,flags)\n' if arch == 'x86_64' else '#define decode(x) arch_pte_to_flags(x)\n#define fork_map(p,v,f,flags) map_page_in(p,v,f,flags,0)\n'
+    header += '#define decode(x) (x)\n#define fork_map(p,v,f,flags) vmm_map_user_page_nolock(p,v,f,flags,&(uint64_t *){0})\n' if arch == 'x86_64' else '#define decode(x) arch_pte_to_flags(x)\n#define fork_map(p,v,f,flags) map_page_in(p,v,f,flags,0)\n'
     names = (mapper, 'vmm_try_map_page', 'vmm_map_page', 'vmm_map_user_page',
              'vmm_try_install_user_pte', 'vmm_try_map_user_page')
+    if arch == 'x86_64':
+        names = ('ensure_user_pt', *names)
     bodies = '\n'.join(function(path, name) for name in names)
     if arch == 'arm64':
         bodies = re.sub(r'__asm__ volatile\([\s\S]*?\);', '(void)0;', bodies)
     run_c(header + mapper_common + bodies + mapper_main)
+    protect = function(path, 'walk_to_pte') + user_pt(path, 'vmm_set_user_prot_range')
+    if arch == 'x86_64':
+        header += '#define X86_TEST\n'
+    run_c(header + mapper_common + protect_common + protect + protect_main)
+    unmap = function(path, 'walk_to_pte') + user_pt(path, 'vmm_unmap_user_batch', 'vmm_user_pte_conflict')
+    unmap += function("kernel/syscall/sys_memory.c", "release_user_pages")
+    run_c(header + mapper_common + unmap_common + unmap + unmap_main)
 
 print('memory mapping/COW/refcount, mmap authority, VMA lifetime and waitq checks: PASS')

@@ -32,7 +32,7 @@ struct waitq;
  */
 typedef struct {
     struct waitq  *q;
-    fd_table_pin_t file;
+    fd_object_pin_t object;
 } fd_pin_t;
 
 int  fd_waitq_pin(int fd, fd_pin_t *out);

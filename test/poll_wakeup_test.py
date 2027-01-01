@@ -102,41 +102,70 @@ event = r'''
 #include <stdio.h>
 #include <errno.h>
 #include <assert.h>
+#include "kernel/lib/refcount.h"
 typedef int irqflags_t;
 struct waitq {int wakes;};
-typedef struct {int lock;uint64_t count;unsigned flags;struct waitq read_waiters,write_waiters;} eventfd_t;
+typedef struct {int lock;uint64_t count;unsigned flags;struct waitq read_waiters,write_waiters;refcount_t refs;} eventfd_t;
 struct task {int read_nonblock;} task;
 static struct task *sched_current(void){return &task;}
-static int spin_lock_irqsave(int *l){(void)l;return 0;}
-static void spin_unlock_irqrestore(int *l,int f){(void)l;(void)f;}
+static int spin_lock_irqsave(int *l){assert(!*l);*l=1;return 0;}
+static void spin_unlock_irqrestore(int *l,int f){assert(*l && !f);*l=0;}
 static int signal_fatal_pending(void){return 0;}
 static void waitq_wake_all(struct waitq *q){q->wakes++;}
-static void eventfd_dup_fn(void *p){(void)p;}
-static void eventfd_close_fn(void *p){(void)p;}
+static int freed;
+static void kva_free_pages(void *p,int n){assert(p && n==1); ++freed;}
 #define wait_event(q,c) assert(c)
 #define EFD_SEMAPHORE 1
 #define EFD_VALMAX 0xfffffffffffffffeULL
 '''
-for name in ['eventfd_read_fn','eventfd_poll_fn','eventfd_read_get_waitq_fn']:
+for name in ['eventfd_dup_fn','eventfd_close_fn','eventfd_read_fn','eventfd_write_fn',
+             'eventfd_poll_fn','eventfd_read_get_waitq_fn']:
     event += function('kernel/fs/eventfd.c',name)
 event += r'''
-int main(void){eventfd_t e={.count=EFD_VALMAX};uint64_t out;
-struct waitq *q=eventfd_read_get_waitq_fn(&e);
-assert(!(eventfd_poll_fn(&e)&4));assert(eventfd_read_fn(&e,&out,0,8)==8);
-assert((eventfd_poll_fn(&e)&4) && q->wakes==1 && e.write_waiters.wakes==1);
-puts("eventfd read wakes writable epoll observers: ok");}
+int main(void) {
+    eventfd_t e={0};
+    refcount_init(&e.refs,1);
+    struct waitq *q=eventfd_read_get_waitq_fn(&e);
+    uint64_t in=UINT64_MAX, out;
+    assert(eventfd_write_fn(&e,&in,8)==-EINVAL);
+    assert(eventfd_write_fn(&e,&in,7)==-EINVAL);
+    assert(eventfd_poll_fn(&e)==4 && !q->wakes);
+    in=EFD_VALMAX;
+    assert(eventfd_write_fn(&e,&in,8)==8 && q->wakes==1);
+    in=1;
+    assert(eventfd_write_fn(&e,&in,8)==-EAGAIN);
+    assert(eventfd_poll_fn(&e)==1 && q->wakes==1);
+    assert(eventfd_read_fn(&e,&out,0,8)==8 && out==EFD_VALMAX);
+    assert(eventfd_poll_fn(&e)==4 && q->wakes==2 && e.write_waiters.wakes==1);
+    e.flags=EFD_SEMAPHORE;
+    task.read_nonblock=1;
+    in=2;
+    assert(eventfd_write_fn(&e,&in,8)==8 && q->wakes==3);
+    assert(eventfd_read_fn(&e,&out,0,8)==8 && out==1 && eventfd_poll_fn(&e)==5);
+    assert(eventfd_read_fn(&e,&out,0,8)==8 && out==1 && eventfd_poll_fn(&e)==4);
+    assert(eventfd_read_fn(&e,&out,0,8)==-EAGAIN);
+    assert(!e.lock && !freed && refcount_read(&e.refs)==1);
+    eventfd_close_fn(&e);
+    assert(freed==1);
+    puts("eventfd overflow, semaphore, reference balance and writable wakeups: ok");
+}
 '''
 poll = r'''
 #include <stdint.h>
 #include <assert.h>
 #include <stdio.h>
-typedef struct {uint16_t (*poll)(void *);} vfs_ops_t;
+typedef int waitq_t;
+typedef struct {void *task;} waitq_entry_t;
+#define sched_current() NULL
+static void waitq_add(waitq_t *q,waitq_entry_t *e){(void)q;(void)e;assert(0);}
+typedef struct {uint16_t (*poll)(void *);waitq_t *(*get_waitq)(void *);} vfs_ops_t;
 typedef struct {const vfs_ops_t *ops;void *priv;} vfs_file_t;
-typedef struct {vfs_file_t file;} fd_table_pin_t;
+typedef vfs_file_t fd_object_pin_t;
+typedef struct {fd_object_pin_t object;waitq_t *q;} fd_pin_t;
 typedef struct {void *fd_table;} aegis_process_t;
 static int pins;
-static int fd_table_pin(void *t,int fd,fd_table_pin_t *p){(void)t;(void)fd;(void)p;pins++;return 0;}
-static void fd_table_unpin(fd_table_pin_t *p){(void)p;}
+static int fd_table_pin_object(void *t,int fd,fd_object_pin_t *p){(void)t;(void)fd;(void)p;pins++;return 0;}
+static void fd_table_unpin_object(fd_object_pin_t *p){(void)p;}
 #define POLLIN 1
 #define POLLOUT 4
 #define POLLERR 8
@@ -145,8 +174,8 @@ static void fd_table_unpin(fd_table_pin_t *p){(void)p;}
 '''
 poll += function('kernel/syscall/sys_poll.c','poll_fd')
 poll += r'''
-int main(void){aegis_process_t p={0};assert(poll_fd(&p,-1,POLLIN)==0);assert(pins==0);
-assert(poll_fd(&p,9,POLLIN)==POLLNVAL);assert(pins==1);puts("poll negative fd ignored, closed positive fd invalid: ok");}
+int main(void){aegis_process_t p={0};fd_pin_t pin;assert(poll_fd(&p,-1,POLLIN,&pin,NULL)==0);assert(pins==0);
+assert(poll_fd(&p,9,POLLIN,&pin,NULL)==POLLNVAL);assert(pins==1);puts("poll negative fd ignored, closed positive fd invalid: ok");}
 '''
 with tempfile.TemporaryDirectory(prefix='aegis-poll-wakeup-') as tmp:
     for name, code in [('epoll',common),('eventfd',event),('poll',poll)]:

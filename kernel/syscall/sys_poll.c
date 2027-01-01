@@ -76,133 +76,95 @@ typedef struct {
 #define POLLNVAL 0x0020
 
 static uint16_t
-poll_fd(aegis_process_t *proc, int fd, uint16_t events)
+poll_fd(aegis_process_t *proc, int fd, uint16_t events,
+        fd_pin_t *pin, waitq_entry_t *entry)
 {
+    pin->q = NULL;
     /* Negative entries disable a poll slot; they are not invalid open fds. */
     if (fd < 0) return 0;
-    fd_table_pin_t pin;
-    if (!fd_table_pin(proc->fd_table, fd, &pin))
+    if (!fd_table_pin_object(proc->fd_table, fd, &pin->object))
         return POLLNVAL;
 
-    const vfs_ops_t *ops = pin.file.ops;
-    uint16_t revents;
-    if (ops->poll)
-        revents = ops->poll(pin.file.priv) & (events | POLLERR | POLLHUP);
-    else
-        revents = events & (POLLIN | POLLOUT);
-    fd_table_unpin(&pin);
+    const vfs_ops_t *ops = pin->object.ops;
+    void *priv = pin->object.priv;
+    /* Register before sampling readiness, closing the check-to-sleep gap.
+     * The same reference protects both the callback and any linked entry.
+     * A concurrent close/reopen cannot substitute another object's queue. */
+    if (entry && ops->get_waitq) {
+        pin->q = ops->get_waitq(priv);
+        if (pin->q) {
+            entry->task = sched_current();
+            waitq_add(pin->q, entry);
+        }
+    }
+    uint16_t revents = ops->poll
+        ? ops->poll(priv) & (events | POLLERR | POLLHUP)
+        : events & (POLLIN | POLLOUT);
+    if (!pin->q) fd_table_unpin_object(&pin->object);
     return revents;
 }
 
-uint64_t
-sys_poll(uint64_t fds_ptr, uint64_t nfds, uint64_t timeout_ms)
+/* select supplies a kernel array. For poll, take one bounded snapshot per
+ * scan, including after a wake. Both readiness and wait registration use
+ * that snapshot, even if a sibling changes the user array in between. */
+static int64_t
+do_poll(k_pollfd_t *pf, uint64_t nfds, uint64_t timeout_ms, const uint64_t *user_fds)
 {
-    if (nfds > 64) return SYS_ERR(EINVAL);
-    if (!user_ptr_valid(fds_ptr, nfds * sizeof(k_pollfd_t))) return SYS_ERR(EFAULT);
-
+    uint64_t bytes = nfds * sizeof(*pf);
     aegis_process_t *proc = current_proc();
 
     uint64_t start = poll_clock(timeout_ms);
 
     waitq_entry_t fd_entries[64];
-    waitq_t      *fd_queues[64];
     fd_pin_t      fd_pins[64];      /* object refs held across the block */
-    /* The timer entry is ALWAYS initialized and ALWAYS added to g_timer_waitq
-     * before sched_block (see below), even on the infinite-timeout path. The
-     * 100 Hz PIT wakes g_timer_waitq every tick, so the poller re-checks
-     * readiness regularly instead of waiting solely on a socket waitq event —
-     * which could otherwise miss a deliverable-data window and hang. Only the
-     * deadline-EXPIRY return is gated on a finite deadline. */
-    waitq_entry_t timer_entry;
-    timer_entry.task     = sched_current();
-    timer_entry.next     = (void *)0;
-    timer_entry.prev     = (void *)0;
-    timer_entry.on_queue = 0;
-
-    /* Cache fd values once at entry — userspace mutating the pollfd
-     * array mid-syscall would otherwise let us poll one fd and register
-     * on a different one (TOCTOU). */
-    int fds_cached[64];
-    for (uint64_t i = 0; i < nfds; i++) {
-        k_pollfd_t pfd;
-        if (copy_from_user(
-                &pfd,
-                (const void *)(uintptr_t)(fds_ptr + i * sizeof(k_pollfd_t)),
-                sizeof(k_pollfd_t)) != 0)
-            return SYS_ERR(EFAULT);
-        fds_cached[i] = pfd.fd;
-    }
+    waitq_entry_t timer_entry = { .task = sched_current() };
 
     for (;;) {
-        /* Re-validate the user pollfd array each iteration: it was checked once
-         * at entry, but this loop blocks (sched_block below) and then re-runs
-         * copy_from_user / copy_to_user on it. A sibling thread (CLONE_VM) can
-         * unmap it during the block. The copies are fault-contained, and every
-         * residual is checked below because the mapping can also disappear
-         * after this page-table walk. */
-        if (!user_ptr_valid(fds_ptr, nfds * sizeof(k_pollfd_t)))
-            return SYS_ERR(EFAULT);
+        /* A sibling can change permissions or unmap the array during the
+         * wait. Recheck both directions and reject any partial transfer. */
+        if (user_fds && !copy_from_user_checked_(pf, *user_fds, bytes))
+            return -EFAULT;
         int ready = 0;
-        uint64_t i;
-        for (i = 0; i < nfds; i++) {
-            k_pollfd_t pfd;
-            if (copy_from_user(
-                    &pfd,
-                    (const void *)(uintptr_t)(fds_ptr + i * sizeof(k_pollfd_t)),
-                    sizeof(k_pollfd_t)) != 0)
-                return SYS_ERR(EFAULT);
-            pfd.revents = 0;
-            pfd.revents = poll_fd(proc, pfd.fd, pfd.events);
-            if (pfd.revents) ready++;
-            if (copy_to_user(
-                    (void *)(uintptr_t)(fds_ptr + i * sizeof(k_pollfd_t)),
-                    &pfd, sizeof(k_pollfd_t)) != 0)
-                return SYS_ERR(EFAULT);
+        unsigned linked = 0;
+        for (uint64_t i = 0; i < nfds; i++) {
+            /* Once ready, the scan cannot block. Reuse the next free
+             * pin slot for all remaining transient references. */
+            waitq_entry_t *entry = timeout_ms && !ready ? &fd_entries[linked] : NULL;
+            pf[i].revents = poll_fd(proc, pf[i].fd, pf[i].events,
+                                    &fd_pins[linked], entry);
+            if (fd_pins[linked].q) linked++;
+            if (pf[i].revents) ready++;
         }
-        if (ready > 0 || timeout_ms == 0) return (uint64_t)ready;
-        if (poll_expired(start, timeout_ms)) return 0;
+        if (user_fds && !copy_to_user_checked_(*user_fds, pf, bytes))
+            ready = -EFAULT;
 
-        /* Register on every fd's waitq + g_timer_waitq (always, see below).
-         * Then sched_block. fd values come from fds_cached
-         * (snapshotted at entry) so a concurrent userspace mutation
-         * cannot make us register on a different fd than we polled.
-         * On wake, unregister from every queue (waitq_remove is
-         * idempotent — only removes if still queued; the wake path
-         * leaves entries for the woken task to detach itself). */
-        /* Pin each object for as long as our stack-allocated entry is linked
-         * into its queue — see fd_waitq.h. Without this a sibling thread
-         * (CLONE_FILES) closing the fd frees the object under us and the
-         * waitq_remove below writes into whatever now owns that memory. */
-        for (i = 0; i < nfds; i++) {
-            fd_waitq_pin(fds_cached[i], &fd_pins[i]);
-            fd_queues[i]           = fd_pins[i].q;
-            fd_entries[i].task     = sched_current();
-            fd_entries[i].next     = (void *)0;
-            fd_entries[i].prev     = (void *)0;
-            fd_entries[i].on_queue = 0;
-            if (fd_queues[i])
-                waitq_add(fd_queues[i], &fd_entries[i]);
+        int block = !ready && timeout_ms && !poll_expired(start, timeout_ms);
+        if (block) {
+            /* Even infinite waits get the periodic readiness recheck. */
+            waitq_add(&g_timer_waitq, &timer_entry);
+            sched_block();
+            waitq_remove(&g_timer_waitq, &timer_entry);
         }
-        /* ALWAYS register on the timer waitq — even for an infinite timeout —
-         * so the 100 Hz PIT re-wakes us to re-check readiness. */
-        waitq_add(&g_timer_waitq, &timer_entry);
 
-        sched_block();
-
-        for (i = 0; i < nfds; i++) {
-            if (fd_queues[i])
-                waitq_remove(fd_queues[i], &fd_entries[i]);
-            fd_waitq_unpin(&fd_pins[i]);   /* drop the ref AFTER unlinking */
+        /* Unlink before dropping each reference on every exit, including
+         * immediate readiness, failed copyout, timeout and interruption. */
+        for (unsigned i = 0; i < linked; i++) {
+            waitq_remove(fd_pins[i].q, &fd_entries[i]);
+            fd_waitq_unpin(&fd_pins[i]);
         }
-        waitq_remove(&g_timer_waitq, &timer_entry);
-
-        /* Interruptible: after cleanup (so no waitq entry is leaked), abort on a
-         * pending signal. This is the DNS/Ctrl-C hang fix — placed AFTER the
-         * waitq_remove bracket so every queue we registered on is detached
-         * before we return EINTR. */
+        if (!block) return ready;
         if (signal_check_pending())
-            return SYS_ERR(EINTR);
+            return -EINTR;
     }
+}
+
+uint64_t
+sys_poll(uint64_t fds_ptr, uint64_t nfds, uint64_t timeout_ms)
+{
+    k_pollfd_t pf[64];
+    if (nfds > 64) return SYS_ERR(EINVAL);
+    if (!nfds && !user_ptr_valid(fds_ptr, 0)) return SYS_ERR(EFAULT);
+    return (uint64_t)do_poll(pf, nfds, timeout_ms, nfds ? &fds_ptr : NULL);
 }
 
 /* ── select / pselect6 ──────────────────────────────────────────────────── */
@@ -222,54 +184,6 @@ static int  fdset_isset(const k_fd_set *s, int fd) { return (int)((s->w[fd >> 6]
 static void fdset_set(k_fd_set *s, int fd)          { s->w[fd >> 6] |= (1ULL << (fd & 63)); }
 static void fdset_zero(k_fd_set *s)                 { for (int i = 0; i < K_FD_WORDS; i++) s->w[i] = 0; }
 
-/* Block/wake loop over a KERNEL-resident pollfd array (no user memory touched
- * in the loop, so no per-iteration re-validation as in sys_poll). Returns the
- * ready count (>=0) or -EINTR. */
-static int64_t
-do_poll_k(k_pollfd_t *pf, uint64_t nfds, uint64_t timeout_ms)
-{
-    aegis_process_t *proc = current_proc();
-    uint64_t start = poll_clock(timeout_ms);
-    waitq_entry_t fd_entries[64];
-    waitq_t      *fd_queues[64];
-    fd_pin_t      fd_pins[64];      /* object refs held across the block */
-    waitq_entry_t timer_entry;
-    timer_entry.task = sched_current(); timer_entry.next = (void *)0;
-    timer_entry.prev = (void *)0;       timer_entry.on_queue = 0;
-
-    for (;;) {
-        int ready = 0;
-        uint64_t i;
-        for (i = 0; i < nfds; i++) {
-            pf[i].revents = 0;
-            pf[i].revents = poll_fd(proc, pf[i].fd, pf[i].events);
-            if (pf[i].revents) ready++;
-        }
-        if (ready > 0 || timeout_ms == 0) return ready;
-        if (poll_expired(start, timeout_ms)) return 0;
-
-        /* Pinned for the duration — see fd_waitq.h and sys_poll above. */
-        for (i = 0; i < nfds; i++) {
-            fd_waitq_pin(pf[i].fd, &fd_pins[i]);
-            fd_queues[i]           = fd_pins[i].q;
-            fd_entries[i].task     = sched_current();
-            fd_entries[i].next     = (void *)0;
-            fd_entries[i].prev     = (void *)0;
-            fd_entries[i].on_queue = 0;
-            if (fd_queues[i]) waitq_add(fd_queues[i], &fd_entries[i]);
-        }
-        waitq_add(&g_timer_waitq, &timer_entry);
-        sched_block();
-        for (i = 0; i < nfds; i++) {
-            if (fd_queues[i]) waitq_remove(fd_queues[i], &fd_entries[i]);
-            fd_waitq_unpin(&fd_pins[i]);   /* drop the ref AFTER unlinking */
-        }
-        waitq_remove(&g_timer_waitq, &timer_entry);
-
-        if (signal_check_pending()) return -EINTR;
-    }
-}
-
 /* Shared core: fd_sets already resolved to a caller-provided timeout (ms). */
 static uint64_t
 do_select(uint64_t nfds, uint64_t rfds, uint64_t wfds, uint64_t efds,
@@ -280,29 +194,30 @@ do_select(uint64_t nfds, uint64_t rfds, uint64_t wfds, uint64_t efds,
 
     k_fd_set R, W, E;
     fdset_zero(&R); fdset_zero(&W); fdset_zero(&E);
-    if (rfds) { if (!user_ptr_valid(rfds, nbytes)) return SYS_ERR(EFAULT);
-                if (copy_from_user(&R, (const void *)(uintptr_t)rfds, nbytes) != 0)
-                    return SYS_ERR(EFAULT); }
-    if (wfds) { if (!user_ptr_valid(wfds, nbytes)) return SYS_ERR(EFAULT);
-                if (copy_from_user(&W, (const void *)(uintptr_t)wfds, nbytes) != 0)
-                    return SYS_ERR(EFAULT); }
-    if (efds) { if (!user_ptr_valid(efds, nbytes)) return SYS_ERR(EFAULT);
-                if (copy_from_user(&E, (const void *)(uintptr_t)efds, nbytes) != 0)
-                    return SYS_ERR(EFAULT); }
+    if ((rfds && !copy_from_user_checked_(&R, rfds, nbytes)) ||
+        (wfds && !copy_from_user_checked_(&W, wfds, nbytes)) ||
+        (efds && !copy_from_user_checked_(&E, efds, nbytes)))
+        return SYS_ERR(EFAULT);
 
     k_pollfd_t pf[64];
     int m = 0;
-    for (int fd = 0; fd < (int)nfds; fd++) {
-        int wr = fdset_isset(&R, fd), ww = fdset_isset(&W, fd), we = fdset_isset(&E, fd);
-        if (!(wr || ww || we)) continue;
-        if (m >= 64) return SYS_ERR(EINVAL);
-        pf[m].fd = fd;
-        pf[m].events = (uint16_t)((wr ? POLLIN : 0) | (ww ? POLLOUT : 0));
-        pf[m].revents = 0;
-        m++;
+    /* Visit armed slots in descriptor order. Ignore padding in the last
+     * byte even when the caller supplied a partially used fd_set. */
+    for (unsigned word = 0; word * 64 < nfds; ++word) {
+        uint64_t bits = R.w[word] | W.w[word] | E.w[word];
+        while (bits) {
+            unsigned fd = word * 64 + __builtin_ctzll(bits);
+            if (fd >= nfds) break;
+            if (m >= 64) return SYS_ERR(EINVAL);
+            pf[m].fd = (int)fd;
+            pf[m].events = (fdset_isset(&R, fd) ? POLLIN : 0) |
+                           (fdset_isset(&W, fd) ? POLLOUT : 0);
+            ++m;
+            bits &= bits - 1;
+        }
     }
 
-    int64_t rc = do_poll_k(pf, (uint64_t)m, timeout_ms);
+    int64_t rc = do_poll(pf, (uint64_t)m, timeout_ms, NULL);
     if (rc < 0) return SYS_ERR((int)(-rc));
 
     k_fd_set RO, WO, EO;
@@ -314,11 +229,9 @@ do_select(uint64_t nfds, uint64_t rfds, uint64_t wfds, uint64_t efds,
         if ((re & (POLLOUT | POLLERR))         && fdset_isset(&W, fd)) { fdset_set(&WO, fd); count++; }
         if ((re & (POLLERR | POLLHUP))         && fdset_isset(&E, fd)) { fdset_set(&EO, fd); count++; }
     }
-    if (rfds && copy_to_user((void *)(uintptr_t)rfds, &RO, nbytes) != 0)
-        return SYS_ERR(EFAULT);
-    if (wfds && copy_to_user((void *)(uintptr_t)wfds, &WO, nbytes) != 0)
-        return SYS_ERR(EFAULT);
-    if (efds && copy_to_user((void *)(uintptr_t)efds, &EO, nbytes) != 0)
+    if ((rfds && !copy_to_user_checked_(rfds, &RO, nbytes)) ||
+        (wfds && !copy_to_user_checked_(wfds, &WO, nbytes)) ||
+        (efds && !copy_to_user_checked_(efds, &EO, nbytes)))
         return SYS_ERR(EFAULT);
     return (uint64_t)count;
 }

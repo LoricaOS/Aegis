@@ -828,11 +828,7 @@ static void icache_put(uint32_t ino, const ext2_inode_t *src)
     if (slot < 0)
         slot = (free_slot >= 0) ? free_slot : lru;
 
-    const uint8_t *s = (const uint8_t *)src;
-    uint8_t *d = (uint8_t *)&s_icache[slot].inode;
-    uint32_t b;
-    for (b = 0; b < sizeof(ext2_inode_t); b++)
-        d[b] = s[b];
+    s_icache[slot].inode = *src;
     s_icache[slot].ino = ino;
     s_icache[slot].age = ++s_icache_age;
 }
@@ -844,11 +840,7 @@ static int icache_get(uint32_t ino, ext2_inode_t *out)
     int i;
     for (i = 0; i < ICACHE_SLOTS; i++) {
         if (ino != 0 && s_icache[i].ino == ino) {
-            const uint8_t *s = (const uint8_t *)&s_icache[i].inode;
-            uint8_t *d = (uint8_t *)out;
-            uint32_t b;
-            for (b = 0; b < sizeof(ext2_inode_t); b++)
-                d[b] = s[b];
+            *out = s_icache[i].inode;
             s_icache[i].age = ++s_icache_age;
             return 1;
         }
@@ -1243,18 +1235,15 @@ int ext2_is_dir(uint32_t ino)
 /* ext2_check_perm — POSIX DAC permission check (no root bypass)      */
 /* ------------------------------------------------------------------ */
 
-int ext2_check_perm(uint32_t ino, uint16_t proc_uid, uint16_t proc_gid, int want)
+static int inode_perm(const ext2_inode_t *inode, uint16_t proc_uid,
+                      uint16_t proc_gid, int want)
 {
-    ext2_inode_t inode;
-    if (ext2_read_inode(ino, &inode) < 0)
-        return -EIO;
-
-    uint16_t mode = inode.i_mode;
+    uint16_t mode = inode->i_mode;
     uint16_t perm;
 
-    if (inode.i_uid == proc_uid) {
+    if (inode->i_uid == proc_uid) {
         perm = (mode >> 6) & 7;
-    } else if (inode.i_gid == proc_gid) {
+    } else if (inode->i_gid == proc_gid) {
         perm = (mode >> 3) & 7;
     } else {
         perm = mode & 7;
@@ -1263,6 +1252,14 @@ int ext2_check_perm(uint32_t ino, uint16_t proc_uid, uint16_t proc_gid, int want
     if ((perm & want) == (uint16_t)want)
         return 0;
     return -EACCES;
+}
+
+int ext2_check_perm(uint32_t ino, uint16_t proc_uid, uint16_t proc_gid, int want)
+{
+    ext2_inode_t inode;
+    if (ext2_read_inode(ino, &inode) < 0)
+        return -EIO;
+    return inode_perm(&inode, proc_uid, proc_gid, want);
 }
 
 static int ext2_caller_perm(uint32_t ino, int want)
@@ -1377,21 +1374,22 @@ restart_walk:
             return 0;
         }
 
+        /* Every entry to this walk holds ext2_lock. Keep the just-read
+         * child as the next directory, including for the DAC check.
+         * A symlink restart always reloads the correct starting inode. */
+        ext2_inode_t node;
+        if (ext2_read_inode_impl(current_ino, &node) < 0)
+            return -EIO;
         while (*p != '\0') {
             /* Start of this component within `resolved` — the bytes before it
              * are the directory the component lives in, which is what a
              * RELATIVE symlink target must be resolved against. */
             const char *comp_begin = p;
-            /* Extract next component */
-            char component[256];
-            uint32_t clen = 0;
-            while (*p != '\0' && *p != '/') {
-                if (clen == 255)
-                    return -ENAMETOOLONG;
-                component[clen++] = *p;
-                p++;
-            }
-            component[clen] = '\0';
+            /* Compare the bounded slice in place. The resolved path
+             * stays unchanged until a symlink restarts the walk. */
+            while (*p != '\0' && *p != '/') p++;
+            uint32_t clen = (uint32_t)(p - comp_begin);
+            if (clen > 255) return -ENAMETOOLONG;
 
             /* Skip trailing slashes */
             while (*p == '/')
@@ -1399,9 +1397,12 @@ restart_walk:
 
             int is_final = (*p == '\0');
 
-            int perm = ext2_caller_perm(current_ino, 1);
-            if (perm != 0)
-                return perm;
+            aegis_task_t *task = sched_current();
+            if (task && task->is_user) {
+                aegis_process_t *proc = current_proc();
+                int perm = inode_perm(&node, (uint16_t)proc->uid, (uint16_t)proc->gid, 1);
+                if (perm) return perm;
+            }
 
             /* ".." is normally a real ext2 entry. For an inode-rooted walk,
              * however, following it at the capability root would escape the
@@ -1420,22 +1421,17 @@ restart_walk:
              * Syscall paths are canonicalized at the boundary now, so a ".."
              * should not reach here at all; this just makes it harmless if
              * one does. */
-            if (component[0] == '.' && component[1] == '.' &&
-                component[2] == '\0' && current_ino == root_ino) {
+            if (clen == 2 && comp_begin[0] == '.' && comp_begin[1] == '.' &&
+                current_ino == root_ino) {
                 if (root_ino != EXT2_ROOT_INODE)
                     return -EACCES;
                 continue;
             }
 
-            /* Read current directory inode */
-            ext2_inode_t dir_inode;
-            if (ext2_read_inode(current_ino, &dir_inode) < 0)
-                return -EIO;
-
             /* Must be a directory */
-            if ((dir_inode.i_mode & EXT2_S_IFMT) != EXT2_S_IFDIR)
+            if ((node.i_mode & EXT2_S_IFMT) != EXT2_S_IFDIR)
                 return -ENOTDIR;
-            if (!dir_inode.i_size || dir_inode.i_size % s_block_size)
+            if (!node.i_size || node.i_size % s_block_size)
                 return -EIO;
 
             /* Search directory entries for component */
@@ -1443,9 +1439,9 @@ restart_walk:
             uint32_t child_ino = 0;
             uint32_t pos = 0;
 
-            while (pos < dir_inode.i_size) {
+            while (pos < node.i_size) {
                 uint32_t file_block = pos / s_block_size;
-                uint32_t blk = ext2_block_num(&dir_inode, file_block);
+                uint32_t blk = ext2_block_num_impl(&node, file_block, (int *)0);
                 if (blk == 0)
                     return -EIO;
                 uint8_t *data = cache_get_slot(blk);
@@ -1479,7 +1475,7 @@ restart_walk:
                         uint32_t k;
                         int match = 1;
                         for (k = 0; k < clen; k++) {
-                            if (de->name[k] != component[k]) {
+                            if (de->name[k] != comp_begin[k]) {
                                 match = 0;
                                 break;
                             }
@@ -1516,11 +1512,10 @@ restart_walk:
                 *touched = 1;
 
             /* Check if resolved inode is a symlink */
-            ext2_inode_t child_node;
-            if (ext2_read_inode(child_ino, &child_node) < 0)
+            if (ext2_read_inode_impl(child_ino, &node) < 0)
                 return -EIO;
 
-            if ((child_node.i_mode & EXT2_S_IFMT) == EXT2_S_IFLNK) {
+            if ((node.i_mode & EXT2_S_IFMT) == EXT2_S_IFLNK) {
                 /* Final component and no-follow requested: return the symlink inode */
                 if (is_final && !follow_final) {
                     *inode_out = child_ino;
@@ -1533,9 +1528,9 @@ restart_walk:
                     return -ELOOP;
 
                 char target[256];
-                if (child_node.i_size >= sizeof(target))
+                if (node.i_size >= sizeof(target))
                     return -ENAMETOOLONG;
-                int tlen = ext2_read_symlink_target(child_ino, target, sizeof(target));
+                int tlen = ext2_read_symlink_target_impl(child_ino, target, sizeof(target));
                 if (tlen < 0)
                     return tlen;
                 if (tlen == 0)
@@ -2167,16 +2162,18 @@ int ext2_volume_truncate(ext2_volume_t *v, uint32_t ino, ext2_inode_t *inode)
  * Caller holds the recursive namespace lock (including close and allocation). */
 void ext2_reclaim_unlinked(uint32_t ino)
 {
+    /* Most closes are for still-linked files. Check the link count before
+     * scanning all open descriptions, also on non-journaled volumes. */
+    ext2_inode_t in;
+    if (ext2_volume_inode(&ext2_root,ino,&in)) {
+        if (ext2_root.journal && root_tx_depth) root_tx_error=-EIO;
+        return;
+    }
+    if (in.i_links_count) return;
     if (!ext2_root.journal) {
         if (!ext2_pool_has_inode(ino)) ext2_volume_reclaim(&ext2_root,ino);
         return;
     }
-    ext2_inode_t in;
-    if (ext2_volume_inode(&ext2_root,ino,&in)) {
-        if (root_tx_depth) root_tx_error=-EIO;
-        return;
-    }
-    if (in.i_links_count) return;
     if (root_tx_depth) {
         int rc=ext2_pool_has_inode(ino) ? journal_orphan(ext2_root.journal,ino,&in)
                                        : ext2_volume_reclaim(&ext2_root,ino);

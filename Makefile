@@ -546,21 +546,28 @@ $(BUILD)/aegis.iso $(BUILD)/cryptroot-test.iso: $(LIMINE_BIN) $(LIMINE_MEDIA) Ma
 TEST_ARCH_FLAGS = -mno-red-zone -mno-mmx -mno-sse -mno-sse2 -march=x86-64 -mtune=generic
 include tools/test-rootfs.mk
 
-$(BUILD)/aegis-test.iso: $(KERNEL_STRIPPED) $(BUILD)/test-rootfs.img $(LIMINE_BIN) $(LIMINE_MEDIA) Makefile
-	@rm -rf $(BUILD)/test-isodir
-	@mkdir -p $(BUILD)/test-isodir/boot/limine $(BUILD)/test-isodir/EFI/BOOT
-	cp $(KERNEL_STRIPPED) $(BUILD)/test-isodir/boot/aegis.elf
-	cp $(BUILD)/test-rootfs.img $(BUILD)/test-isodir/boot/rootfs.img
-	printf 'timeout: 0\n\n/Aegis kernel test\n    protocol: limine\n    path: boot():/boot/aegis.elf\n    module_path: boot():/boot/rootfs.img\n    cmdline: boot=text\n' > $(BUILD)/test-isodir/boot/limine/limine.conf
-	cp $(LIMINE_BOOT) $(BUILD)/test-isodir/boot/limine/
-	cp $(LIMINE_EFI) $(BUILD)/test-isodir/EFI/BOOT/
+# All runtime images share the exact same guest. For comparisons, place
+# an unmodified reference kernel in build/runtime-base.elf (docs/runtime.md).
+$(BUILD)/aegis-test.iso: $(BUILD)/test-rootfs.img $(KERNEL_STRIPPED)
+RUNTIME_ISOS = $(BUILD)/aegis-runtime.iso $(BUILD)/aegis-runtime-rr.iso
+RUNTIME_BASE_ISOS = $(BUILD)/aegis-runtime-base.iso $(BUILD)/aegis-runtime-base-rr.iso
+$(RUNTIME_ISOS): $(BUILD)/runtime-rootfs.img $(KERNEL_STRIPPED)
+$(RUNTIME_BASE_ISOS): $(BUILD)/runtime-rootfs.img $(BUILD)/runtime-base.elf
+$(BUILD)/aegis-test.iso $(RUNTIME_ISOS) $(RUNTIME_BASE_ISOS): $(LIMINE_BIN) $(LIMINE_MEDIA) Makefile
+	@rm -rf $@.dir
+	@mkdir -p $@.dir/boot/limine $@.dir/EFI/BOOT
+	cp $(filter %.elf,$^) $@.dir/boot/aegis.elf
+	cp $(filter %-rootfs.img,$^) $@.dir/boot/rootfs.img
+	printf 'timeout: 0\n\n/Aegis kernel test\n    protocol: limine\n    path: boot():/boot/aegis.elf\n    module_path: boot():/boot/rootfs.img\n    cmdline: boot=text$(if $(filter %-rr.iso,$@), sched=rr)\n' > $@.dir/boot/limine/limine.conf
+	cp $(LIMINE_BOOT) $@.dir/boot/limine/
+	cp $(LIMINE_EFI) $@.dir/EFI/BOOT/
 	xorriso -as mkisofs -R -r -J \
 	    -b boot/limine/limine-bios-cd.bin \
 	    -no-emul-boot -boot-load-size 4 -boot-info-table \
 	    --efi-boot boot/limine/limine-uefi-cd.bin \
 	    -efi-boot-part --efi-boot-image \
 	    --protective-msdos-label \
-	    $(BUILD)/test-isodir -o $@
+	    $@.dir -o $@
 	$(LIMINE_BIN) bios-install $@
 
 # Multiboot2-protocol smoke ISO: same kernel, booted via the mb2 header +

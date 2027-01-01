@@ -55,7 +55,7 @@ static void drop(void *p) { assert(!table.lock && p == &refs && refs); --refs; }
 static const vfs_ops_t ops = {.dup = hold, .close = drop, .seekable = 1};
 '''
 for name in ("fd_table_alloc", "fd_table_copy", "fd_table_install",
-             "fd_table_pin", "fd_table_unpin", "fd_table_update_flags"):
+             "pin_slot", "fd_table_pin", "fd_table_unpin", "fd_table_update_flags"):
     program += kernel_function("kernel/fs/fd_table.c", name)
 for name in ("reserve_open", "finish_open", "fd_dup_lowest", "fd_dup_exact",
              "sys_fcntl", "sys_getrusage"):
@@ -110,7 +110,17 @@ int main(void)
     static const vfs_ops_t other = {0};
     vfs_file_t opened = {.ops = &other};
     assert(fd_table_install(&table, &opened) == 5);
+    table.fds[PROC_MAX_FDS - 1] = (vfs_file_t){
+        .ops = &other, .priv = &table, .offset = 17, .size = 8192, .flags = VFS_FD_CLOEXEC,
+        .kflags = VFS_KF_PROTECTED, .cap_root_inode = 98, .cap_rights = 19, .cap_root_gen = 88
+    };
     assert(fd_table_copy(&table) == &copy && refs == 6);
+    for (unsigned i = 0; i < PROC_MAX_FDS; ++i) {
+        if (table.fds[i].ops)
+            assert(!memcmp(&copy.fds[i], &table.fds[i], sizeof(vfs_file_t)));
+        else
+            assert(!copy.fds[i].ops && !copy.fds[i].kflags && !copy.fds[i].cap_rights);
+    }
     assert(!copy.fds[a].ops && !copy.fds[b].ops && copy.fds[5].ops == &other);
     assert(fd_table_install(&copy, &opened) == a && fd_table_install(&copy, &opened) == b);
     assert(finish_open(&table, b, 0, &opened, VFS_O_CLOEXEC) == (uint64_t)b);

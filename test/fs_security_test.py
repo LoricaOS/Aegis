@@ -385,7 +385,8 @@ int uaccess_range_mapped(uint64_t addr, uint64_t len) {
     return addr && len;
 }
 int uaccess_range_accessible(uint64_t addr, uint64_t len, uint32_t prot) {
-    assert(prot == 1 && (len == 32 || len == 1)); /* timestamp struct or path byte */
+    /* Timestamp struct or the checked portion of this path page. */
+    assert(prot == 1 && (len == 32 || (len && len <= 255 && len <= 4096 - (addr & 4095))));
     return uaccess_range_mapped(addr, len);
 }
 int mount_covers(const char *path) { (void)path; return 0; }
@@ -394,8 +395,10 @@ int mount_covers(const char *path) { (void)path; return 0; }
 METADATA += ''.join(line for line in (ROOT / 'kernel/syscall/sys_meta.c').read_text().splitlines(True)
                     if line.startswith('#define UTIME_'))
 for path, names in (
-    ('kernel/fs/fd_table.c', ('fd_table_pin', 'fd_table_unpin')),
+    ('kernel/fs/fd_table.c', ('pin_slot', 'fd_table_pin', 'fd_table_unpin')),
     ('kernel/fs/vfs.c', ('vfs_fchmod', 'vfs_fchown')),
+    ('kernel/mm/uaccess.h', ('copy_string_chunk',)),
+    ('kernel/syscall/uaccess_check.c', ('copy_user_string',)),
     ('kernel/syscall/sys_file.c', ('copy_path_from_user',)),
     ('kernel/syscall/sys_meta.c', ('resolve_path', 'sensitive_write_gate', 'meta_inode_gate_locked',
                                    'meta_gate_locked', 'fd_meta_gate_locked',
@@ -423,7 +426,7 @@ static uint64_t copy_to_user(void*d,const void*s,uint64_t n){if(host_fault)retur
 static uint64_t copy_from_user(void*d,const void*s,uint64_t n){if(host_fault)return n;memcpy(d,s,n);return 0;}
 static const vfs_ops_t g_pipe_read_ops;
 static void fd_table_assert_live(fd_table_t*t,const char*w){(void)w;assert(t->magic==FD_TABLE_MAGIC);}
-''' + '\n'.join(function('kernel/fs/fd_table.c', n) for n in ['fd_table_pin','fd_table_unpin','fd_table_advance_offset','fd_table_set_offset']) + '\n' + '\n'.join(function('kernel/syscall/sys_io.c', n) for n in ['fd_content_write_allowed','write_chunk','write_user_chunk','finish_write','read_user_chunk','sys_read','sys_write','sys_writev','sys_readv','sys_pread64','sys_pwrite64']) + '\n' + '\n'.join(function('kernel/syscall/sys_file.c', n) for n in ['fd_dup_lowest','sys_dup','sys_lseek']) + r'''
+''' + '\n'.join(function('kernel/fs/fd_table.c', n) for n in ['pin_slot', 'fd_table_pin','fd_table_unpin','fd_table_advance_offset','fd_table_set_offset']) + '\n' + '\n'.join(function('kernel/syscall/sys_io.c', n) for n in ['fd_content_write_allowed','write_chunk','write_user_chunk','finish_write','read_user_chunk','sys_read','sys_write','sys_writev','sys_readv','sys_pread64','sys_pwrite64']) + '\n' + '\n'.join(function('kernel/syscall/sys_file.c', n) for n in ['fd_dup_lowest','sys_dup','sys_lseek']) + r'''
 static ramfs_t fs;
 static fd_table_t table;
 static char data[8192] __attribute__((aligned(4096)));

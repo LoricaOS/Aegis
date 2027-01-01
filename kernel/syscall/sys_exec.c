@@ -21,6 +21,9 @@ extern spinlock_t sched_lock;
 _Static_assert(sizeof(execve_argbuf_t) <= EXECVE_ARGBUF_PAGES * 4096,
                "EXECVE_ARGBUF_PAGES too small for execve_argbuf_t");
 
+_Static_assert(EXECVE_ARGV_STRBYTES % 4096 == 0 && EXECVE_ENV_STRBYTES % 4096 == 0,
+               "large exec string buffers must span whole pages");
+
 /* Tell the dynamic loader when policy grants authority the caller lacked. */
 static int
 exec_gains_caps(const cap_slot_t *before, const cap_slot_t *after)
@@ -48,46 +51,77 @@ exec_requires_secure_start(const cap_slot_t *before, const cap_slot_t *after,
     return !ceiling_active || admin_gain || exec_gains_caps(before, after);
 }
 
-/* Copy a NULL-terminated user array of C-strings into a FLAT kernel buffer:
- * up to `max` entries, appended NUL-separated into strbuf[strbuf_sz], with a
- * NULL-terminated pointer table ptrs[0..n] pointing into strbuf. Returns the
- * entry count, or -1 if a user pointer is invalid OR the strings don't fit
- * (caller maps -1 to EFAULT — a too-large argv/env fails the exec rather than
- * silently truncating an arg, which used to chop long `sh -c "<recipe>"` args).
- * Shared by sys_execve and sys_spawn for both argv and envp. Callers guard
- * arr_uptr==0 themselves (argv requires a valid array; envp treats 0 as empty). */
-static int
-copy_user_argv(uint64_t arr_uptr, char *strbuf, int strbuf_sz, char *ptrs[], int max)
+static execve_argbuf_t *
+alloc_exec_args(void)
 {
-    int n = 0, off = 0;
-    uint64_t ptr_addr = arr_uptr;
-    while (n < max) {
-        if (!user_ptr_valid(ptr_addr, 8))
-            return -1;
-        uint64_t str_ptr;
-        if (copy_from_user(&str_ptr, (const void *)(uintptr_t)ptr_addr, 8))
-            return -1;
-        if (!str_ptr)
-            break;  /* NULL terminator */
-        ptrs[n] = &strbuf[off];
-        for (;;) {
-            if (off >= strbuf_sz - 1)
-                return -1;  /* arg strings exceed the buffer — fail, don't truncate */
-            if (!user_ptr_valid(str_ptr, 1))
-                return -1;
-            char c;
-            if (copy_from_user(&c, (const void *)(uintptr_t)str_ptr, 1))
-                return -1;
-            strbuf[off++] = c;
-            str_ptr++;
-            if (c == '\0')
-                break;
+    execve_argbuf_t *a = kva_alloc_pages(EXECVE_ARGBUF_PAGES);
+    if (a) a->argv_strs.large = a->env_strs.large = NULL;
+    return a;
+}
+
+static void
+free_exec_args(execve_argbuf_t *a)
+{
+    if (a->argv_strs.large)
+        kva_free_pages(a->argv_strs.large, EXECVE_ARGV_STRBYTES / 4096);
+    if (a->env_strs.large)
+        kva_free_pages(a->env_strs.large, EXECVE_ENV_STRBYTES / 4096);
+    kva_free_pages(a, EXECVE_ARGBUF_PAGES);
+}
+
+/* Copy one vector into flat, NUL-separated storage. Keep the existing
+ * limits (including the final reserved byte) and EFAULT on truncation.
+ * Build pointers only once the final location of the text is known. */
+static int
+copy_user_argv(uint64_t arr, exec_strings_t *text, unsigned limit,
+               char *ptrs[], uint64_t lengths[], int max)
+{
+    unsigned off = 0, capacity = sizeof(text->local);
+    char *data = text->local;
+    int n = 0;
+    for (; n < max; n++, arr += sizeof(uint64_t)) {
+        uint64_t src;
+        if (!copy_from_user_checked(&src, arr)) return -EFAULT;
+        if (!src) break;
+        int copied = copy_user_string(data + off, src, capacity - off);
+        if (!copied && !text->large) {
+            /* The last byte is a synthetic NUL. Continue at that byte
+             * without fetching any part of the user string twice. */
+            unsigned prefix = capacity - 1;
+            text->large = kva_alloc_pages(limit / 4096);
+            if (!text->large) return -ENOMEM;
+            __builtin_memcpy(text->large, data, prefix);
+            data = text->large;
+            capacity = limit;
+            copied = copy_user_string(data + prefix, src + (prefix - off), limit - prefix);
+            if (copied > 0) copied += prefix - off;
         }
-        n++;
-        ptr_addr += 8;
+        if (copied <= 0) return -EFAULT;
+        lengths[n] = copied;
+        off += copied;
     }
-    ptrs[n] = (char *)0;
+    for (int i = 0; i < n; ++i) {
+        ptrs[i] = data;
+        data += lengths[i];
+    }
+    ptrs[n] = NULL;
     return n;
+}
+
+static int
+load_exec_args(execve_argbuf_t *a, uint64_t argv, uint64_t envp, int *argc, int *envc)
+{
+    *argc = copy_user_argv(argv, &a->argv_strs, EXECVE_ARGV_STRBYTES,
+                           a->argv_ptrs, a->str_ptrs, EXECVE_MAX_ARGV);
+    if (*argc < 0) return *argc;
+    *envc = 0;
+    a->env_ptrs[0] = NULL;
+    if (envp) {
+        *envc = copy_user_argv(envp, &a->env_strs, EXECVE_ENV_STRBYTES,
+                               a->env_ptrs, a->env_str_ptrs, EXECVE_MAX_ENV);
+        if (*envc < 0) return *envc;
+    }
+    return 0;
 }
 
 /* Count the final kernel-owned vectors, including any shebang rewrite.
@@ -98,20 +132,20 @@ map_exec_stack(uint64_t pml4, const execve_argbuf_t *a, int argc, int envc)
     uint64_t size = 16 + 15 + sizeof(elf_auxv_t) +
                     (argc + envc + 3) * sizeof(uint64_t);
     for (int i = 0; i < argc; ++i)
-        size += __builtin_strlen(a->argv_ptrs[i]) + 1;
+        size += a->str_ptrs[i];
     for (int i = 0; i < envc; ++i)
-        size += __builtin_strlen(a->env_ptrs[i]) + 1;
+        size += a->env_str_ptrs[i];
     return proc_map_user_stack(pml4, size);
 }
 
-/* Place strings in reverse order and remember their relocated addresses.
- * The pointer arrays stay in the KVA argument buffer, off the kernel stack. */
+/* The KVA arrays hold lengths from the initial copy. Consume each once
+ * and replace it with the relocated address for the user pointer table. */
 static int
 write_stack_strings(uint64_t pml4_phys, uint64_t *sp, int n,
                     char *const strings[], uint64_t user_ptrs[])
 {
     for (int i = n - 1; i >= 0; i--) {
-        uint64_t len = __builtin_strlen(strings[i]) + 1;
+        uint64_t len = user_ptrs[i];
         if (len > *sp - AEGIS_USER_STACK_BASE)
             return -E2BIG;
         *sp -= len;
@@ -185,7 +219,7 @@ sys_execve(syscall_frame_t *frame,
     if (!random_is_ready())
         return SYS_ERR(EAGAIN);
     /* Allocate argv working area from kva — too large for kernel stack. */
-    execve_argbuf_t *abuf = kva_alloc_pages(EXECVE_ARGBUF_PAGES);
+    execve_argbuf_t *abuf = alloc_exec_args();
     if (!abuf)
         return SYS_ERR(ENOMEM);
 
@@ -195,19 +229,9 @@ sys_execve(syscall_frame_t *frame,
 
     /* 1. Copy path from user (<=255 bytes) */
     char path[256];
-    if (!user_ptr_valid(path_uptr, 1)) { ret = SYS_ERR(EFAULT); goto done; }
-    {
-        uint64_t i;
-        for (i = 0; i < sizeof(path) - 1; i++) {
-            if (!user_ptr_valid(path_uptr + i, 1))
-                { ret = SYS_ERR(EFAULT); goto done; }
-            char c;
-            if (copy_from_user(&c, (const void *)(uintptr_t)(path_uptr + i), 1))
-                { ret = SYS_ERR(EFAULT); goto done; }
-            path[i] = c;
-            if (c == '\0') break;
-        }
-        path[sizeof(path) - 1] = '\0';
+    if (copy_user_string(path, path_uptr, sizeof(path)) < 0) {
+        ret = SYS_ERR(EFAULT);
+        goto done;
     }
 
     /* 1.5 Resolve a relative program path against the cwd (execve("./script")
@@ -223,25 +247,11 @@ sys_execve(syscall_frame_t *frame,
     }
 
     /* 2. Copy argv and envp from user. */
-    int argc = copy_user_argv(argv_uptr, abuf->argv_strs, EXECVE_ARGV_STRBYTES,
-                              abuf->argv_ptrs, EXECVE_MAX_ARGV);
-    if (argc < 0) { ret = SYS_ERR(EFAULT); goto done; }
+    int argc, envc;
+    int args_rc = load_exec_args(abuf, argv_uptr, envp_uptr, &argc, &envc);
+    if (args_rc < 0) { ret = (uint64_t)(int64_t)args_rc; goto done; }
 
-    int envc = 0;
-    if (envp_uptr != 0) {
-        envc = copy_user_argv(envp_uptr, abuf->env_strs, EXECVE_ENV_STRBYTES, abuf->env_ptrs, EXECVE_MAX_ENV);
-        if (envc < 0) { ret = SYS_ERR(EFAULT); goto done; }
-    } else {
-        abuf->env_ptrs[0] = (char *)0;
-    }
-
-    /* Shebang re-exec state: a #! script is re-exec'd with its interpreter,
-     * looping back to the lookup below (bounded depth). Buffers live on the
-     * stack for the whole call. */
-    int  shebang_depth = 0;
-    char shebang_interp[256];
-    char shebang_arg[256];
-    char script_path[256];
+    int shebang_depth = 0;
 
 reload_binary:
     /* On a shebang reload, free the previous image before re-looking-up. */
@@ -263,40 +273,49 @@ reload_binary:
      * the interpreter path. New argv = [interp, (arg,) scriptpath, orig_argv[1..]];
      * argv[0] of the original invocation is dropped. Nested shebangs bounded. */
     if (elf_size >= 2 && elf_data[0] == '#' && elf_data[1] == '!') {
-        if (++shebang_depth > 4) { ret = SYS_ERR(ENOEXEC); goto done; }
+        if (shebang_depth == EXECVE_MAX_SCRIPTS) { ret = SYS_ERR(ENOEXEC); goto done; }
+        exec_script_t *script = &abuf->scripts[shebang_depth++];
+        size_t plen = __builtin_strlen(path) + 1;
+        __builtin_memcpy(script->path, path, plen);
+
+        /* The interpreter becomes argv[0] and the next lookup path. It
+         * can reuse path because a further rewrite drops argv[0]. */
         uint64_t p = 2;
         while (p < elf_size && (elf_data[p] == ' ' || elf_data[p] == '\t')) p++;
         uint64_t is = 0;
         while (p < elf_size && elf_data[p] != '\n' && elf_data[p] != ' ' &&
-               elf_data[p] != '\t' && is < sizeof(shebang_interp) - 1)
-            shebang_interp[is++] = (char)elf_data[p++];
-        shebang_interp[is] = '\0';
+               elf_data[p] != '\t' && is < sizeof(path) - 1)
+            path[is++] = (char)elf_data[p++];
+        path[is] = '\0';
         if (is == 0) { ret = SYS_ERR(ENOEXEC); goto done; }   /* "#!" with no interpreter */
         while (p < elf_size && (elf_data[p] == ' ' || elf_data[p] == '\t')) p++;
         uint64_t as = 0;
-        while (p < elf_size && elf_data[p] != '\n' && as < sizeof(shebang_arg) - 1)
-            shebang_arg[as++] = (char)elf_data[p++];
-        while (as > 0 && (shebang_arg[as-1] == ' ' || shebang_arg[as-1] == '\t' ||
-                          shebang_arg[as-1] == '\r')) as--;
-        shebang_arg[as] = '\0';
+        while (p < elf_size && elf_data[p] != '\n' && as < sizeof(script->arg) - 1)
+            script->arg[as++] = (char)elf_data[p++];
+        while (as > 0 && (script->arg[as-1] == ' ' || script->arg[as-1] == '\t' ||
+                          script->arg[as-1] == '\r')) as--;
+        script->arg[as] = '\0';
         int has_arg = (as > 0);
-        /* Rebuild argv. Snapshot the original pointers first (they index into
-         * abuf->argv_strs, which stays valid) before overwriting the array. */
-        for (uint64_t i = 0; i < sizeof(path); i++) script_path[i] = path[i];
-        char **saved = abuf->saved_ptrs;   /* kva, not the kernel stack — L6 */
-        int saved_n = argc;
-        if (saved_n > EXECVE_MAX_ARGV) saved_n = EXECVE_MAX_ARGV;
-        for (int i = 0; i < saved_n; i++) saved[i] = abuf->argv_ptrs[i];
-        int na = 0;
-        abuf->argv_ptrs[na++] = shebang_interp;
-        if (has_arg) abuf->argv_ptrs[na++] = shebang_arg;
-        abuf->argv_ptrs[na++] = script_path;
-        for (int i = 1; i < saved_n && na < EXECVE_MAX_ARGV - 1; i++)
-            abuf->argv_ptrs[na++] = saved[i];
-        abuf->argv_ptrs[na] = (char *)0;
-        argc = na;
-        for (uint64_t i = 0; i < sizeof(shebang_interp) && i < sizeof(path); i++)
-            path[i] = shebang_interp[i];
+        /* Shift the retained tail in place, from the end. Never put an
+         * argv-sized scratch vector on the kernel stack (audit L6). */
+        int head = 2 + has_arg;
+        int keep = argc > 0 ? argc - 1 : 0;
+        if (keep > EXECVE_MAX_ARGV - 1 - head) keep = EXECVE_MAX_ARGV - 1 - head;
+        for (int i = keep; i > 0; --i) {
+            abuf->argv_ptrs[head + i - 1] = abuf->argv_ptrs[i];
+            abuf->str_ptrs[head + i - 1] = abuf->str_ptrs[i];
+        }
+        /* Count only through the first NUL, including for binary input. */
+        abuf->argv_ptrs[0] = path;
+        abuf->str_ptrs[0] = __builtin_strlen(path) + 1;
+        if (has_arg) {
+            abuf->argv_ptrs[1] = script->arg;
+            abuf->str_ptrs[1] = __builtin_strlen(script->arg) + 1;
+        }
+        abuf->argv_ptrs[head - 1] = script->path;
+        abuf->str_ptrs[head - 1] = plen;
+        argc = head + keep;
+        abuf->argv_ptrs[argc] = NULL;
         goto reload_binary;
     }
 
@@ -553,7 +572,7 @@ reload_binary:
     goto done;
 
 fatal:
-    kva_free_pages(abuf, EXECVE_ARGBUF_PAGES);
+    free_exec_args(abuf);
     sched_exit();
     __builtin_unreachable();
 
@@ -567,7 +586,7 @@ done:
         spin_unlock_irqrestore(&sched_lock, fl);
     }
     if (image_buf) kva_free_pages(image_buf, image_pages);
-    kva_free_pages(abuf, EXECVE_ARGBUF_PAGES);
+    free_exec_args(abuf);
     return ret;
 }
 
@@ -609,7 +628,7 @@ sys_spawn(uint64_t path_uptr, uint64_t argv_uptr,
         return SYS_ERR(EAGAIN);
 
     /* Allocate argv working area from kva — too large for kernel stack. */
-    execve_argbuf_t *abuf = kva_alloc_pages(EXECVE_ARGBUF_PAGES);
+    execve_argbuf_t *abuf = alloc_exec_args();
     if (!abuf)
         return SYS_ERR(ENOMEM);
 
@@ -619,19 +638,9 @@ sys_spawn(uint64_t path_uptr, uint64_t argv_uptr,
 
     /* 1. Copy path from user (<=255 bytes) */
     char path[256];
-    if (!user_ptr_valid(path_uptr, 1)) { result = SYS_ERR(EFAULT); goto fail_early; }
-    {
-        uint64_t i;
-        for (i = 0; i < sizeof(path) - 1; i++) {
-            if (!user_ptr_valid(path_uptr + i, 1))
-                { result = SYS_ERR(EFAULT); goto fail_early; }
-            char c;
-            if (copy_from_user(&c, (const void *)(uintptr_t)(path_uptr + i), 1))
-                { result = SYS_ERR(EFAULT); goto fail_early; }
-            path[i] = c;
-            if (c == '\0') break;
-        }
-        path[sizeof(path) - 1] = '\0';
+    if (copy_user_string(path, path_uptr, sizeof(path)) < 0) {
+        result = SYS_ERR(EFAULT);
+        goto fail_early;
     }
 
     /* Resolve a relative spawn path against the cwd (parity with sys_execve). */
@@ -645,16 +654,9 @@ sys_spawn(uint64_t path_uptr, uint64_t argv_uptr,
     }
 
     /* 2. Copy argv and envp from user. */
-    int argc = copy_user_argv(argv_uptr, abuf->argv_strs, EXECVE_ARGV_STRBYTES, abuf->argv_ptrs, EXECVE_MAX_ARGV);
-    if (argc < 0) { result = SYS_ERR(EFAULT); goto fail_early; }
-
-    int envc = 0;
-    if (envp_uptr != 0) {
-        envc = copy_user_argv(envp_uptr, abuf->env_strs, EXECVE_ENV_STRBYTES, abuf->env_ptrs, EXECVE_MAX_ENV);
-        if (envc < 0) { result = SYS_ERR(EFAULT); goto fail_early; }
-    } else {
-        abuf->env_ptrs[0] = (char *)0;
-    }
+    int argc, envc;
+    int args_rc = load_exec_args(abuf, argv_uptr, envp_uptr, &argc, &envc);
+    if (args_rc < 0) { result = (uint64_t)(int64_t)args_rc; goto fail_early; }
 
     /* 3. Read the executable using the parent's identity. */
     int elf_size = elf_read_image(path, (uint16_t)parent->uid, (uint16_t)parent->gid,
@@ -975,7 +977,7 @@ sys_spawn(uint64_t path_uptr, uint64_t argv_uptr,
     sched_add(&child->task);
 
     /* Success — free argv buffer and return child PID */
-    kva_free_pages(abuf, EXECVE_ARGBUF_PAGES);
+    free_exec_args(abuf);
     return (uint64_t)child_pid;
 
 fail_child:
@@ -1003,6 +1005,6 @@ fail_child:
 
 fail_early:
     if (image_buf) kva_free_pages(image_buf, image_pages);
-    kva_free_pages(abuf, EXECVE_ARGBUF_PAGES);
+    free_exec_args(abuf);
     return result;
 }

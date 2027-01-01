@@ -18,12 +18,16 @@ SOCKET_SYSCALLS = (ROOT / "kernel/syscall/sys_socket.c").read_text()
 SOCKET = (ROOT / "kernel/net/socket.c").read_text()
 UNIX_SOCKET = (ROOT / "kernel/net/unix_socket.c").read_text()
 
-pin_body = TABLE.split("fd_table_pin(fd_table_t", 1)[1].split("\n}\n", 1)[0]
+pin_body = TABLE.split("pin_slot(fd_table_t", 1)[1].split("\n}\n", 1)[0]
 assert "spin_lock_irqsave(&t->lock)" in pin_body
 assert "file.ops->dup(file.priv)" in pin_body
 assert pin_body.index("spin_lock_irqsave") < pin_body.index("file.ops->dup")
 assert pin_body.index("file.ops->dup") < pin_body.index("spin_unlock_irqrestore")
-assert "ops->close(priv);" in TABLE.split("fd_table_unpin", 1)[1]
+assert pin_body.index("file.ops->dup(file.priv)") < pin_body.rindex("spin_unlock_irqrestore")
+assert "return pin_slot(t, fd, out, (fd_object_pin_t *)0);" in TABLE
+assert "return pin_slot(t, fd, (fd_table_pin_t *)0, out);" in TABLE
+for release in ("fd_table_unpin", "fd_table_unpin_object"):
+    assert "ops->close(priv);" in TABLE.split(release + "(", 1)[1].split("\n}", 1)[0]
 
 for name in ("sys_write", "sys_writev", "sys_read", "sys_pread64", "sys_pwrite64"):
     body = re.search(rf"\n{name}\([^)]*\)\n\{{(.*?)(?=\n\}}\n)", IO, re.S)
@@ -34,8 +38,9 @@ for name in ("sys_write", "sys_writev", "sys_read", "sys_pread64", "sys_pwrite64
 
 assert "proc->fd_table->fds[pfd.fd]" not in POLL
 assert "proc->fd_table->fds[pf[i].fd]" not in POLL
-assert "fd_table_pin(proc->fd_table, (int)fd" in EPOLL
-assert "fd_table_pin(proc->fd_table, fd, &out->file)" in WAITQ
+assert "fd_table_pin_object(proc->fd_table, (int)fd" in EPOLL
+assert "fd_table_pin_object(proc->fd_table, fd, &pin->object)" in POLL
+assert "fd_table_pin_object(proc->fd_table, fd, &out->object)" in WAITQ
 assert ".dup     = ramfs_dup_fn" in RAMFS
 assert ".dup     = ramfs_dir_dup_fn" in RAMFS
 

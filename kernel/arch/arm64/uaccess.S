@@ -147,6 +147,38 @@ arm64_copy_to_user:
     ret
 .size arm64_copy_to_user, . - arm64_copy_to_user
 
+/* Copy at most x2 bytes, stopping at the first NUL. Return the count
+ * including that NUL, or zero on either fault. No calls with PAN off. */
+.global copy_string_chunk
+.type copy_string_chunk, %function
+copy_string_chunk:
+    adrp    x4, arch_smap_enabled
+    ldr     w5, [x4, :lo12:arch_smap_enabled]
+    mov     x3, #0
+    cbz     x2, 3f
+    cbz     w5, .Lus_load
+    msr     pan, #0
+    isb
+.Lus_load:
+    ldrb    w4, [x1, x3]
+.Lus_store:
+    strb    w4, [x0, x3]
+    add     x3, x3, #1
+    cbz     w4, 2f
+    cmp     x3, x2
+    b.lo    .Lus_load
+    b       2f
+.Lus_fixup:
+    mov     x3, #0
+2:
+    cbz     w5, 3f
+    msr     pan, #1
+    isb
+3:
+    mov     x0, x3
+    ret
+.size copy_string_chunk, . - copy_string_chunk
+
     /* {fault_pc, fixup_pc} entries. 8-byte aligned; the linker gathers
      * __ex_table between __start_ex_table / __stop_ex_table (linker-arm64.ld). */
     .pushsection __ex_table, "a"
@@ -163,4 +195,6 @@ arm64_copy_to_user:
     .quad .Lut_store8, .Lut_fixup
     .quad .Lut_load,   .Lut_fixup
     .quad .Lut_store,  .Lut_fixup
+    .quad .Lus_load,   .Lus_fixup
+    .quad .Lus_store,  .Lus_fixup
     .popsection

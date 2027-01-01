@@ -69,6 +69,34 @@ static uint8_t s_filebuf_pages[AEGIS_MAX_CPUS];
  * cheap, especially in sparse allocator arenas. */
 #define MM_ANON_CLUSTER 8u
 
+/* A lazy reservation can have no PTE, and a driver PTE can have no VMA.
+ * Check both under the caller's operation lock. The result is a possible
+ * next candidate, never a reservation. vma_insert still arbitrates claims. */
+static uint64_t
+mapping_conflict(aegis_process_t *proc, uint64_t start, uint64_t end)
+{
+    uint64_t next = vma_overlap_end(proc, start, end);
+    if (next) return (next + 4095UL) & ~4095UL;
+    return vmm_user_pte_conflict(proc->pml4_phys, start, end);
+}
+
+/* The VMA operation lock covers the entire range. Keep each detached
+ * frame pinned until all CPUs have invalidated the old translations.
+ * A small fixed batch bounds both stack space and page-table lock time.
+ * One ref per mapping, even when several mappings share a memfd frame. */
+static void
+release_user_pages(uint64_t pml4_phys, uint64_t start, uint64_t end)
+{
+    uint64_t frames[64];
+    while (start < end) {
+        uint64_t pages = (end - start + 4095) / 4096;
+        unsigned count = pages < 64 ? (unsigned)pages : 64;
+        unsigned owned = vmm_unmap_user_batch(pml4_phys, start, count, frames);
+        pmm_free_batch(frames, owned);
+        start += count * 4096UL;
+    }
+}
+
 /*
  * sys_brk — syscall 12
  *
@@ -119,29 +147,10 @@ sys_brk_impl(uint64_t arg1)
          * (e.g. DIR.buf_pos/buf_end != 0) causes readdir to skip the
          * getdents64 refill path and crash on garbage dirent data. */
         uint64_t va;
-        /* PRE-SCAN: vmm_map_user_page PANICs on an already-present PTE. A
-         * MAP_FIXED mmap could have placed a page anywhere in this range, so
-         * scan first. If any page is already mapped, abort the grow and
-         * return the current break unchanged (brk failure convention).
-         *
-         * The vma_find check is load-bearing alongside the phys check: a
-         * MAP_FIXED *lazy anonymous* region in [brk, arg1) has a VMA but NO
-         * present PTE yet, so a phys-only scan is blind to it. Without this
-         * check brk would map its heap frames over that reserved range and then
-         * extend the heap VMA's len across it (line ~93), producing OVERLAPPING
-         * VMAs — breaking vma_find's sorted/non-overlapping invariant (the
-         * demand-fault hot path) and double-owning the frames (munmap of the
-         * mmap region would then double-free pages brk also believes it owns).
-         * Mirror sys_mmap's allocator pre-scan, which checks both. The scan range
-         * [brk, arg1) is disjoint from the heap's own VMA [base, brk), so this
-         * never false-positives on the heap itself. */
-        for (va = old_brk; va < arg1; va += 4096UL) {
-            if (vmm_phys_of_user_raw(proc->pml4_phys, va) != 0 ||
-                vma_find(proc, va) != (vma_entry_t *)0)
-                return old_brk;  /* range collides — leave brk unchanged */
-        }
+        if (mapping_conflict(proc, old_brk, arg1))
+            return old_brk;  /* range collides — leave brk unchanged */
 
-        /* ...and then RESERVE the range atomically before mapping it. The
+        /* RESERVE the range atomically before mapping it. The
          * pre-scan above is advisory only: it and the map loop below share no
          * lock, so a CLONE_VM sibling could land a MAP_FIXED page inside
          * [brk, arg1) in between, and vmm_map_user_page PANICs on an
@@ -194,15 +203,7 @@ sys_brk_impl(uint64_t arg1)
         /* Update the VMA under its leaf lock before releasing any frames. */
         if (vma_remove(proc, arg1, old_brk - arg1) != 0)
             return old_brk;
-        uint64_t va;
-        for (va = arg1; va < old_brk; va += 4096UL) {
-            uint64_t phys = vmm_phys_of_user_raw(proc->pml4_phys, va);
-            if (phys) {
-                uint64_t pte = vmm_pte_of_user_raw(proc->pml4_phys, va);
-                vmm_unmap_user_page(proc->pml4_phys, va);
-                if (!(pte & VMM_FLAG_SHARED)) pmm_free_page(phys);
-            }
-        }
+        release_user_pages(proc->pml4_phys, arg1, old_brk);
         vma_set_brk(proc, arg1);
     }
     return arg1;
@@ -425,28 +426,7 @@ sys_mmap_impl(uint64_t arg1, uint64_t arg2, uint64_t arg3,
         if (vma_insert(proc, addr, len, (uint32_t)(prot & 0x07), vma_type) != 0)
             return SYS_ERR(ENOMEM);
         reserved = 1;
-        /* Now silently unmap+free existing pages so the subsequent map loop
-         * does not hit an already-present PTE (which would panic_halt). Use
-         * vmm_phys_of_user_raw so PROT_NONE pages (PRESENT cleared but phys
-         * recorded by mprotect) are also caught. pmm_free_page is
-         * refcount-decrementing, so a MAP_SHARED memfd frame is released
-         * correctly without double-freeing — its other references survive. */
-        uint64_t va;
-        for (va = addr; va < addr + len; va += 4096UL) {
-            uint64_t phys = vmm_phys_of_user_raw(proc->pml4_phys, va);
-            if (phys) {
-                /* SECURITY: never free a VMM_FLAG_SHARED frame — it is
-                 * driver-owned RAM (e.g. the virtio-gpu framebuffer from
-                 * sys_fb_map) the process maps but does not own. Freeing it
-                 * returns live GPU/shared RAM to the allocator. Same guard
-                 * sys_munmap + the exit-teardown walks apply (H1); MAP_FIXED
-                 * replacement was missing it. Unmap only for shared frames. */
-                uint64_t pte = vmm_pte_of_user_raw(proc->pml4_phys, va);
-                vmm_unmap_user_page(proc->pml4_phys, va);
-                if (!(pte & VMM_FLAG_SHARED))
-                    pmm_free_page(phys);
-            }
-        }
+        release_user_pages(proc->pml4_phys, addr, addr + len);
         base = addr;
     } else {
         /* Aegis has no MAP_FIXED_NOREPLACE implementation. Preserve its
@@ -473,30 +453,7 @@ sys_mmap_impl(uint64_t arg1, uint64_t arg2, uint64_t arg3,
             }
             if (base > USER_ADDR_MAX - len)
                 break;
-            uint64_t sva, skip_to = 0;
-            for (sva = base; sva < base + len; sva += 4096UL) {
-                /* Occupied if a VMA reserves it OR a stray PTE is present.
-                 * The VMA check is load-bearing for lazy anon mmap: a reserved-
-                 * but-not-yet-faulted region has NO present PTE, so the phys
-                 * scan alone is blind to it and would hand the range out twice,
-                 * overlapping a live region (thread stack / lib BSS) and
-                 * corrupting it. Check the entire raw PTE, including entries
-                 * with PRESENT cleared or driver flags but no backing VMA.
-                 *
-                 * On a VMA hit, skip past the WHOLE VMA (skip_to = end), not one
-                 * page: bumping a page at a time and re-scanning the full len
-                 * range is O(occupied_pages * len) windowed page-table walks —
-                 * a real meltdown for a big mmap in a fragmented address space
-                 * (a self-hosting cc1 spun the kernel for minutes here). A stray
-                 * PTE with no VMA is rare, so skip just that page. */
-                vma_entry_t v;
-                if (vma_find_copy(proc, sva, &v)) {
-                    skip_to = v.base + v.len; break;
-                }
-                if (vmm_pte_of_user_raw(proc->pml4_phys, sva) != 0) {
-                    skip_to = sva + 4096UL; break;
-                }
-            }
+            uint64_t skip_to = mapping_conflict(proc, base, base + len);
             if (!skip_to) {
                 /* Reserve atomically. A sibling may have won the range
                  * since the scan (-2). Even a full table (-1) at a hint
@@ -966,12 +923,7 @@ sys_madvise(uint64_t addr, uint64_t len, uint64_t advice)
         }
         va = v.base + v.len;
     }
-    for (uint64_t va = addr; va < end; va += 4096UL) {
-        uint64_t phys = vmm_phys_of_user_raw(proc->pml4_phys, va);
-        if (!phys) continue;
-        vmm_unmap_user_page(proc->pml4_phys, va);
-        pmm_free_page(phys);  /* Drop only our reference, including after fork. */
-    }
+    release_user_pages(proc->pml4_phys, addr, end);
 out:
     vma_op_unlock(proc, fl);
     return rc;
@@ -1030,35 +982,7 @@ sys_munmap_impl(uint64_t arg1, uint64_t arg2)
     if (vma_remove(proc, arg1, len) != 0)
         return SYS_ERR(ENOMEM);   /* -ENOMEM: cannot record split */
 
-    /* Unmap and drop one reference on every actually-mapped frame in the
-     * range. With ref-on-map in sys_mmap, a MAP_SHARED memfd frame carries
-     * one reference per live mapping plus the memfd's own; pmm_free_page
-     * here decrements — it only returns the frame to the allocator when the
-     * memfd and every mapping have released it. A private frame is freed as
-     * before (its lone 1->0 transition). No shared special-case: that would
-     * leak the per-mapping reference taken in sys_mmap. */
-    uint64_t va;
-    for (va = arg1; va < arg1 + len; va += 4096UL) {
-        /* H4: use vmm_phys_of_user_raw to find physical frames even when
-         * PRESENT is cleared (PROT_NONE pages from mprotect). Without this,
-         * munmap leaks physical frames for PROT_NONE pages. */
-        uint64_t phys = vmm_phys_of_user_raw(proc->pml4_phys, va);
-        if (phys) {
-            /* SECURITY (H1): never free a VMM_FLAG_SHARED frame — it is
-             * driver-owned RAM (e.g. the virtio-gpu framebuffer published by
-             * sys_fb_map) that the process maps but does not own. Freeing it
-             * returns live GPU/shared RAM to the allocator -> cross-context
-             * corruption. Same guard the exit-teardown walks already apply
-             * (vmm_free_user_pml4 / vmm_free_user_pages). Unmap only. */
-            uint64_t pte = vmm_pte_of_user_raw(proc->pml4_phys, va);
-            /* Clear the PTE first so the exit-time teardown
-             * (vmm_free_user_pml4) won't see this frame and decrement a
-             * second time for the same mapping. */
-            vmm_unmap_user_page(proc->pml4_phys, va);
-            if (!(pte & VMM_FLAG_SHARED))
-                pmm_free_page(phys);
-        }
-    }
+    release_user_pages(proc->pml4_phys, arg1, arg1 + len);
 
     /* Return VA range to freelist for reuse by future mmap calls. */
     mmap_free_insert(proc, arg1, len);
@@ -1144,10 +1068,7 @@ sys_mremap_impl(uint64_t old_addr, uint64_t old_size, uint64_t new_size,
             return SYS_ERR(EINVAL);
         if (vma_remove(proc, tail, tlen) != 0)
             return SYS_ERR(ENOMEM);      /* table full for the split — untouched */
-        for (uint64_t va = tail; va < tail + tlen; va += 4096UL) {
-            uint64_t p = vmm_phys_of_user_raw(proc->pml4_phys, va);
-            if (p) { vmm_unmap_user_page(proc->pml4_phys, va); pmm_free_page(p); }
-        }
+        release_user_pages(proc->pml4_phys, tail, tail + tlen);
         return old_addr;
     }
 
@@ -1155,10 +1076,8 @@ sys_mremap_impl(uint64_t old_addr, uint64_t old_size, uint64_t new_size,
     uint64_t ext = old_addr + osz, glen = nsz - osz;
     if (glen / 4096UL > MM_MAX_RANGE_PAGES)
         return SYS_ERR(EINVAL);
-    for (uint64_t va = ext; va < ext + glen; va += 4096UL) {
-        if (vma_find(proc, va) || vmm_phys_of_user_raw(proc->pml4_phys, va))
-            return SYS_ERR(ENOMEM);      /* blocked — v1 does not relocate */
-    }
+    if (mapping_conflict(proc, ext, ext + glen))
+        return SYS_ERR(ENOMEM);  /* blocked — v1 does not relocate */
     /* Same prot+type and adjacent, so vma_insert MERGES the extension into the
      * existing entry: the mapping becomes [old_addr, nsz). Lazy — no pages
      * allocated here. */
@@ -1244,68 +1163,17 @@ sys_mprotect_impl(uint64_t addr, uint64_t len, uint64_t prot)
         }
     }
 
-    /* Update the VMA table FIRST so the page-protection change and its
-     * bookkeeping are all-or-nothing. vma_update_prot only touches the table;
-     * if a partial-overlap split cannot fit (table full) it returns -1 having
-     * changed nothing, and we fail with -ENOMEM before any PTE is modified —
-     * the protections and the table never desync. (Linux mprotect likewise
-     * returns ENOMEM when it cannot allocate the VMA split, so the errno is
-     * POSIX-faithful.)
-     *
-     * Ordering note re: the !any_mapped ENOMEM check below: a range with no
-     * backing frames also has no overlapping VMA entry (a live VMA always has
-     * frames — PROT_NONE pages keep their phys recorded, so they too count as
-     * mapped), so for such a range vma_update_prot is a no-op (no overlap →
-     * extra==0, no mutation). Running it first is therefore consistent with
-     * returning ENOMEM afterward: nothing was changed in that case either. */
+    /* Reserve any VMA splits before changing PTEs. The update either
+     * succeeds completely or leaves the old table intact. */
     if (vma_update_prot(proc, addr, rlen, (uint32_t)(prot & 0x07)) != 0)
-        return SYS_ERR(ENOMEM);   /* -ENOMEM: cannot record split */
+        return SYS_ERR(ENOMEM);
 
-    uint64_t va;
-    int any_mapped = 0;   /* did at least one page in the range have a mapping? */
-    for (va = addr; va < addr + rlen; va += 4096UL) {
-        /* vmm_set_user_prot returns -1 ONLY when the page has no backing
-         * frame at any paging level (an absent PML4/PDPT/PD entry, or a PT
-         * entry with neither PRESENT nor a stored phys). It performs no
-         * allocation and has no other failure mode, so -1 unambiguously means
-         * "this single page is a hole" — never OOM or a bad argument.
-         *
-         * A mid-range hole is legitimate: musl's dynamic linker mprotects an
-         * ET_DYN object's whole [base, base+memsz) span — which spans the gap
-         * between PT_LOAD segments — and sparse/file-backed mappings leave
-         * holes too. POSIX mprotect must apply the new protection to the
-         * pages that ARE mapped and not abort on the gap. So skip holes and
-         * continue rather than failing the whole call (the previous code
-         * returned EINVAL on the first hole, aborting these valid operations).
-         *
-         * PROT_NONE on an unmapped page also returns 0 (a harmless no-op);
-         * it does not set any_mapped, which is correct — it changed nothing. */
-        if (vmm_set_user_prot(proc->pml4_phys, va, flags) == 0)
-            any_mapped = 1;
-    }
-
-    /* POSIX: if the range contains no mapped pages at all, it names no
-     * mapping — fail with ENOMEM rather than silently succeeding. A request
-     * that touched at least one mapped page succeeds (holes were skipped).
-     * (flags == 0 / PROT_NONE on a wholly-unmapped range is a true no-op and
-     * vmm_set_user_prot returns 0 for it, so any_mapped is set and we return
-     * success — there is nothing to protect and nothing to report.) */
-    if (!any_mapped) {
-        /* No backing frames — but a lazy (unpopulated) anonymous VMA is still
-         * a real mapping: mm_populate_fault will back it on first touch using
-         * the prot just recorded by vma_update_prot. Only ENOMEM if NO VMA
-         * covers the range (it truly names no mapping). This is the case musl
-         * pthread_create hits: it mmaps the thread stack PROT_NONE, then
-         * mprotects it RW before any page faults — under lazy anon that range
-         * has zero frames, so a frame-only check spuriously returned ENOMEM and
-         * pthread_create failed with EAGAIN. */
-        int has_vma = 0;
-        for (va = addr; va < addr + rlen; va += 4096UL) {
-            if (vma_find(proc, va)) { has_vma = 1; break; }
-        }
-        if (!has_vma)
-            return SYS_ERR(ENOMEM);   /* -ENOMEM: range has no mapping */
-    }
+    /* A dynamic linker's range may span gaps between PT_LOAD segments.
+     * Apply protections on both sides. Even with no frames yet, a lazy
+     * VMA (e.g. a new pthread stack) will use the new prot on first fault. */
+    if (vmm_set_user_prot_range(proc->pml4_phys, addr, addr + rlen, flags) < 0 &&
+        !vma_overlap_end(proc, addr, addr + rlen))
+        return SYS_ERR(ENOMEM);
 
     return 0;
 }

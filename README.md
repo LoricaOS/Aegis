@@ -109,6 +109,10 @@ The two x86-64 kernel-only boots check Limine and Multiboot2 separately.
 Each must bring up four CPUs and reach the missing-init diagnostic with
 no root filesystem. ARM64 also runs this smoke test on QEMU virt.
 
+The [x86-64 runtime benchmarks](docs/runtime.md) measure batches of
+ring-3 operations after boot. Two kernels can run against one identical
+test filesystem, with alternating boot order and raw timings saved to JSON.
+
 The build reads `VERSION` and appends `-` plus `PRERELEASE` when present.
 `make version`, `uname -r` and `/proc/version` use this value even outside
 a Git checkout. Use a clean build when switching between prerelease and

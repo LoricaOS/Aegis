@@ -28,6 +28,7 @@
 #include "tlb.h"
 #include "lapic.h"
 #include "smp.h"
+#include "acpi.h"
 #include "arch.h"
 #include "spinlock.h"
 #include <stdint.h>
@@ -148,6 +149,26 @@ tlb_service_incoming(void)
     __atomic_or_fetch(&s_ack, my_bit, __ATOMIC_RELEASE);
 }
 
+/* The MADT slot count includes disabled and failed CPUs. It bounds every
+ * index that smp_start_aps can start, while the online count alone would
+ * miss high-numbered CPUs after a gap. Scan the entire mask if topology
+ * is unavailable or inconsistent. Read live flags on each request. */
+static uint64_t
+tlb_target_mask(uint8_t self, uint64_t target)
+{
+    uint32_t slots = g_smp_cpu_count;
+    if (slots <= self || slots < g_cpu_count || slots > TLB_MAX_SHOOTDOWN_CPUS)
+        slots = TLB_MAX_SHOOTDOWN_CPUS;
+    if (slots > MAX_CPUS) slots = MAX_CPUS;
+    uint64_t mask = 0;
+    for (uint32_t i = 0; i < slots; ++i) {
+        if (i == self || !g_ap_online[i]) continue;
+        if (target != TLB_TARGET_ALL && g_cpu_cr3[i] != target) continue;
+        mask |= 1ULL << i;
+    }
+    return mask;
+}
+
 void
 tlb_shootdown(uint64_t target_cr3, uint64_t va_start, uint64_t va_end)
 {
@@ -168,15 +189,6 @@ tlb_shootdown(uint64_t target_cr3, uint64_t va_start, uint64_t va_end)
         arch_pause();
     }
 
-    /* Build target bitmask: all online CPUs except ourselves.
-     * We conservatively include every online CPU rather than checking
-     * per-CPU CR3, because we cannot safely read another CPU's CR3.
-     *
-     * Indexed over MAX_CPUS, not g_cpu_count: percpu slots follow MADT
-     * order and need not be contiguous when an AP fails bring-up.
-     * g_ap_online[0] covers the BSP (set in smp_percpu_init_bsp), so a
-     * shootdown initiated on an AP reaches the BSP too. */
-    uint8_t my_id = percpu_self()->cpu_id;
     /* For a per-CR3 (user) target, IPI ONLY the CPUs currently running that
      * address space (g_cpu_cr3). A single-threaded process unmapping its own
      * page while other cores run different CR3s then flushes locally with no
@@ -187,16 +199,7 @@ tlb_shootdown(uint64_t target_cr3, uint64_t va_start, uint64_t va_end)
      * here (and IPI it) or it loads CR3 after the PTE clear (and caches nothing
      * stale) — never both-miss. */
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    uint64_t target_mask = 0;
-    for (uint32_t i = 0; i < MAX_CPUS && i < TLB_MAX_SHOOTDOWN_CPUS; i++) {
-        if (i == my_id)
-            continue;
-        if (!g_ap_online[i])
-            continue;
-        if (target_cr3 != TLB_TARGET_ALL && g_cpu_cr3[i] != target_cr3)
-            continue;
-        target_mask |= 1ULL << i;
-    }
+    uint64_t target_mask = tlb_target_mask(percpu_self()->cpu_id, target_cr3);
 
     /* Local invalidation first. */
     for (uint64_t va = va_start; va < va_end; va += 4096)
@@ -263,13 +266,7 @@ tlb_flush_all_cpus(void)
         arch_pause();
     }
 
-    uint8_t my_id = percpu_self()->cpu_id;
-    uint64_t target_mask = 0;
-    for (uint32_t i = 0; i < MAX_CPUS && i < TLB_MAX_SHOOTDOWN_CPUS; i++) {
-        if (i == my_id) continue;
-        if (!g_ap_online[i]) continue;
-        target_mask |= 1ULL << i;
-    }
+    uint64_t target_mask = tlb_target_mask(percpu_self()->cpu_id, TLB_TARGET_ALL);
     if (target_mask == 0) {
         spin_unlock(&s_shootdown_lock);
         arch_irq_restore(fl);
@@ -319,14 +316,7 @@ tlb_flush_cr3(uint64_t pml4_phys)
     }
 
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    uint8_t my_id = percpu_self()->cpu_id;
-    uint64_t target_mask = 0;
-    for (uint32_t i = 0; i < MAX_CPUS && i < TLB_MAX_SHOOTDOWN_CPUS; i++) {
-        if (i == my_id) continue;
-        if (!g_ap_online[i]) continue;
-        if (g_cpu_cr3[i] != pml4_phys) continue;
-        target_mask |= 1ULL << i;
-    }
+    uint64_t target_mask = tlb_target_mask(percpu_self()->cpu_id, pml4_phys);
     if (target_mask == 0) {
         spin_unlock(&s_shootdown_lock);
         arch_irq_restore(fl);

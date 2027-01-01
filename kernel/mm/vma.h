@@ -60,6 +60,8 @@ int vma_init(struct aegis_process *proc);
  * NOT stable once the lock is dropped. To read any field, use vma_find_copy. */
 vma_entry_t *vma_find(struct aegis_process *proc, uint64_t va);
 int vma_find_copy(struct aegis_process *proc, uint64_t va, vma_entry_t *out);
+/* End of a VMA intersecting [start, end), or zero if the range is clear. */
+uint64_t vma_overlap_end(struct aegis_process *proc, uint64_t start, uint64_t end);
 
 /* Smallest page-aligned hole for len in [low, high). The caller holds
  * vma_op_lock and still checks PTEs before reserving the candidate. */

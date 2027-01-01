@@ -518,7 +518,38 @@ static void test_two_adapters(void) {
     assert(ip_route(remote,0,NULL)==&other);
     puts("TCP source selection, bound listener and withdrawal: ok");
 }
+static void test_sparse_slots(void) {
+    reset();
+    tcp_tick();
+    assert(!s_tcp_end && !held);
+    for (unsigned i=0; i<TCP_MAX_CONNS; ++i)
+        assert(!tcp_listen(2000+i, i, me()));
+    assert(s_tcp_end==TCP_MAX_CONNS);
+    unsigned last=TCP_MAX_CONNS-1;
+    for (unsigned i=0; i<last; ++i) tcp_unlisten(i, 2000+i);
+    tcp_tick();
+    assert(s_tcp_end==TCP_MAX_CONNS && !held);
+    assert(tcp_find_listener(me(),2000+last)==&s_tcp[last]);
+    assert(tcp_listen(2000+last,0,me())<0);
+    assert(!tcp_listen(2000,0,me()) && s_tcp_end==TCP_MAX_CONNS);
+    /* An expiring final slot above a hole must still run its timer. */
+    s_tcp[last].state=TCP_TIME_WAIT;
+    s_tcp[last].sock_id=SOCK_NONE;
+    s_tcp[last].timewait_at=ticks+1;
+    tcp_tick();
+    assert(s_tcp[last].state==TCP_TIME_WAIT);
+    ++ticks; tcp_tick();
+    assert(s_tcp[last].state==TCP_CLOSED);
+    tcp_tick();
+    assert(s_tcp_end==1 && tcp_find_listener(me(),2000)==&s_tcp[0]);
+    tcp_unlisten(0,2000);
+    tcp_tick();
+    assert(!s_tcp_end && !held);
+    assert(!tcp_listen(2001,1,me()) && s_tcp_end==1);
+    puts("TCP sparse slots, tail expiry and reuse: ok");
+}
 int main(void) {
+    test_sparse_slots();
     test_unlisten();
     test_passive_memory(); test_allocation_failure(); test_outbound();
     test_two_adapters();

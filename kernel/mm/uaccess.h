@@ -69,4 +69,21 @@ copy_to_user(void *dst, const void *src, uint64_t len)
 }
 #endif
 
+/* Copy through the first NUL, at most limit bytes. The caller checks
+ * read permission and bounds limit to the current user page. Return the
+ * number copied (including a NUL if present), or zero on a fault. */
+#if defined(__x86_64__) || defined(__aarch64__)
+uint64_t copy_string_chunk(char *dst, const char *src, uint64_t limit);
+#else
+static inline uint64_t
+copy_string_chunk(char *dst, const char *src, uint64_t limit)
+{
+    for (uint64_t i = 0; i < limit; ++i) {
+        if (copy_from_user(dst + i, src + i, 1)) return 0;
+        if (!dst[i]) return i + 1;
+    }
+    return limit;
+}
+#endif
+
 #endif /* UACCESS_H */

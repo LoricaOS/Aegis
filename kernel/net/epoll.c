@@ -263,20 +263,20 @@ epoll_compute_readiness(uint32_t fd, aegis_process_t *proc)
      * from sys_poll on CLOSE_WAIT/HUP semantics. */
 
     /* VFS fd — AF_INET / AF_UNIX sockets, pipe, tty, console, memfd, etc. */
-    fd_table_pin_t pin;
-    if (fd_table_pin(proc->fd_table, (int)fd, &pin)) {
-        const vfs_ops_t *ops = pin.file.ops;
+    fd_object_pin_t pin;
+    if (fd_table_pin_object(proc->fd_table, (int)fd, &pin)) {
+        const vfs_ops_t *ops = pin.ops;
         uint32_t ready;
         if (ops->poll) {
             /* ops->poll returns POLL* bits, which share values with the
              * EPOLL* readiness bits (IN=1, OUT=4, ERR=8, HUP=0x10). */
-            ready = (uint32_t)ops->poll(pin.file.priv);
+            ready = (uint32_t)ops->poll(pin.priv);
         } else {
             /* No .poll callback — treat as always ready for IN/OUT (permissive
              * default, matching sys_poll). */
             ready = EPOLLIN | EPOLLOUT;
         }
-        fd_table_unpin(&pin);
+        fd_table_unpin_object(&pin);
         return ready;
     }
 
@@ -399,7 +399,6 @@ int epoll_wait_impl(uint32_t epoll_id, uint64_t events_uptr,
          * support multiple concurrent epoll_wait callers anyway.
          */
         waitq_entry_t fd_entries[EPOLL_MAX_WATCHES];
-        waitq_t      *fd_queues[EPOLL_MAX_WATCHES];
         fd_pin_t      fd_pins[EPOLL_MAX_WATCHES];  /* refs held across block */
         waitq_entry_t timer_entry;
         int n = 0;
@@ -414,12 +413,11 @@ int epoll_wait_impl(uint32_t epoll_id, uint64_t events_uptr,
              * by a sibling thread while we are parked would otherwise free the
              * object our stack entry is linked into. */
             fd_waitq_pin((int)snap[i].fd, &fd_pins[n]);
-            fd_queues[n]           = fd_pins[n].q;
             fd_entries[n].task     = sched_current();
             fd_entries[n].next     = (void *)0;
             fd_entries[n].prev     = (void *)0;
             fd_entries[n].on_queue = 0;
-            if (fd_queues[n]) waitq_add(fd_queues[n], &fd_entries[n]);
+            if (fd_pins[n].q) waitq_add(fd_pins[n].q, &fd_entries[n]);
             n++;
         }
         if (has_deadline) {
@@ -441,7 +439,7 @@ int epoll_wait_impl(uint32_t epoll_id, uint64_t events_uptr,
          */
         if (signal_check_pending()) {
             for (int i = 0; i < n; i++) {
-                if (fd_queues[i]) waitq_remove(fd_queues[i], &fd_entries[i]);
+                if (fd_pins[i].q) waitq_remove(fd_pins[i].q, &fd_entries[i]);
                 fd_waitq_unpin(&fd_pins[i]);
             }
             if (has_deadline) waitq_remove(&g_timer_waitq, &timer_entry);
@@ -464,7 +462,7 @@ int epoll_wait_impl(uint32_t epoll_id, uint64_t events_uptr,
         if (!ready_now) sched_block();
 
         for (int i = 0; i < n; i++) {
-            if (fd_queues[i]) waitq_remove(fd_queues[i], &fd_entries[i]);
+            if (fd_pins[i].q) waitq_remove(fd_pins[i].q, &fd_entries[i]);
             fd_waitq_unpin(&fd_pins[i]);
         }
         if (has_deadline) waitq_remove(&g_timer_waitq, &timer_entry);

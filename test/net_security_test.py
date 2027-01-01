@@ -212,6 +212,7 @@ typedef struct { int x; } netdev_t;
 #define TCP_ACK 16
 '''+header("kernel/net/tcp.h")+r'''
 static tcp_conn_t s_tcp[TCP_MAX_CONNS];
+static uint32_t s_tcp_end;
 static spinlock_t tcp_lock;
 static int resets;
 int tcp_send_segment(netdev_t *d, tcp_conn_t *c, uint8_t flags, const void *p, uint16_t n) {
@@ -405,7 +406,7 @@ with tempfile.TemporaryDirectory(prefix="aegis-net-security-") as tmp:
 
 # Ordering guard for the interrupt-driven path (host checks cannot run scheduler).
 epoll=function("kernel/net/epoll.c", "epoll_wait_impl")
-register=epoll.index("waitq_add(fd_queues[n]")
+register=epoll.index("waitq_add(fd_pins[n].q")
 recheck=epoll.index("epoll_compute_readiness", register)
 block=epoll.index("sched_block();", recheck)
 assert register < recheck < block

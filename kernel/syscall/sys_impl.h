@@ -80,26 +80,30 @@ typedef struct {
 #define EXECVE_MAX_ENV       256
 #define EXECVE_ARGV_STRBYTES (128 * 1024)
 #define EXECVE_ENV_STRBYTES  (64 * 1024)
+/* Most launches fit each vector's text into one page. Larger vectors
+ * retain their full limits in an independent KVA allocation. */
 typedef struct {
-    char     argv_strs[EXECVE_ARGV_STRBYTES];
+    char  local[4096];
+    char *large;
+} exec_strings_t;
+
+/* A nested interpreter retains the script path and optional argument of
+ * every earlier level. Keep them in the spare space of the KVA buffer. */
+#define EXECVE_MAX_SCRIPTS 4
+typedef struct {
+    char path[256], arg[256];
+} exec_script_t;
+
+typedef struct {
+    exec_strings_t argv_strs, env_strs;
     char    *argv_ptrs[EXECVE_MAX_ARGV + 1];
-    uint64_t str_ptrs[EXECVE_MAX_ARGV];
-    char     env_strs[EXECVE_ENV_STRBYTES];
+    uint64_t str_ptrs[EXECVE_MAX_ARGV];    /* lengths, then user addresses */
     char    *env_ptrs[EXECVE_MAX_ENV + 1];
-    uint64_t env_str_ptrs[EXECVE_MAX_ENV];
-    /* Shebang argv snapshot. Lived on the KERNEL STACK as
-     * `char *saved[EXECVE_MAX_ARGV]` — 8 KiB of a 16 KiB stack, alongside
-     * path[256], shebang_interp[256], shebang_arg[256], script_path[256], two
-     * elf_load_result_t (~1 KiB) and the whole resolve_path -> vfs_open ->
-     * ext2_walk -> device-read callee chain. Any user could reach it with a
-     * `#!` script. Moved here, where the argv working set already lives.
-     * (audit L6) */
-    char    *saved_ptrs[EXECVE_MAX_ARGV];
+    uint64_t env_str_ptrs[EXECVE_MAX_ENV]; /* lengths, then user addresses */
+    exec_script_t scripts[EXECVE_MAX_SCRIPTS];
 } execve_argbuf_t;
 
-/* ceil(sizeof(execve_argbuf_t) / 4096): 131072 + 8200 + 8192 + 65536 + 2056
- * + 2048 + 8192 = 225296 → 56 pages. Asserted in sys_exec.c. */
-#define EXECVE_ARGBUF_PAGES 56
+#define EXECVE_ARGBUF_PAGES 8
 
 /* Value single-sourced in limits.h (AEGIS_MAX_PROCESSES). */
 #define MAX_PROCESSES AEGIS_MAX_PROCESSES
@@ -111,6 +115,9 @@ int proc_child_limit_reached(struct aegis_process *parent);
 void     proc_inc_fork_count(void);
 
 /* ── Path helpers (sys_file.c) ──────────────────────────────────────────── */
+/* Includes the NUL on success. Zero means the reserved final byte was
+ * used to terminate a truncated string. Negative errno on fault. */
+int copy_user_string(char *dst, uint64_t src, uint32_t capacity);
 int copy_path_from_user(char *kpath, uint64_t user_ptr, uint32_t bufsz);
 /* Like copy_path_from_user but resolves a relative result against proc->cwd. */
 int copy_path_resolved(char *kpath, uint64_t user_ptr, uint32_t bufsz);

@@ -86,11 +86,11 @@ int vmm_try_map_page(uint64_t virt, uint64_t phys, uint64_t flags);
  * 2MB huge pages; doing so will panic the kernel. */
 void vmm_unmap_page(uint64_t virt);
 
-/* vmm_unmap_page_noshoot — like vmm_unmap_page but skips the cross-CPU TLB
- * shootdown (local invlpg only).  For batch unmaps: the caller MUST issue one
+/* vmm_unmap_page_noshoot — return the physical frame removed by this walk.
+ * Defers the cross-CPU TLB shootdown on x86. The caller MUST issue one
  * tlb_shootdown_kernel() over the whole range afterwards, or other CPUs keep
  * stale translations (the SMP recycled-KVA corruption bug). */
-void vmm_unmap_page_noshoot(uint64_t virt);
+uint64_t vmm_unmap_page_noshoot(uint64_t virt);
 
 /* Create an empty user address space. x86-64 copies kernel entries
  * [256..511] from the master PML4. Return its root physical address or 0
@@ -170,17 +170,27 @@ uint64_t vmm_phys_of_user_raw(uint64_t pml4_phys, uint64_t virt);
  * Lets callers test software bits (e.g. VMM_FLAG_SHARED) before freeing a frame. */
 uint64_t vmm_pte_of_user_raw(uint64_t pml4_phys, uint64_t virt);
 
+/* End of the first occupied page in a page-aligned, overflow-checked
+ * [start, end), or zero. Include non-present PTEs and driver mappings. */
+uint64_t vmm_user_pte_conflict(uint64_t pml4_phys, uint64_t start, uint64_t end);
+
 /* vmm_unmap_user_page — clear the PTE for virt in pml4_phys and invlpg.
  * Does not free the physical page. Caller frees via pmm_free_page.
  * Silent no-op if the page is not mapped. */
 void vmm_unmap_user_page(uint64_t pml4_phys, uint64_t virt);
 
-/* vmm_set_user_prot — change PTE flags for a single user page in pml4_phys.
- * Walks the 4-level page table to the leaf PTE, preserves the physical address,
- * and overwrites the flag bits. Issues invlpg for virt.
- * flags=0 clears PRESENT (PROT_NONE). Returns 0 on success, -1 if the page
- * is not mapped (caller should skip silently, matching Linux mprotect). */
-int vmm_set_user_prot(uint64_t pml4_phys, uint64_t virt, uint64_t flags);
+/* Clear count consecutive user PTEs and synchronously invalidate stale
+ * translations. Return the number of frame references to drop in frames[]
+ * (capacity count). Includes PROT_NONE and shared-owned mappings, excludes
+ * driver-owned frames. Caller holds the address space's VMA operation lock. */
+unsigned vmm_unmap_user_batch(uint64_t pml4_phys, uint64_t first, unsigned count,
+                              uint64_t frames[]);
+
+/* Apply flags to all backed pages in page-aligned [start, end), skipping
+ * holes. No allocation. flags=0 saves frames without PRESENT (PROT_NONE).
+ * Returns 0 on success, -1 if no leaf qualified. Caller holds the VMA
+ * operation lock and has already enforced the mapping's write ceiling. */
+int vmm_set_user_prot_range(uint64_t root, uint64_t start, uint64_t end, uint64_t flags);
 
 /* Return a kernel pointer through the permanent direct map. The caller
  * must keep the physical frame alive for the duration of the access. */

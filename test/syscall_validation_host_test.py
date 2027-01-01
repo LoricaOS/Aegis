@@ -54,12 +54,17 @@ static int vma_find_copy(aegis_process_t *p, uint64_t a, vma_entry_t *v) {
 static int vma_remove(aegis_process_t *p, uint64_t a, uint64_t n) {
     (void)p; removed++; mapping.len = a - mapping.base; (void)n; return 0;
 }
-static uint64_t vmm_phys_of_user_raw(uint64_t pm, uint64_t va) {
-    (void)pm; (void)va; walked++; return 0;
+static uint64_t vmm_user_pte_conflict(uint64_t pm, uint64_t a, uint64_t end) {
+    (void)pm; (void)a; (void)end; walked++; return 0;
 }
-static void vmm_unmap_user_page(uint64_t pm, uint64_t va) { (void)pm; (void)va; }
-static void pmm_free_page(uint64_t p) { (void)p; }
-static void *vma_find(aegis_process_t *p, uint64_t a) { (void)p; (void)a; return 0; }
+static unsigned vmm_unmap_user_batch(uint64_t pm, uint64_t va, unsigned n, uint64_t *frames) {
+    (void)pm; (void)frames; assert(removed == 1 && va == mapping.base + mapping.len);
+    walked += n; return 0;
+}
+static void pmm_free_batch(const uint64_t *p, unsigned n) { (void)p; assert(!n); }
+static uint64_t vma_overlap_end(aegis_process_t *p, uint64_t a, uint64_t end) {
+    (void)p; (void)a; (void)end; return 0;
+}
 static int vma_insert(aegis_process_t *p, uint64_t a, uint64_t n, uint32_t prot, int t) {
     (void)p; (void)a; (void)n; (void)prot; (void)t; return 0;
 }
@@ -107,6 +112,8 @@ assert marker in memory
 mprotect = memory[:memory.index(marker)] + "    return 0;\n}\n"
 
 source = common
+source += function("kernel/syscall/sys_memory.c", "mapping_conflict")
+source += function("kernel/syscall/sys_memory.c", "release_user_pages")
 source += function("kernel/syscall/sys_memory.c", "sys_mremap_impl")
 source += mprotect
 source += function("kernel/syscall/sys_random.c", "sys_getrandom")

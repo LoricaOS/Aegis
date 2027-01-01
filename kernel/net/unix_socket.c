@@ -145,56 +145,16 @@ static uint32_t name_lookup(const char *path)
 
 /* ── VFS ops ───────────────────────────────────────────────────────────── */
 
-/* VFS read/write ops receive user-space pointers from sys_read/sys_write.
- * With SMAP enabled, the kernel cannot access them directly. Bounce
- * through a stack buffer, same pattern as pipe and console VFS ops. */
-
-#include "uaccess.h"
-
-/* One VFS operation must transfer exactly one record. Keep this larger
- * bounce buffer off the common stream read/write stack. */
-__attribute__((noinline))
-static int unix_vfs_record_io(uint32_t id, void *buf, uint64_t len, int writing)
-{
-    uint8_t data[UNIX_BUF_SIZE];
-    if (writing) {
-        if (len > sizeof(data)) return -EMSGSIZE;
-        if (len && copy_from_user(data, buf, len)) return -EFAULT;
-        return unix_sock_write(id, data, (uint32_t)len, 0);
-    }
-    uint32_t want = len < sizeof(data) ? (uint32_t)len : sizeof(data);
-    int n = unix_sock_read(id, data, want, 0);
-    if (n > 0 && copy_to_user(buf, data, (uint32_t)n)) return -EFAULT;
-    return n;
-}
-
+/* sys_io already stages the transfer in a private kernel buffer and
+ * checks the user copy. Use that buffer directly, including for records. */
 static int unix_vfs_read(void *priv, void *buf, uint64_t off, uint64_t len)
 {
     (void)off;
-    uint32_t id = (uint32_t)(uintptr_t)priv;
-    unix_sock_t *us = unix_sock_get(id);
-    if (us && us->seqpacket) return unix_vfs_record_io(id, buf, len, 0);
-    uint8_t kbuf[1024];
-    uint32_t want = len < sizeof(kbuf) ? (uint32_t)len : sizeof(kbuf);
-    int n = unix_sock_read(id, kbuf, want, 0);  /* read() honors us->nonblocking */
-    if (n > 0 && copy_to_user(buf, kbuf, (uint32_t)n))
-        return -EFAULT;
-    return n;
+    uint32_t want = len < UNIX_BUF_SIZE ? (uint32_t)len : UNIX_BUF_SIZE;
+    return unix_sock_read((uint32_t)(uintptr_t)priv, buf, want, 0);
 }
 
-static int unix_vfs_write(void *priv, const void *buf, uint64_t len)
-{
-    uint32_t id = (uint32_t)(uintptr_t)priv;
-    unix_sock_t *us = unix_sock_get(id);
-    if (us && us->seqpacket) return unix_vfs_record_io(id, (void *)buf, len, 1);
-    uint8_t kbuf[1024];
-    uint32_t want = len < sizeof(kbuf) ? (uint32_t)len : sizeof(kbuf);
-    /* Never write an unfilled kbuf into the peer's ring — that is a straight
-     * kernel-stack disclosure to the process on the other end. */
-    if (copy_from_user(kbuf, buf, want) != 0)
-        return -EFAULT;
-    return unix_sock_write(id, kbuf, want, 0);
-}
+static int unix_vfs_write(void *priv, const void *buf, uint64_t len);
 
 static void unix_vfs_close(void *priv)
 {
@@ -276,6 +236,7 @@ static uint16_t unix_vfs_poll(void *priv)
 const vfs_ops_t g_unix_sock_ops = {
     .read       = unix_vfs_read,
     .write      = unix_vfs_write,
+    .write_wait_first_only = 1,
     .close      = unix_vfs_close,
     .readdir    = (void *)0,
     .dup        = unix_vfs_dup,
@@ -924,7 +885,7 @@ static int unix_write_ready(uint32_t id, uint32_t peer, uint32_t len, uint8_t co
 static int unix_stage_locked(uint32_t peer_id, unix_passed_fd_t *fds, uint8_t count);
 
 static int unix_write_impl(uint32_t id, const void *buf, uint32_t len, int force_nb,
-                           unix_passed_fd_t *fds, uint8_t count)
+                           unix_passed_fd_t *fds, uint8_t count, int short_ok)
 {
     irqflags_t fl = spin_lock_irqsave(&unix_lock);
     unix_sock_t *us = unix_sock_get(id);
@@ -996,7 +957,10 @@ static int unix_write_impl(uint32_t id, const void *buf, uint32_t len, int force
             waitq_t *peer_wq = &p->poll_waiters;
             spin_unlock_irqrestore(&unix_lock, fl);
             waitq_wake_all(peer_wq);
-            if (written >= len)
+            /* write/writev may offer a whole page to a stream with only
+             * UNIX_BUF_SIZE - 1 usable bytes. Return progress instead of
+             * waiting mid-transfer. Records still require room up front. */
+            if (written >= len || short_ok)
                 return (int)written;
             fl = spin_lock_irqsave(&unix_lock);
             /* Re-resolve after the lock gap (a CLONE_VM sibling could have
@@ -1040,11 +1004,20 @@ static int unix_write_impl(uint32_t id, const void *buf, uint32_t len, int force
     return written > 0 ? (int)written : -EAGAIN;
 }
 
+static int unix_vfs_write(void *priv, const void *buf, uint64_t len)
+{
+    uint32_t id = (uint32_t)(uintptr_t)priv;
+    if (len > UINT32_MAX) return -EMSGSIZE;
+    if (!len) return unix_sock_write(id, buf, 0, 0);
+    return unix_write_impl(id, buf, (uint32_t)len, sched_current()->write_nonblock,
+                           NULL, 0, 1);
+}
+
 int unix_sock_write(uint32_t id, const void *buf, uint32_t len, int force_nb)
 {
     unix_sock_t *us = unix_sock_get(id);
     if (!len && (!us || !us->seqpacket)) return 0;
-    return unix_write_impl(id, buf, len, force_nb, NULL, 0);
+    return unix_write_impl(id, buf, len, force_nb, NULL, 0, 0);
 }
 
 int unix_sock_send_record(uint32_t id, const void *buf, uint32_t len, int force_nb,
@@ -1052,7 +1025,7 @@ int unix_sock_send_record(uint32_t id, const void *buf, uint32_t len, int force_
 {
     unix_sock_t *us = unix_sock_get(id);
     if (!us || !us->seqpacket) return -EINVAL;
-    return unix_write_impl(id, buf, len, force_nb, fds, count);
+    return unix_write_impl(id, buf, len, force_nb, fds, count, 0);
 }
 
 /* ── Peer credentials ──────────────────────────────────────────────────── */

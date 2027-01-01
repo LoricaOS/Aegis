@@ -15,7 +15,9 @@ def check(tmp, arm64):
     build = Path("build/arm64" if arm64 else "build")
     images = [build / f"{name}{suffix}.iso" for suffix in ("", "-test")]
     if not arm64:
-        images.append(build / "aegis-mb2.iso")
+        images.extend((build / "aegis-mb2.iso", build / "aegis-runtime.iso",
+                       build / "aegis-runtime-rr.iso", build / "aegis-runtime-base.iso",
+                       build / "aegis-runtime-base-rr.iso"))
 
     for directory in (build, "tools/limine", "kernel/drivers", "cache"):
         (tmp / directory).mkdir(parents=True)
@@ -39,7 +41,17 @@ cat "$1"/boot/limine/* "$1"/EFI/BOOT/* "$1"/boot/*.* > "$3"
 """)
     packer.chmod(0o755)
     cmd = [os.getenv("MAKE", "make"), "-j3", "-s", "-f", makefile, "CC=true"]
-    for path in (build / f"{name}-stripped.elf", build / "test-rootfs.img", build / "limine"):
+    if not arm64:
+        (tmp / build / "runtime-base.elf").write_text("reference kernel\n")
+    (tmp / "test").mkdir()
+    for src in ("test-init", "test-exectgt", "test-runtime"):
+        cmd.extend(["-o", build / src])
+    for kind in (["test"] if arm64 else ["test", "runtime"]):
+        (tmp / "test" / ("exectest.caps" if kind == "test" else "runtime.caps")).touch()
+        image = build / f"{kind}-rootfs.img"
+        (tmp / image).write_text(f"{kind} guest\n")
+
+    for path in (build / f"{name}-stripped.elf", build / "limine"):
         (tmp / path).write_text("#!/bin/sh\nexit 0\n")
         (tmp / path).chmod(0o755)
         cmd.extend(["-o", path])
@@ -58,7 +70,17 @@ cat "$1"/boot/limine/* "$1"/EFI/BOOT/* "$1"/boot/*.* > "$3"
                 os.utime(file, (stamp, stamp))
         return [(tmp / iso).read_text() for iso in images]
 
-    package(images)
+    outputs = package(images)
+    assert "test guest" in outputs[1] and "runtime guest" not in outputs[1]
+    if not arm64:
+        assert all("runtime guest" in out and "test guest" not in out for out in outputs[-4:])
+        for path, out in zip(images, outputs):
+            assert ("reference kernel" in out) == ("runtime-base" in path.name)
+            assert ("sched=rr" in out) == path.name.endswith("-rr.iso")
+        (tmp / build / "runtime-rootfs.img").write_text("updated guest\n")
+        assert all("updated guest" in out for out in package(images[-4:])[-4:])
+        (tmp / build / "runtime-base.elf").write_text("updated reference\n")
+        assert all("updated reference" in out for out in package(images[-2:])[-2:])
     package([])
     limine = tmp / "tools/limine"
     for asset in ("BOOTAA64.EFI" if arm64 else "BOOTIA32.EFI", "limine-uefi-cd.bin"):

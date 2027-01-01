@@ -55,6 +55,10 @@ void pmm_set_alloc_high_pref(int on);
  * become meaningful. */
 void pmm_free_page(uint64_t addr);
 
+/* Drop one reference per array element, as for repeated pmm_free_page.
+ * Frames must be page-aligned. The array remains live through the call. */
+void pmm_free_batch(const uint64_t frames[], unsigned count);
+
 /* Increment refcount of an already-allocated page (COW fork).
  * Panics if the page isn't allocated. The refcount is uint16_t (max 65535
  * sharers); the kernel's hard process/VMA caps keep a frame's sharer count far

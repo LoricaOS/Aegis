@@ -375,8 +375,9 @@ vmm_map_page(uint64_t virt, uint64_t phys, uint64_t flags)
         panic_halt("[VMM] FAIL: out of memory in vmm_map_page");
 }
 
-void
-vmm_unmap_page(uint64_t virt)
+/* ARM64 broadcasts the TLBI in hardware, even for a batched unmap. */
+uint64_t
+vmm_unmap_page_noshoot(uint64_t virt)
 {
     irqflags_t fl = spin_lock_irqsave(&vmm_lock);
     uint64_t *pte = walk_to_pte(s_ttbr1_phys, virt);
@@ -384,17 +385,17 @@ vmm_unmap_page(uint64_t virt)
         spin_unlock_irqrestore(&vmm_lock, fl);
         panic_halt("[VMM] FAIL: vmm_unmap_page not mapped");
     }
+    uint64_t phys = ARCH_PTE_ADDR(*pte);
     *pte = 0;
     arch_vmm_invlpg(virt);
     spin_unlock_irqrestore(&vmm_lock, fl);
+    return phys;
 }
 
-/* On arm64 the TLBI in vmm_unmap_page is already inner-shareable (broadcast
- * to all cores in hardware) — there is no per-page IPI to batch away. */
 void
-vmm_unmap_page_noshoot(uint64_t virt)
+vmm_unmap_page(uint64_t virt)
 {
-    vmm_unmap_page(virt);
+    vmm_unmap_page_noshoot(virt);
 }
 
 uint64_t
@@ -543,34 +544,33 @@ vmm_unmap_user_page(uint64_t pml4_phys, uint64_t virt)
     spin_unlock_irqrestore(&vmm_lock, fl);
 }
 
-int
-vmm_set_user_prot(uint64_t pml4_phys, uint64_t virt, uint64_t flags)
+static void
+finish_user_pt(uint64_t root, uint64_t low, uint64_t high, irqflags_t fl)
 {
-    irqflags_t fl = spin_lock_irqsave(&vmm_lock);
-    uint64_t *pte = walk_to_pte(pml4_phys, virt);
-    if (!pte) {
-        spin_unlock_irqrestore(&vmm_lock, fl);
-        return -1;
-    }
-    uint64_t old = *pte;
-
-    uint64_t phys = ARCH_PTE_ADDR(old);
-    if (!phys) {
-        spin_unlock_irqrestore(&vmm_lock, fl);
-        return flags == 0 ? 0 : -1;
-    }
-    uint64_t shared = old & (A64_PTE_SW_SHARED | A64_PTE_SW_OWNED);
-    uint64_t newpte = phys | shared;
-    if (flags) {
-        newpte |= arch_pte_from_flags(flags & ~VMM_FLAG_COW);
-        if ((flags & VMM_FLAG_WRITABLE) && !shared &&
-            pmm_page_refcount(phys) > 1)
-            newpte |= A64_PTE_RO | A64_PTE_SW_COW;
-    }
-    *pte = newpte;
-    arch_vmm_invlpg(virt);
+    /* ARM64's VMALLE1IS covers the entire batch with its barriers. */
+    (void)root;
+    if (high) arch_vmm_invlpg(low);
     spin_unlock_irqrestore(&vmm_lock, fl);
-    return 0;
+}
+
+#include "user_pt.h"
+
+uint64_t
+vmm_user_pte_conflict(uint64_t root, uint64_t start, uint64_t end)
+{
+    return user_pt_conflict(&vmm_lock, root, start, end);
+}
+
+unsigned
+vmm_unmap_user_batch(uint64_t root, uint64_t first, unsigned count, uint64_t frames[])
+{
+    return user_pt_unmap(&vmm_lock, root, first, count, frames);
+}
+
+int
+vmm_set_user_prot_range(uint64_t root, uint64_t start, uint64_t end, uint64_t flags)
+{
+    return user_pt_protect(&vmm_lock, root, start, end, flags);
 }
 
 /* ── Physical page helpers (window equivalents) ────────────────────────── */

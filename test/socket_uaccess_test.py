@@ -49,12 +49,12 @@ typedef int waitq_t;
 static int held;
 static int spin_lock_irqsave(int *lock) { assert(!*lock); *lock=1; held++; return 0; }
 static void spin_unlock_irqrestore(int *lock, int f) { (void)f; assert(*lock); *lock=0; held--; }
-typedef struct { int is_user; } aegis_task_t;
+typedef struct { int is_user, write_nonblock; } aegis_task_t;
 """
 
 permissions = base + header("kernel/mm/vmm.h") + header("kernel/mm/vma.h") + r"""
 typedef struct { aegis_task_t task; uint64_t pml4_phys; } aegis_process_t;
-static aegis_process_t process = {{1}, 4096};
+static aegis_process_t process = {{1,0}, 4096};
 static aegis_task_t *sched_current(void) { return &process.task; }
 static vma_entry_t regions[3];
 static uint64_t leaf, lookups;
@@ -134,6 +134,7 @@ sockets += r"""
 #define wait_event_timeout(q,cond,deadline,rc) do { (void)(deadline); wait_event_interruptible(q,cond,rc); } while(0)
 static fd_table_t table;
 static aegis_process_t process = {.fd_table=&table};
+static aegis_task_t *sched_current(void) { return &process.task; }
 static aegis_process_t *current_proc(void) { return &process; }
 static sock_t sock;
 static udp_rx_slot_t queue[UDP_RX_SLOTS];
@@ -704,14 +705,36 @@ static void *kva_alloc_pages(unsigned n) {
 }
 static void kva_free_pages(void *p, unsigned n) { (void)p; (void)n; assert(0); }
 """
-for name in ("unix_sock_alloc", "unix_sock_pair", "unix_sock_open_pair_fds", "unix_vfs_record_io",
+for name in ("unix_sock_alloc", "unix_sock_pair", "unix_sock_open_pair_fds",
              "unix_vfs_read", "unix_vfs_write"):
     real += body("kernel/net/unix_socket.c", name)
 for name in ("detach_unix_fd", "sys_socketpair", "unix_pair_name", "sys_getsockname", "sys_getpeername"):
     real += body("kernel/syscall/sys_socket.c", name)
 real += text("test/unix_seqpacket.h")
 real += r"""
+static void test_stream_vfs(void) {
+    reset_real();
+    char data[UNIX_BUF_SIZE], out[UNIX_BUF_SIZE];
+    for (size_t i=0; i<sizeof(data); ++i) data[i]=(char)(17*i);
+    void *peer=(void *)(uintptr_t)1;
+    /* VFS callbacks operate on kernel buffers, even across the ring wrap.
+     * A full page cannot fit a stream ring that reserves one empty slot. */
+    bad_read=(uintptr_t)data; fault_ptr=(uintptr_t)out; fault_left=1;
+    assert(unix_vfs_write(NULL,data,sizeof(data)) == UNIX_BUF_SIZE-1 && !waits);
+    process.task.write_nonblock=1;
+    assert(unix_vfs_write(NULL,data,1) == -EAGAIN && !waits);
+    process.task.write_nonblock=0;
+    assert(unix_vfs_write(NULL,data,1) == -EINTR && waits==1);
+    assert(unix_vfs_read(peer,out,0,sizeof(out)) == UNIX_BUF_SIZE-1);
+    assert(!memcmp(out,data,UNIX_BUF_SIZE-1));
+    assert(unix_vfs_write(NULL,data,3072)==3072);
+    assert(unix_vfs_write(NULL,data+3072,1024)==1023 && waits==1);
+    assert(unix_vfs_read(peer,out,0,sizeof(out))==UNIX_BUF_SIZE-1);
+    assert(!memcmp(out,data,UNIX_BUF_SIZE-1));
+}
+
 int main(void) {
+    test_stream_vfs();
     test_seqpacket();
     test_send_flags();
     test_options();

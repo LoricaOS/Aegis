@@ -59,6 +59,10 @@ typedef struct __attribute__((packed)) {
 } tcp_pseudo_hdr_t;
 
 static tcp_conn_t s_tcp[TCP_MAX_CONNS];
+/* Under tcp_lock, [s_tcp_end, TCP_MAX_CONNS) is always CLOSED. Every
+ * claim extends this upper bound. Only the timer trims a closed suffix.
+ * Holes are valid, and allocation still searches the entire table. */
+static uint32_t s_tcp_end;
 
 /* SYN-flood guard: cap concurrent half-open (SYN_RCVD) connections so a flood
  * of unfinished handshakes can't exhaust the shared s_tcp[] table, which is
@@ -88,6 +92,7 @@ static spinlock_t tcp_lock = SPINLOCK_INIT;
  * kmemset(&s_tcp[i], ...). */
 static void tcp_claim_slot(uint32_t i)
 {
+    if (s_tcp_end <= i) s_tcp_end = i + 1;
     uint64_t generation = s_tcp[i].generation + 1;
     uint8_t *rb = s_tcp[i].rbuf;
     uint8_t *sb = s_tcp[i].sbuf;
@@ -115,6 +120,7 @@ void tcp_init(void)
      * connect. Rings are kept for reuse; half-open SYNs never grow this pool,
      * even after timeout. An idle/network-less system pays nothing. */
     kmemset(s_tcp, 0, sizeof(s_tcp));
+    s_tcp_end = 0;
 }
 
 /* tcp_attach_buffers — attach this slot's rx/tx rings if not already present.
@@ -384,8 +390,7 @@ static void tcp_retransmit_unacked(netdev_t *dev, tcp_conn_t *c)
 static tcp_conn_t *tcp_find(ip4_addr_t remote_ip, uint16_t remote_port,
                              ip4_addr_t local_ip,  uint16_t local_port)
 {
-    int i;
-    for (i = 0; i < TCP_MAX_CONNS; i++) {
+    for (uint32_t i = 0; i < s_tcp_end; i++) {
         tcp_conn_t *c = &s_tcp[i];
         if (c->state       != TCP_CLOSED  &&
             c->remote_ip   == remote_ip   &&
@@ -399,8 +404,7 @@ static tcp_conn_t *tcp_find(ip4_addr_t remote_ip, uint16_t remote_port,
 
 static tcp_conn_t *tcp_find_listener(ip4_addr_t local_ip, uint16_t local_port)
 {
-    int i;
-    for (i = 0; i < TCP_MAX_CONNS; i++) {
+    for (uint32_t i = 0; i < s_tcp_end; i++) {
         tcp_conn_t *c = &s_tcp[i];
         if (c->state == TCP_LISTEN &&
             c->local_port == local_port &&
@@ -521,7 +525,7 @@ void tcp_rx(netdev_t *dev, ip4_addr_t src_ip, ip4_addr_t dst_ip,
              * here, so the count is stable. */
             {
                 uint32_t half_open = 0;
-                for (uint32_t hi = 0; hi < TCP_MAX_CONNS; hi++)
+                for (uint32_t hi = 0; hi < s_tcp_end; hi++)
                     if (s_tcp[hi].state == TCP_SYN_RCVD &&
                         s_tcp[hi].listener_id == listener->sock_id) half_open++;
                 if (half_open >= TCP_SYN_BACKLOG_MAX) goto out;
@@ -1023,6 +1027,12 @@ out:
 void tcp_tick(void)
 {
     irqflags_t fl = spin_lock_irqsave(&tcp_lock);
+    while (s_tcp_end && s_tcp[s_tcp_end - 1].state == TCP_CLOSED)
+        --s_tcp_end;
+    if (!s_tcp_end) {
+        spin_unlock_irqrestore(&tcp_lock, fl);
+        return;
+    }
     uint32_t now = (uint32_t)arch_get_ticks();
     /* Deferred poll_waiters wakes — collected under tcp_lock, fired after
      * release to avoid the tcp_lock → sock_lock ordering inversion.
@@ -1031,8 +1041,7 @@ void tcp_tick(void)
     #define TCP_TICK_WAKE_MAX TCP_MAX_CONNS
     uint32_t tick_wake_ids[TCP_TICK_WAKE_MAX];
     uint32_t tick_wake_count = 0;
-    int i;
-    for (i = 0; i < TCP_MAX_CONNS; i++) {
+    for (uint32_t i = 0; i < s_tcp_end; i++) {
         tcp_conn_t *c = &s_tcp[i];
         if (c->state == TCP_CLOSED) continue;
 
@@ -1197,7 +1206,7 @@ tcp_pick_local_port(ip4_addr_t dst_ip, uint16_t dst_port)
         s_tcp_ephem = (uint16_t)(TCP_EPHEM_BASE + off);
 
         int taken = 0;
-        for (uint32_t k = 0; k < TCP_MAX_CONNS; k++) {
+        for (uint32_t k = 0; k < s_tcp_end; k++) {
             if (s_tcp[k].state == TCP_CLOSED) continue;
             if (s_tcp[k].local_port != port) continue;
             /* A LISTEN on the port, or the exact same 4-tuple, collides. */
@@ -1222,7 +1231,7 @@ tcp_listen(uint16_t port, uint32_t sock_id, ip4_addr_t local_ip)
      * match, so whichever landed lower in the table silently received the
      * other's connections. NET_LISTEN only gates ports < 1024, so any
      * NET_SOCKET holder could squat a high-port service this way. */
-    for (i = 0; i < TCP_MAX_CONNS; i++) {
+    for (i = 0; i < s_tcp_end; i++) {
         if (s_tcp[i].state == TCP_LISTEN && s_tcp[i].local_port == port) {
             spin_unlock_irqrestore(&tcp_lock, fl);
             return -1;                       /* -> EADDRINUSE */
@@ -1274,13 +1283,13 @@ tcp_unlisten(uint32_t owner, uint16_t port)
 {
     irqflags_t fl = spin_lock_irqsave(&tcp_lock);
     uint32_t i;
-    for (i = 0; i < TCP_MAX_CONNS; i++) {
+    for (i = 0; i < s_tcp_end; i++) {
         if (s_tcp[i].state == TCP_LISTEN &&
             s_tcp[i].local_port == port &&
             s_tcp[i].sock_id == owner)
             s_tcp[i].state = TCP_CLOSED;   /* reclaimable by tcp_claim_slot */
     }
-    for (i = 0; i < TCP_MAX_CONNS; i++) {
+    for (i = 0; i < s_tcp_end; i++) {
         if (s_tcp[i].state == TCP_CLOSED) continue;
         if (s_tcp[i].listener_id != owner) continue;
         if (s_tcp[i].sock_id != SOCK_NONE) continue;  /* accepted — not ours */
@@ -1652,7 +1661,7 @@ void tcp_conn_abort(uint32_t sock_id, uint32_t conn_id)
 
 static tcp_conn_t *tcp_listener_locked(uint32_t sock_id)
 {
-    for (unsigned i = 0; i < TCP_MAX_CONNS; i++)
+    for (unsigned i = 0; i < s_tcp_end; i++)
         if (s_tcp[i].state == TCP_LISTEN && s_tcp[i].sock_id == sock_id)
             return &s_tcp[i];
     return NULL;

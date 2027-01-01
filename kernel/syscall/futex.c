@@ -31,6 +31,9 @@ typedef struct {
 } futex_waiter_t;
 
 static futex_waiter_t s_pool[FUTEX_MAX_WAIT];
+/* Exclusive upper bound on occupied slots, under futex_lock. Woken
+ * waiters count until they release their own slot. */
+static uint32_t s_pool_end;
 
 static spinlock_t futex_lock = SPINLOCK_INIT;
 
@@ -41,7 +44,7 @@ static int futex_wake_locked(uint64_t addr, uint64_t mm, uint32_t wake_n,
                              uint64_t addr2, uint32_t requeue_n, uint32_t mask)
 {
     int affected = 0;
-    for (uint32_t i = 0; i < FUTEX_MAX_WAIT && (wake_n || requeue_n); i++) {
+    for (uint32_t i = 0; i < s_pool_end && (wake_n || requeue_n); i++) {
         futex_waiter_t *w = &s_pool[i];
         if (!w->in_use || w->woken || w->addr != addr || w->mm != mm ||
             !(w->mask & mask))
@@ -150,7 +153,7 @@ uint64_t sys_futex(uint64_t addr, uint64_t op, uint64_t val,
      * including its woken threads that have yet to release their slots. */
     futex_waiter_t *w = (futex_waiter_t *)0;
     uint32_t mine = 0;
-    for (uint32_t i = 0; i < FUTEX_MAX_WAIT; i++) {
+    for (uint32_t i = 0; i < s_pool_end; i++) {
         if (s_pool[i].in_use) {
             if (s_pool[i].mm == mm)
                 mine++;
@@ -158,10 +161,11 @@ uint64_t sys_futex(uint64_t addr, uint64_t op, uint64_t val,
             w = &s_pool[i];
         }
     }
-    if (!w || mine >= FUTEX_MAX_WAIT / 2) {
+    if (mine >= FUTEX_MAX_WAIT / 2 || (!w && s_pool_end == FUTEX_MAX_WAIT)) {
         spin_unlock_irqrestore(&futex_lock, fl);
         return SYS_ERR(ENOMEM);
     }
+    if (!w) w = &s_pool[s_pool_end++];
     w->in_use = 1;
     w->woken = 0;
     w->task = sched_current();
@@ -202,6 +206,8 @@ uint64_t sys_futex(uint64_t addr, uint64_t op, uint64_t val,
     w->in_use = 0;
     w->woken = 0;
     w->task = (aegis_task_t *)0;
+    while (s_pool_end && !s_pool[s_pool_end - 1].in_use)
+        --s_pool_end;
     spin_unlock_irqrestore(&futex_lock, fl);
     if (wall && timeout) waitq_remove(&g_realtime_waitq, &clock_waiter);
     return result;

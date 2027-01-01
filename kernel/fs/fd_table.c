@@ -3,6 +3,7 @@
 #include "../limits.h"
 #include "../core/printk.h"
 #include "../drivers/fb.h"   /* panic_halt */
+#include <stddef.h>
 
 /* Size-agnostic backing-page count for one fd table. fd_table_t embeds
  * PROC_MAX_FDS vfs_file_t inline, so a PROC_MAX_FDS bump grows it past one
@@ -72,15 +73,11 @@ fd_table_unref(fd_table_t *t)
             t->fds[i].ops = (const vfs_ops_t *)0;
         }
     }
-    /* Stamp the whole table so a later stale user hits an unmistakable pattern
-     * (and trips assert_live) rather than reading plausible-looking garbage.
-     * Cheap: one page at the default 64-fd capacity. */
-    {
-        uint32_t *p = (uint32_t *)t;
-        uint32_t  n = (uint32_t)(sizeof(*t) / sizeof(uint32_t));
-        for (uint32_t k = 0; k < n; k++)
-            p[k] = FD_TABLE_POISON;
-    }
+    /* Keep the full poison pattern, including the liveness marker. */
+    const uint64_t poison = FD_TABLE_POISON * 0x100000001ULL;
+    _Static_assert(sizeof(*t) % sizeof(poison) == 0, "fd table word alignment");
+    for (size_t k = 0; k < sizeof(*t); k += sizeof(poison))
+        __builtin_memcpy((char *)t + k, &poison, sizeof(poison));
     kva_free_pages(t, FD_TABLE_PAGES);
 }
 
@@ -91,17 +88,14 @@ fd_table_copy(fd_table_t *src)
     fd_table_assert_live(src, "copy");
     fd_table_t *dst = fd_table_alloc();
     if (!dst) return (fd_table_t *)0;
-    /* Both passes under the SOURCE table's lock. Snapshotting and then
-     * ref-taking in two unserialised passes let a concurrent close free an
-     * object between them, after which the dup pass touched freed memory.
-     * Copying and dup-ing slot by slot would NOT have fixed it — the close can
-     * land between the copy of slot i and the dup of slot i just as easily. */
+    /* The new table already has empty slots. Copy only published files,
+     * including all flags and capability metadata. Hold the source lock
+     * through every dup so a concurrent close cannot free the object. */
     irqflags_t fl = spin_lock_irqsave(&src->lock);
-    uint32_t i;
-    for (i = 0; i < PROC_MAX_FDS; i++)
+    for (uint32_t i = 0; i < PROC_MAX_FDS; i++) {
+        if (!src->fds[i].ops) continue;
         dst->fds[i] = src->fds[i];
-    for (i = 0; i < PROC_MAX_FDS; i++) {
-        if (dst->fds[i].ops && dst->fds[i].ops->dup)
+        if (dst->fds[i].ops->dup)
             dst->fds[i].ops->dup(dst->fds[i].priv);
     }
     spin_unlock_irqrestore(&src->lock, fl);
@@ -119,27 +113,59 @@ fd_table_install(fd_table_t *t, const vfs_file_t *file)
     return fd;
 }
 
-int
-fd_table_pin(fd_table_t *t, int fd, fd_table_pin_t *out)
+/* Both snapshots acquire the same reference before releasing the slot
+ * lock. The wrappers select exactly one output at compile time. */
+static inline int
+pin_slot(fd_table_t *t, int fd, fd_table_pin_t *out, fd_object_pin_t *object)
 {
-    __builtin_memset(out, 0, sizeof(*out));
     if (!t || fd < 0 || (uint32_t)fd >= PROC_MAX_FDS)
-        return 0;
+        goto missing;
 
     fd_table_assert_live(t, "pin");
     irqflags_t fl = spin_lock_irqsave(&t->lock);
     vfs_file_t file = t->fds[fd];
     if (!file.ops || (file.ops->dup && !file.ops->close)) {
         spin_unlock_irqrestore(&t->lock, fl);
-        return 0;
+        goto missing;
     }
-    if (file.ops->dup) {
+    if (file.ops->dup)
         file.ops->dup(file.priv);
-        out->referenced = 1;
+    if (out) {
+        out->referenced = file.ops->dup != 0;
+        out->file = file;
+    } else {
+        object->ops = file.ops;
+        object->priv = file.priv;
     }
-    out->file = file;
     spin_unlock_irqrestore(&t->lock, fl);
     return 1;
+
+missing:
+    if (out) __builtin_memset(out, 0, sizeof(*out));
+    else *object = (fd_object_pin_t){0};
+    return 0;
+}
+
+int
+fd_table_pin(fd_table_t *t, int fd, fd_table_pin_t *out)
+{
+    return pin_slot(t, fd, out, (fd_object_pin_t *)0);
+}
+
+int
+fd_table_pin_object(fd_table_t *t, int fd, fd_object_pin_t *out)
+{
+    return pin_slot(t, fd, (fd_table_pin_t *)0, out);
+}
+
+void
+fd_table_unpin_object(fd_object_pin_t *pin)
+{
+    const vfs_ops_t *ops = pin->ops;
+    void *priv = pin->priv;
+    *pin = (fd_object_pin_t){0};
+    if (ops && ops->dup)
+        ops->close(priv);
 }
 
 void
