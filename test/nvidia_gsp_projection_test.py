@@ -631,8 +631,11 @@ int nv_gsp_math_gemm(enum nv_gsp_program op, uint64_t code, uint64_t a,
     }
     if (job.op == NV_DOT_GROUP) {
         unsigned mode = job.group.tokens > 1 ? 1 + job.group.tokens : dense_order ? NV_DOT_ROUTED : 1;
-        assert(m == mode && k == job.k &&
-               page.qmd[39] == n/(op == NV_GSP_BF16DOT ? 4 : 16));
+        unsigned blocks = n/(op == NV_GSP_BF16DOT ? 4 : 16);
+        unsigned x = op == NV_GSP_Q8DOT && job.group.tokens > 1 ? job.group.tokens : blocks;
+        assert(m == mode && k == job.k && page.qmd[39] == x && page.qmd[40] == blocks/x);
+        if (op == NV_GSP_Q8DOT)
+            assert(page.cbuf[233] == blocks/x);
         group_launch(op, a, b, out, n);
         launches++;
         return 1;
@@ -1031,7 +1034,9 @@ static void failed_chain(void)
         group_tiles = expert_grids = 0;
         fail_chain = 1;
         memset(job.group.results, 0xc5, sizeof job.group.results);
+        job.group.readback = NULL;
         assert(!nv_gsp_project(&ce, &video, stage, ram, &job));
+        assert(!job.group.readback);
         assert(launches > before && downloads == previous && !chain);
         assert(stats.hits == hits && stats.completed == completed && stats.chains == chains);
         assert(stats.groups[job.expert_slot] == groups);
@@ -1042,6 +1047,22 @@ static void failed_chain(void)
     }
     int status;
     assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+}
+
+static void check_group_readback(unsigned rows)
+{
+    int loan = readback <= stage.buffer.size;
+    assert(job.group.readback == (loan ? (void *)ram : (void *)job.group.results));
+    const uint8_t *src = job.group.readback;
+    for (unsigned i = 0; i < readback; i += 4) {
+        uint32_t word;
+        memcpy(&word, src + i, sizeof(word));
+        uint32_t expected = rows ? 0x47000000u + (i/4/rows)*4096 + (i/4)%rows
+                                 : 0x01010101u * (0xa0 + i/8192);
+        assert(word == expected);
+    }
+    for (unsigned i = loan ? 0 : readback/4; i < sizeof job.group.results / 4; ++i)
+        assert(job.group.results[i] == 0x5a5a5a5au);
 }
 
 static void grouped(unsigned n, unsigned k)
@@ -1085,10 +1106,7 @@ static void grouped(unsigned n, unsigned k)
         assert(operand_bytes == (bf16 ? k*2 : n == 2048 ? count*584 : n == 512 ? 2336 : k/32*34)
                                 + (dense_order ? count*8 : 0));
         assert(readback == count*n*4);
-        for (unsigned i = 0; i < sizeof job.group.results / 4; ++i) {
-            uint32_t expected = i < count*n ? 0x47000000u + (i/n)*4096 + i%n : 0x5a5a5a5au;
-            assert(job.group.results[i] == expected);
-        }
+        check_group_readback(n);
     }
     failed_chain();
     dense_order = 0;
@@ -1125,10 +1143,7 @@ static void q8_windows(void)
         assert(!chain && !busy && group_tiles == pairs && launches == before+1);
         assert(operand_bytes == columns*pitch + pairs*8 && readback == pairs*rows*4);
         assert(transfers-copies == 1 + (readback + stage.buffer.size - 1)/stage.buffer.size);
-        for (unsigned i = 0; i < sizeof job.group.results / 4; ++i) {
-            uint32_t expected = i < pairs*rows ? 0x47000000u + (i/rows)*4096 + i%rows : 0x5a5a5a5au;
-            assert(job.group.results[i] == expected);
-        }
+        check_group_readback(rows);
     }
     failed_chain();
     group_tiles = dense_order = 0;
@@ -1179,10 +1194,7 @@ static void chained(void)
         /* One input per token, three descriptors per route and only final outputs. */
         assert(operand_bytes == 2336*tokens[t] + 24*count && readback == count*8192);
         assert(transfers-copies == 1 + !t + (readback + stage.buffer.size-1)/stage.buffer.size);
-        for (unsigned i = 0; i < sizeof job.group.results; ++i) {
-            unsigned char expected = i < readback ? 0xa0+i/8192 : 0x5a;
-            assert(((unsigned char *)job.group.results)[i] == expected);
-        }
+        check_group_readback(0);
     }
     failed_chain();
     unsigned before = launches, copies = transfers;

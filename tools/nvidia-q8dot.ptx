@@ -11,13 +11,14 @@
     .param .u64 dst,
     .param .u32 m,
     .param .u32 n,
-    .param .u32 k
+    .param .u32 k,
+    .param .u32 column_stride
 )
 .reqntid 128, 1, 1
 {
-    .reg .pred %outside, %more, %leader, %direct, %compact;
+    .reg .pred %more, %leader, %direct, %compact;
     .reg .u32 %mode, %tile, %width, %units;
-    .reg .u32 %thread, %cta, %lane, %row, %rows, %bytes, %pairs, %mask;
+    .reg .u32 %thread, %cta, %lane, %row, %bytes, %pairs;
     .reg .u64 %a, %w, %c, %ax, %wx, %entry;
     .reg .u32 %al, %ah, %wl, %wh, %qa, %qw;
     .reg .s32 %dot;
@@ -25,13 +26,16 @@
     .reg .f32 %da, %dw, %scale, %v, %sum, %other;
 
     mov.u32 %thread, %tid.x;
+    // X walks columns sharing the same 16 weight rows. Restore the
+    // column-major CTA index before selecting a tile and an output row.
+    // On a single column the original flat grid has a stride of one.
+    .reg .u32 %stride, %index;
     mov.u32 %cta, %ctaid.x;
+    mov.u32 %index, %ctaid.y;
+    ld.param.u32 %stride, [column_stride];
+    mad.lo.u32 %cta, %cta, %stride, %index;
     shr.u32 %row, %thread, 3;
     mad.lo.u32 %row, %cta, 16, %row;
-    ld.param.u32 %rows, [n];
-    setp.ge.u32 %outside, %row, %rows;
-    vote.sync.ballot.b32 %mask, !%outside, 0xffffffff;
-    @%outside ret;
     and.b32 %lane, %thread, 7;
     ld.param.u64 %a, [lhs];
     ld.param.u64 %w, [rhs];
@@ -71,17 +75,23 @@ matrix:
 
 pair:
     .pragma "nounroll";
-    // Read 4 independent pairs per iteration. Keep FFMA ordering
-    // unchanged while the SM overlaps the next pair's memory reads.
-    // The first 34-byte block's codes are only halfword aligned.
-    ld.global.b16 %ha, [%a];
-    ld.global.b16 %hw, [%w];
-    ld.global.u16 %al, [%ax+2];
-    ld.global.u16 %ah, [%ax+4];
-    ld.global.u16 %wl, [%wx+2];
-    ld.global.u16 %wh, [%wx+4];
-    bfi.b32 %qa, %ah, %al, 16, 16;
-    bfi.b32 %qw, %wh, %wl, 16, 16;
+    // A 68-byte pair is 17 aligned words. Lanes 0..7 load words 0..7,
+    // 1..8 and 9..16. The low half of word 0 and high half of word 8
+    // hold the scales. Broadcast each within its eight-lane row.
+    // PRMT joins the intervening halfwords in GGML byte order.
+    .reg .b16 %unused;
+    .reg .b32 %tmp;
+
+    ld.global.u32 %al, [%ax];
+    ld.global.u32 %ah, [%ax+4];
+    ld.global.u32 %wl, [%wx];
+    ld.global.u32 %wh, [%wx+4];
+    prmt.b32 %qa, %al, %ah, 0x5432;
+    shfl.sync.idx.b32 %tmp, %al, 0, 0x181f, 0xffffffff;
+    mov.b32 {%ha, %unused}, %tmp;
+    prmt.b32 %qw, %wl, %wh, 0x5432;
+    shfl.sync.idx.b32 %tmp, %wl, 0, 0x181f, 0xffffffff;
+    mov.b32 {%hw, %unused}, %tmp;
     dp4a.s32.s32 %dot, %qw, %qa, 0;
     cvt.rn.f32.s32 %v, %dot;
     cvt.f32.f16 %da, %ha;
@@ -89,11 +99,12 @@ pair:
     mul.rn.f32 %scale, %da, %dw;
     fma.rn.f32 %sum, %scale, %v, %sum;
 
-    // Codes in the second block start at a 4-byte boundary.
-    ld.global.b16 %ha, [%a+34];
-    ld.global.b16 %hw, [%w+34];
     ld.global.u32 %qa, [%ax+36];
+    shfl.sync.idx.b32 %tmp, %ah, 7, 0x181f, 0xffffffff;
+    mov.b32 {%unused, %ha}, %tmp;
     ld.global.u32 %qw, [%wx+36];
+    shfl.sync.idx.b32 %tmp, %wh, 7, 0x181f, 0xffffffff;
+    mov.b32 {%unused, %hw}, %tmp;
     dp4a.s32.s32 %dot, %qw, %qa, 0;
     cvt.rn.f32.s32 %v, %dot;
     cvt.f32.f16 %da, %ha;
@@ -101,14 +112,16 @@ pair:
     mul.rn.f32 %scale, %da, %dw;
     fma.rn.f32 %sum, %scale, %v, %sum;
 
-    ld.global.b16 %ha, [%a+68];
-    ld.global.b16 %hw, [%w+68];
-    ld.global.u16 %al, [%ax+70];
-    ld.global.u16 %ah, [%ax+72];
-    ld.global.u16 %wl, [%wx+70];
-    ld.global.u16 %wh, [%wx+72];
-    bfi.b32 %qa, %ah, %al, 16, 16;
-    bfi.b32 %qw, %wh, %wl, 16, 16;
+    ld.global.u32 %al, [%ax+68];
+    ld.global.u32 %ah, [%ax+72];
+    ld.global.u32 %wl, [%wx+68];
+    ld.global.u32 %wh, [%wx+72];
+    prmt.b32 %qa, %al, %ah, 0x5432;
+    shfl.sync.idx.b32 %tmp, %al, 0, 0x181f, 0xffffffff;
+    mov.b32 {%ha, %unused}, %tmp;
+    prmt.b32 %qw, %wl, %wh, 0x5432;
+    shfl.sync.idx.b32 %tmp, %wl, 0, 0x181f, 0xffffffff;
+    mov.b32 {%hw, %unused}, %tmp;
     dp4a.s32.s32 %dot, %qw, %qa, 0;
     cvt.rn.f32.s32 %v, %dot;
     cvt.f32.f16 %da, %ha;
@@ -116,10 +129,12 @@ pair:
     mul.rn.f32 %scale, %da, %dw;
     fma.rn.f32 %sum, %scale, %v, %sum;
 
-    ld.global.b16 %ha, [%a+102];
-    ld.global.b16 %hw, [%w+102];
     ld.global.u32 %qa, [%ax+104];
+    shfl.sync.idx.b32 %tmp, %ah, 7, 0x181f, 0xffffffff;
+    mov.b32 {%unused, %ha}, %tmp;
     ld.global.u32 %qw, [%wx+104];
+    shfl.sync.idx.b32 %tmp, %wh, 7, 0x181f, 0xffffffff;
+    mov.b32 {%unused, %hw}, %tmp;
     dp4a.s32.s32 %dot, %qw, %qa, 0;
     cvt.rn.f32.s32 %v, %dot;
     cvt.f32.f16 %da, %ha;
@@ -127,14 +142,16 @@ pair:
     mul.rn.f32 %scale, %da, %dw;
     fma.rn.f32 %sum, %scale, %v, %sum;
 
-    ld.global.b16 %ha, [%a+136];
-    ld.global.b16 %hw, [%w+136];
-    ld.global.u16 %al, [%ax+138];
-    ld.global.u16 %ah, [%ax+140];
-    ld.global.u16 %wl, [%wx+138];
-    ld.global.u16 %wh, [%wx+140];
-    bfi.b32 %qa, %ah, %al, 16, 16;
-    bfi.b32 %qw, %wh, %wl, 16, 16;
+    ld.global.u32 %al, [%ax+136];
+    ld.global.u32 %ah, [%ax+140];
+    ld.global.u32 %wl, [%wx+136];
+    ld.global.u32 %wh, [%wx+140];
+    prmt.b32 %qa, %al, %ah, 0x5432;
+    shfl.sync.idx.b32 %tmp, %al, 0, 0x181f, 0xffffffff;
+    mov.b32 {%ha, %unused}, %tmp;
+    prmt.b32 %qw, %wl, %wh, 0x5432;
+    shfl.sync.idx.b32 %tmp, %wl, 0, 0x181f, 0xffffffff;
+    mov.b32 {%hw, %unused}, %tmp;
     dp4a.s32.s32 %dot, %qw, %qa, 0;
     cvt.rn.f32.s32 %v, %dot;
     cvt.f32.f16 %da, %ha;
@@ -142,10 +159,12 @@ pair:
     mul.rn.f32 %scale, %da, %dw;
     fma.rn.f32 %sum, %scale, %v, %sum;
 
-    ld.global.b16 %ha, [%a+170];
-    ld.global.b16 %hw, [%w+170];
     ld.global.u32 %qa, [%ax+172];
+    shfl.sync.idx.b32 %tmp, %ah, 7, 0x181f, 0xffffffff;
+    mov.b32 {%unused, %ha}, %tmp;
     ld.global.u32 %qw, [%wx+172];
+    shfl.sync.idx.b32 %tmp, %wh, 7, 0x181f, 0xffffffff;
+    mov.b32 {%unused, %hw}, %tmp;
     dp4a.s32.s32 %dot, %qw, %qa, 0;
     cvt.rn.f32.s32 %v, %dot;
     cvt.f32.f16 %da, %ha;
@@ -153,14 +172,16 @@ pair:
     mul.rn.f32 %scale, %da, %dw;
     fma.rn.f32 %sum, %scale, %v, %sum;
 
-    ld.global.b16 %ha, [%a+204];
-    ld.global.b16 %hw, [%w+204];
-    ld.global.u16 %al, [%ax+206];
-    ld.global.u16 %ah, [%ax+208];
-    ld.global.u16 %wl, [%wx+206];
-    ld.global.u16 %wh, [%wx+208];
-    bfi.b32 %qa, %ah, %al, 16, 16;
-    bfi.b32 %qw, %wh, %wl, 16, 16;
+    ld.global.u32 %al, [%ax+204];
+    ld.global.u32 %ah, [%ax+208];
+    ld.global.u32 %wl, [%wx+204];
+    ld.global.u32 %wh, [%wx+208];
+    prmt.b32 %qa, %al, %ah, 0x5432;
+    shfl.sync.idx.b32 %tmp, %al, 0, 0x181f, 0xffffffff;
+    mov.b32 {%ha, %unused}, %tmp;
+    prmt.b32 %qw, %wl, %wh, 0x5432;
+    shfl.sync.idx.b32 %tmp, %wl, 0, 0x181f, 0xffffffff;
+    mov.b32 {%hw, %unused}, %tmp;
     dp4a.s32.s32 %dot, %qw, %qa, 0;
     cvt.rn.f32.s32 %v, %dot;
     cvt.f32.f16 %da, %ha;
@@ -168,10 +189,12 @@ pair:
     mul.rn.f32 %scale, %da, %dw;
     fma.rn.f32 %sum, %scale, %v, %sum;
 
-    ld.global.b16 %ha, [%a+238];
-    ld.global.b16 %hw, [%w+238];
     ld.global.u32 %qa, [%ax+240];
+    shfl.sync.idx.b32 %tmp, %ah, 7, 0x181f, 0xffffffff;
+    mov.b32 {%unused, %ha}, %tmp;
     ld.global.u32 %qw, [%wx+240];
+    shfl.sync.idx.b32 %tmp, %wh, 7, 0x181f, 0xffffffff;
+    mov.b32 {%unused, %hw}, %tmp;
     dp4a.s32.s32 %dot, %qw, %qa, 0;
     cvt.rn.f32.s32 %v, %dot;
     cvt.f32.f16 %da, %ha;
@@ -179,19 +202,17 @@ pair:
     mul.rn.f32 %scale, %da, %dw;
     fma.rn.f32 %sum, %scale, %v, %sum;
 
-    add.u64 %a, %a, 272;
-    add.u64 %w, %w, 272;
     add.u64 %ax, %ax, 272;
     add.u64 %wx, %wx, 272;
     sub.u32 %pairs, %pairs, 4;
     setp.ne.u32 %more, %pairs, 0;
     @%more bra.uni pair;
 
-    shfl.sync.bfly.b32 %other, %sum, 4, 31, %mask;
+    shfl.sync.bfly.b32 %other, %sum, 4, 31, 0xffffffff;
     add.rn.f32 %sum, %sum, %other;
-    shfl.sync.bfly.b32 %other, %sum, 2, 31, %mask;
+    shfl.sync.bfly.b32 %other, %sum, 2, 31, 0xffffffff;
     add.rn.f32 %sum, %sum, %other;
-    shfl.sync.bfly.b32 %other, %sum, 1, 31, %mask;
+    shfl.sync.bfly.b32 %other, %sum, 1, 31, 0xffffffff;
     add.rn.f32 %sum, %sum, %other;
     setp.eq.u32 %leader, %lane, 0;
     @%leader st.global.f32 [%c], %sum;

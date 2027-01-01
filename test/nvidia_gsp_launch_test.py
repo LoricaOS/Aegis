@@ -122,6 +122,11 @@ static void gemm(enum nv_gsp_program op, uint32_t m, uint32_t n, uint32_t k, uin
     unsigned shared = (op == NV_GSP_NORM || op == NV_GSP_ARGMAX || op == NV_GSP_Q4ACT) ? 2048 : 1024;
     if (op == NV_GSP_TILED || op == NV_GSP_Q4ATTN) shared = 3072;
     assert(field(1162,1152) * 128 == shared);
+    if (op == NV_GSP_Q8DOT && m > NV_DOT_ROUTED) {
+        unsigned columns = m - NV_DOT_ROUTED + 1;
+        height = blocks / columns;
+        blocks = columns;
+    }
     assert(field(1279,1248) == blocks && field(1295,1280) == height);
     assert(field(1327,1312) == 1);
     assert(field(1394,1344) * 64 == page_va + 0x400 && field(1407,1395) * 16 == 1024);
@@ -133,7 +138,8 @@ static void gemm(enum nv_gsp_program op, uint32_t m, uint32_t n, uint32_t k, uin
     args[7] = n;
     args[8] = k;
     assert(!memcmp(page.cbuf + 224, args, sizeof(args)));
-    assert(!page.cbuf[233] && !page.cbuf[234] && !page.cbuf[235]);
+    assert(page.cbuf[233] == (op == NV_GSP_Q8DOT ? height : 0));
+    assert(!page.cbuf[234] && !page.cbuf[235]);
 }
 
 static void check_q4_attention(void)

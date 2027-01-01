@@ -63,6 +63,7 @@ static int user_ptr_writable(uint64_t ptr, uint64_t size) { return ptr && size; 
 static int fault_in, fault_out, interrupted, failed;
 static unsigned processed, closed;
 static uint32_t x[32], w[3*32], y[3];
+static uint32_t bulk[NV_CHAIN_ROUTES * 2048];
 static int decoding, bad_score;
 static uint8_t query[18*49408], state_out[2113536];
 static uint8_t bank_data[NV_GDN_LAYERS][2];
@@ -116,7 +117,8 @@ static int copy_to_user(void *dst, const void *src, size_t len) {
     }
     if (dst == state_out && (projection->op == NV_DOT_GROUP || projection->op == NV_EXPERT_CHAIN)) {
         unsigned columns = projection->op == NV_DOT_GROUP ? expected_tokens : 1;
-        assert(src == projection->group.results && len == 4*expected_count*projection->n*columns);
+        assert(src == (projection->op == NV_DOT_GROUP ? bulk : projection->group.results));
+        assert(len == 4*expected_count*projection->n*columns && claimed && !pending);
         memcpy(dst, src, len);
         return 0;
     }
@@ -179,7 +181,11 @@ int nv_gsp_shutdown(void) {
     closed++;
     return 1;
 }
-void nv_gsp_unmap_module(void) { assert(unmaps < closed); unmaps++; }
+void nv_gsp_unmap_module(void) {
+    assert(!claimed && !pending && !slot_lock && unmaps < closed);
+    memset(bulk, 0xdd, sizeof bulk);
+    unmaps++;
+}
 uint64_t nv_gsp_tensor_rounds(void) { return 0; }
 void nv_gsp_math_counts(uint64_t *a, uint64_t *b) { *a = *b = 0; }
 void nv_gsp_live_counts(uint64_t *a, uint64_t *b, uint64_t *c, uint64_t *d) {
@@ -237,6 +243,8 @@ int nv_gsp_live_project(struct nv_projection *job) {
             assert(job->group.offsets[i] == expected_offsets[i]);
         for (unsigned i = 0; i < expected_count; i++)
             memset(job->group.results + i * 2048, 0x40+i, 8192);
+        assert(!job->group.readback);
+        job->group.readback = job->group.results;
         ++group_jobs;
         return 1;
     }
@@ -254,8 +262,10 @@ int nv_gsp_live_project(struct nv_projection *job) {
             assert(job->group.offsets[i] == expected_offsets[i]);
             for (unsigned t = 0; t < expected_tokens; ++t)
                 for (unsigned j = 0; j < job->n; ++j)
-                    job->group.results[(t*expected_count+i)*job->n+j] = expected_offsets[i] + j + job->n*t;
+                    bulk[(t*expected_count+i)*job->n+j] = expected_offsets[i] + j + job->n*t;
         }
+        assert(!job->group.readback);
+        job->group.readback = bulk;
         ++group_jobs;
         return 1;
     }
@@ -550,12 +560,15 @@ static void lifetime_test(void)
     nvidia_worker_start();
     struct nv_projection *late;
     assert(!nvidia_projection_acquire(&late) && late == projection);
+    late->group.readback = bulk;
+    bulk[0] = 37;
     assert(nvidia_worker_stop() && closed == 2 && !running && allocated);
+    assert(unmaps == 1 && *(const uint32_t *)late->group.readback == 37);
     nvidia_worker_start(); /* still owned by the late caller */
     assert(spawns == 2 && late == projection && frees == 1);
     assert(nvidia_projection_submit() == -ENODEV && !pending);
     nvidia_projection_release();
-    assert(frees == 2 && !allocated && !projection);
+    assert(frees == 2 && !allocated && !projection && unmaps == 2 && bulk[0] == 0xddddddddu);
 
     /* Fail before and after allocation. Neither path may leak the
      * firmware mappings or leave an acquirable job behind. */

@@ -76,6 +76,7 @@ struct nv_projection {
             uint8_t token_index[NV_CHAIN_ROUTES];
             uint8_t activations[NV_CHAIN_TOKENS * 8192 * 2]; /* largest BF16 window */
             uint32_t results[NV_CHAIN_ROUTES * 2048];
+            const void *readback; /* Kernel copy source until slot release. */
         } group;
         struct {
             /* A verification can replay one accepted window before stepping the next. */

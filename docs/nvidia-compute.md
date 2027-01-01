@@ -308,6 +308,12 @@ Grouped Q4_K tiles with a common input and consecutive GPU addresses
 also form one larger matrix. A gap or a separate input starts a new grid.
 The shutdown counters distinguish tile counts from actual launches.
 
+For calls 532 and 533, the worker waits for the copy engine to finish
+before handing the result to the caller. If the result fits in the bulk
+buffer, the caller copies directly from that buffer while holding the
+worker slot. The mapping stays live through the last copy even during
+shutdown. Larger results use a private snapshot assembled in chunks.
+
 For full expert execution, call
 `syscall(533, input, handles, output, count, 0, 0)`. Use one to eight
 routes. Supply one packed 2,336-byte Q8_K vector and three consecutive
@@ -787,7 +793,12 @@ uses 1,280 bytes and 40 registers per thread. Both run 128 threads per block.
 Each uses 128 threads per block.
 
 The [Q8_0 dot product](../tools/nvidia-q8dot.ptx) uses 2,816 instruction
-bytes and 38 registers per thread. Each thread block evaluates 16 rows.
+bytes and 40 registers per thread. Each thread block evaluates 16 rows.
+The lanes read pairs of 34-byte blocks with aligned word loads and share
+the two scales within each eight-lane row. For multiple input columns,
+adjacent blocks on the grid's X axis use the same weight rows. The shader
+restores the column-major output index before looking up the tile.
+
 The [BF16 dot product](../tools/nvidia-bf16dot.ptx) uses 1,408 instruction
 bytes and 19 registers per thread. It accumulates in FP32 across 32 lanes
 per row and evaluates four rows per thread block.

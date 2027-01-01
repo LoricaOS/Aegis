@@ -677,6 +677,24 @@ static int dot_input(struct nv_ce_queue *ce, struct nv_region stage, uint8_t *da
     return transfer(ce, stage, INPUT, input + addresses, 0);
 }
 
+/* The slot prevents the next submit from reusing the completed CE stage
+ * while its caller copies out. Smaller stages still need a contiguous
+ * snapshot assembled from several individually fenced transfers. */
+static int group_readback(struct nv_ce_queue *ce, struct nv_region stage, uint8_t *data,
+                          struct nv_projection *job, uint32_t bytes)
+{
+    if (bytes <= stage.buffer.size) {
+        if (!transfer(ce, stage, RESULT, bytes, 1))
+            return 0;
+        job->group.readback = data;
+    } else {
+        if (!download(ce, stage, data, RESULT, job->group.results, bytes))
+            return 0;
+        job->group.readback = job->group.results;
+    }
+    return 1;
+}
+
 static int dot_group(struct nv_ce_queue *ce, struct nv_region stage, uint8_t *data,
                      struct nv_projection *job, uint64_t base)
 {
@@ -739,7 +757,7 @@ static int dot_group(struct nv_ce_queue *ce, struct nv_region stage, uint8_t *da
         grids++;
     }
     if (!nv_gsp_math_finish() ||
-        !download(ce, stage, data, RESULT, job->group.results, count * bytes[2]))
+        !group_readback(ce, stage, data, job, count * bytes[2]))
         return 0;
     if (columns > 1 && !bf16) {
         stats.q8_windows++;
@@ -810,7 +828,7 @@ static int expert_chain(struct nv_ce_queue *ce, struct nv_region stage, uint8_t 
         !nv_gsp_math_gemm(NV_GSP_Q4DOT, base + Q4_DOT, base + ACTIVATION, table + 2 * addresses,
                           base + RESULT, mode, count * 2048, 512) ||
         !nv_gsp_math_finish() ||
-        !download(ce, stage, data, RESULT, job->group.results, count * stride))
+        !group_readback(ce, stage, data, job, count * stride))
         return 0;
     stats.chains++;
     stats.experts += count;

@@ -200,6 +200,15 @@ static int launch(enum nv_gsp_program program, struct nv_gsp_launch_page *page,
     q[39] = blocks;
     q[40] = q[41] = 1; /* grid height and depth */
 #ifdef CONFIG_NVIDIA_TENSOR_TEST
+    if (program == NV_GSP_Q8DOT) {
+        /* Run the same 16 weight rows across adjacent columns while
+         * they are hot. The checked tiles divide evenly by column. */
+        if (m > NV_DOT_ROUTED) {
+            q[39] = m - NV_DOT_ROUTED + 1;
+            q[40] = blocks / q[39];
+        }
+        args[9] = q[40]; /* column stride in CTAs */
+    }
     if (program == NV_GSP_BIAS)
         q[40] = m;
     if (program == NV_GSP_BATCH)

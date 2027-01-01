@@ -67,8 +67,8 @@ digests = {
              "ea5cca5c1b454ef2d9da84664dffef45929f5e1235f7eb04bc545da21cc9fa2a"),
     "combine": ("6ce526a0b245fd8bb2d49f8a1995dc7be58ec7132f30789137426545217f8371",
                 "5fb3439ea8dbc0f15f87e55e9a35150599dc3c76c70a9990b2b26ae0379237a5"),
-    "q8dot": ("26ca07d4f3c57ec75c34e388bd5ce2d607d789f2bb2f51f147d8ac9e9516d36f",
-              "4fd397d0ef911d1efbdb7cd12cb7d0c7cfb73dc4d25eab35901040096a649e05"),
+    "q8dot": ("5334fac435d02f7420a2a9aaff7b1519fb28c81bd32d7cec308fb5fc55d94f06",
+              "14213b4a19c3797e5ff2a59aac8bbcc1290fab4bb5f4192f592e48c84060ac6c"),
     "bf16dot": ("5d8285083ebbdddebba79027e79c1e07186f1f625079076a05f082bf9e16b720",
                 "2d5bbffb816510bff1e5306d6a993caeb1e09d6177c8d50cd00397ddb7fe2fd8"),
     "q4dot": ("46124574a4c46e424a5d5f423f4ebdfc57715c4e2fc52f10fc30c899976f026c",
@@ -112,7 +112,7 @@ _Static_assert(NV_FLASH64_REGISTERS == 72 && sizeof(nv_flash64_code) == 3968, "f
 _Static_assert(NV_FLASH128_REGISTERS == 72 && sizeof(nv_flash128_code) == 3968, "flash128");
 _Static_assert(NV_PACK_REGISTERS == 28 && sizeof(nv_pack_code) == 1792, "pack");
 _Static_assert(NV_COMBINE_REGISTERS == 26 && sizeof(nv_combine_code) == 2560, "combine");
-_Static_assert(NV_Q8DOT_REGISTERS == 38 && sizeof(nv_q8dot_code) == 2816, "q8dot");
+_Static_assert(NV_Q8DOT_REGISTERS == 40 && sizeof(nv_q8dot_code) == 2816, "q8dot");
 _Static_assert(NV_BF16DOT_REGISTERS == 19 && sizeof(nv_bf16dot_code) == 1408, "bf16dot");
 _Static_assert(NV_Q4DOT_REGISTERS == 39 && sizeof(nv_q4dot_code) == 2688, "q4dot");
 _Static_assert(NV_Q4ACT_REGISTERS == 22 && sizeof(nv_q4act_code) == 4736, "q4act");
@@ -307,6 +307,42 @@ def check_attention_score(words):
     assert [words[i][1] >> 21 & 31 for i in shuffles] == [8, 16, 4, 2, 1]
 
 
+def check_q8_words(words):
+    # Trace the assembled loop with (input, byte offset) tags in one
+    # eight-lane row. Every FFMA must use the scale and four signed
+    # codes of its original GGML block, in order, on both inputs.
+    reg, inputs, count, acc = {}, set(), 0, None
+    for op, arg, flags in words:
+        kind, dst, src = op & 0xfff, op >> 16 & 255, op >> 24
+        if kind == 0x981 and flags == 0x0c1e1900:  # LDG.E
+            inputs.add(src)
+            reg[dst] = [(src, (arg >> 8) + 4*i) for i in range(8)]
+        elif kind == 0x816:  # PRMT selects bytes 2..5 of adjacent words
+            assert arg == 0x5432 and reg[flags] == [(s, j+4) for s, j in reg[src]]
+            reg[dst] = [(s, j+2) for s, j in reg[src]]
+        elif kind == 0x589 or (kind == 0xf89 and arg >> 26 == 0):  # SHFL.IDX
+            lane = {(0x589, 0x181fff): 0, (0xf89, 0xf81f00): 7}[kind, arg]
+            reg[dst] = [reg[src][lane]]*8
+        elif kind == 0x230:  # HADD2.F32 converts scale from selected half
+            assert src == 255 and flags == 0x4100
+            offset = {2: 0, 3: 2}[arg >> 28]
+            reg[dst] = [(s, j+offset) for s, j in reg[arg & 255]]
+        elif kind in (0x220, 0x226):  # FMUL or signed DP4A
+            assert flags == (0x400000 if kind == 0x220 else 0x6ff)
+            reg[dst] = [sorted(pair) for pair in zip(reg[src], reg[arg])]
+        elif kind == 0x245:  # I2FP.F32.S32
+            assert flags == 0x201400
+            reg[dst] = reg[arg]
+        elif kind == 0x223:  # FFMA
+            assert len(inputs) == 2 and (acc is None or flags == acc)
+            for i in range(8):
+                scale = [(s, count*34) for s in sorted(inputs)]
+                codes = [(s, j+2+4*i) for s, j in scale]
+                assert sorted((reg[src][i], reg[arg][i])) == [scale, codes]
+            acc, count = dst, count+1
+    assert count == 8
+
+
 def check_producer(name, words):
     # The compact path emits one 8-byte record per four components.
     # The paired path adds four residuals. FP32 skips conversion entirely.
@@ -379,7 +415,7 @@ for name, text in zip(digests, images):
         branch = check_producer(name, words)
     if name in ("flash64", "flash128", "mha64", "mha128", "combine"):
         assert (0x919, 0x2700) in instructions or (0x9c3, 0x2700) in instructions  # CTAID.Z
-    if name in ("tmma", "panel", "batch", "prepare", "flash64", "flash128", "mha64", "mha128"):
+    if name in ("tmma", "panel", "batch", "prepare", "flash64", "flash128", "mha64", "mha128", "q8dot"):
         assert (0x919, 0x2600) in instructions or (0x9c3, 0x2600) in instructions  # CTAID.Y
     if name == "tiled":
         assert (ops[0x388], ops[0x984], ops[0xb1d]) == (2, 12, 2)  # STS, LDS, BAR.SYNC
@@ -390,11 +426,11 @@ for name, text in zip(digests, images):
         assert ops[0x223] == 0 and ops[0x986] == 4
     elif name == "q8dot":
         words = list(struct.iter_unpack("<III4x", code))
-        # Each pair consumes two 34-byte blocks. The first code word is
-        # halfword aligned, the second one is naturally 4-byte aligned.
-        assert loads == {0x0c1e1500: 32, 0x0c1e1900: 8, 0x0c1e1b00: 1}
+        assert (0xb82, 0xe900) in [(op & 0xfff, arg) for op, arg, _ in words]  # cbuf[233]
+        assert loads == {0x0c1e1900: 24, 0x0c1e1b00: 1}
         assert sorted(arg >> 8 for op, arg, _ in words if op & 0xfff == 0x981) == [0] + [
-            i*68+j for i in range(4) for j in (0, 0, 2, 2, 4, 4, 34, 34, 36, 36)]
+            i*68+j for i in range(4) for j in (0, 0, 4, 4, 36, 36)]
+        check_q8_words(words)
         # Read the routed index multiplier from IMAD.HI in the assembled
         # image and check all CTAs, including both sides of every boundary.
         multiplier, stride = [arg for op, arg, _ in words if op & 0xfff == 0x827 and arg != 4]
@@ -409,8 +445,9 @@ for name, text in zip(digests, images):
                 assert tile == cta // (60//units)
                 local = cta*16*pitch - tile*tile_bytes
                 assert 0 <= local <= tile_bytes-16*pitch
-        assert [arg for op, arg, _ in words if op & 0xfff == 0x835] == [272]*4
-        assert [arg >> 21 & 31 for op, arg, _ in words if op & 0xfff == 0xf89] == [4, 2, 1]
+        assert [arg for op, arg, _ in words if op & 0xfff == 0x835] == [272]*2
+        assert [arg >> 21 & 31 for op, arg, _ in words
+                if op & 0xfff == 0xf89 and arg >> 26 == 3] == [4, 2, 1]
         assert ops[0x226] == ops[0x223] == 8 and ops[0x986] == 1  # IDP.4A and FFMA
     elif name == "bf16dot":
         words = list(struct.iter_unpack("<III4x", code))

@@ -29,8 +29,9 @@ static struct nv_projection *projection;
 static spinlock_t slot_lock = SPINLOCK_INIT;
 static int claimed, pending, succeeded;
 
-/* The worker may shut down while the syscall is copying out. The last
- * owner returns the staging pages after dropping the spinlock. */
+/* The worker may shut down while the syscall is copying out. Keep both
+ * the snapshot and the coherent readback mapping until the last owner
+ * drops the slot. The firmware is halted independently of copyout. */
 static void drop_slot(int worker)
 {
     struct nv_projection *free_job = NULL;
@@ -46,11 +47,14 @@ static void drop_slot(int worker)
     } else {
         claimed = 0;
     }
-    if (!claimed && !__atomic_load_n(&running, __ATOMIC_ACQUIRE)) {
+    int last = !claimed && !__atomic_load_n(&running, __ATOMIC_ACQUIRE);
+    if (last) {
         free_job = projection;
         projection = NULL;
     }
     spin_unlock_irqrestore(&slot_lock, flags);
+    if (last)
+        nv_gsp_unmap_module();
     if (free_job)
         kva_free_pages(free_job, JOB_PAGES);
 }
@@ -129,7 +133,9 @@ static void finish(int failed)
 #endif
     if (!nv_gsp_shutdown())
         failed = 1;
+#ifndef CONFIG_NVIDIA_INFERENCE
     nv_gsp_unmap_module();
+#endif
     struct nvidia_progress s = { .failed = failed };
     nv_gsp_live_counts(&s.issued, &s.retired, &s.fences, &s.bursts);
     publish(&s);

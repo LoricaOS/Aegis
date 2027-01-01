@@ -12,7 +12,7 @@ for name, digest in (
     ("q4dot", "46124574a4c46e424a5d5f423f4ebdfc57715c4e2fc52f10fc30c899976f026c"),
     ("q6_k", "093fdbfbdff136a2d980d1d0d43698c7b71aa6cc3d6e5df0dc0c7f524d28253e"),
     ("q8_0", "fab8e5b47e3ac91d3cdd50a7e856cce629439b51abd4adfeae88f9ed780c4c92"),
-    ("q8dot", "26ca07d4f3c57ec75c34e388bd5ce2d607d789f2bb2f51f147d8ac9e9516d36f"),
+    ("q8dot", "5334fac435d02f7420a2a9aaff7b1519fb28c81bd32d7cec308fb5fc55d94f06"),
     ("q4_0", "11d732f24b381913d6d1f99b4ef0a3e0c1e5c339beb9349603e8a72941b2bd99"),
     ("batch", "cff181d51f50032668cfbe4f7f1a72e745ac1d9b5bd810ebaac32f176ffd0fe1"),
     ("bias", "c6e58f19cd24755f3e1203d7bd0e3f533bff80ee9b324039c3a9832c2bfcf412"),
@@ -112,32 +112,43 @@ def f32(value):
 
 
 def check_q8dot(k):
-    # Paired 34-byte blocks alternate between halfword and word alignment.
-    # Compare each signed DP4A product to independently packed components.
-    def codes(data, lane, off):
-        addr = off + 4*lane
-        if addr % 4:
-            lo, hi = unpack_from("<HH", data, addr)
-            word = (hi << 16) | lo
-        else:
-            word, = unpack_from("<I", data, addr)
-        return [((word >> (8*j)) & 255) - 256*((word >> (8*j+7)) & 1) for j in range(4)]
+    # Each group of eight lanes reads 17 aligned words per 68-byte pair.
+    # PRMT 0x5432 joins the first block's codes. Its scale comes from the
+    # low half of lane 0, and the next scale from the high half of lane 7.
+    def read_pair(data, off):
+        assert off % 4 == 0
+        lo = unpack_from("<8I", data, off)
+        hi = unpack_from("<8I", data, off + 4)
+        second = unpack_from("<8I", data, off + 36)
+        first = [(a >> 16) | ((b & 65535) << 16) for a, b in zip(lo, hi)]
+        scales = unpack_from("<ee", pack("<HH", lo[0] & 65535, hi[7] >> 16))
+        return scales, (first, second)
+
+    def blocks(values, scales):
+        return b"".join(pack("<e32b", d, *values[32*i:32*i+32]) for i, d in enumerate(scales))
 
     rng = Random(k)
     x = [rng.randint(-127, 127) for _ in range(k)]
-    data = b"".join(pack("<e32b", 0.03, *x[j:j+32]) for j in range(0, k, 32))
+    # Distinct exactly representable scales expose a swapped lane or block.
+    sx = [(j+1)/1024 for j in range(k//32)]
+    data = blocks(x, sx)
     weights = bytearray()
     for row in range(17):
         w = [rng.randint(-128, 127) for _ in x]
-        weights.extend(b"".join(pack("<e32b", 0.02, *w[j:j+32]) for j in range(0, k, 32)))
-        for lane in range(8):
-            for pair in range(k//64):
-                for side, initial in enumerate((2, 36)):
-                    addr = 68*pair + initial
-                    left = codes(data, lane, addr)
-                    right = codes(weights, lane, addr + row*len(data))
-                    i = pair*64 + side*32 + lane*4
-                    assert sum(a*b for a, b in zip(left, right)) == sum(x[j]*w[j] for j in range(i, i+4))
+        sw = [(j+1+row)/512 for j in range(k//32)]
+        weights.extend(blocks(w, sw))
+        for pair in range(k//64):
+            dx, left = read_pair(data, 68*pair)
+            dw, right = read_pair(weights, 68*pair + row*len(data))
+            for side in (0, 1):
+                block = pair*2 + side
+                assert dx[side] == sx[block] and dw[side] == sw[block]
+                for lane in range(8):
+                    a = unpack_from("<4b", pack("<I", left[side][lane]))
+                    b = unpack_from("<4b", pack("<I", right[side][lane]))
+                    i = block*32 + lane*4
+                    assert list(a) == x[i:i+4] and list(b) == w[i:i+4]
+                    assert sum(u*v for u, v in zip(a, b)) == sum(x[j]*w[j] for j in range(i, i+4))
 
 
 def check_q8(n, k):

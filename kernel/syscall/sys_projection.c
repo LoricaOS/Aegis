@@ -227,6 +227,7 @@ static uint64_t project_group(uint64_t activations, uint64_t handles, uint64_t d
     job->packed_input = 1;
     job->group.count = count;
     job->group.tokens = tokens;
+    job->group.readback = NULL;
     if (chain && tokens > 1) {
         if (!user_ptr_readable(token_index, count) ||
             copy_from_user(job->group.token_index, (const void *)token_index, count)) {
@@ -255,8 +256,10 @@ static uint64_t project_group(uint64_t activations, uint64_t handles, uint64_t d
     job->k = k;
     if (copy_from_user(job->group.activations, (const void *)activations, bytes))
         rc = -EFAULT;
-    else if (!(rc = nvidia_projection_submit()))
-        rc = copy_to_user((void *)dst, job->group.results, results * n * 4) ? -EFAULT : (int)results;
+    else if (!(rc = nvidia_projection_submit())) {
+        rc = !job->group.readback ? -EIO :
+             copy_to_user((void *)dst, job->group.readback, results * n * 4) ? -EFAULT : (int)results;
+    }
 done:
     nvidia_projection_release();
     return sc_ret(rc);
