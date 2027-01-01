@@ -25,6 +25,7 @@ HARNESS = r"""
 #include "pmm.h"
 #include "printk.h"
 #include "virtio.h"
+void tlb_poll_incoming(void) { assert(0 && "unexpected lock contention"); }
 
 #define NEGOTIATED (VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK)
 #define NEEDS_RESET 0x40u

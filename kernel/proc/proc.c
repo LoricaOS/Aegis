@@ -58,17 +58,24 @@ _Static_assert(sizeof(aegis_process_t) <= 2 * 4096,
 #endif
 
 
-/* The caller owns the address space and its teardown on partial failure. */
+/* Keep the full stack reserved by VMA_STACK. The initial image is written
+ * through the page tables before that address space can take faults. Map
+ * enough pages for it and a small working set, then fault in the rest as
+ * zeroed private pages. The caller tears down partial mappings on OOM. */
 int
-proc_map_user_stack(uint64_t pml4_phys)
+proc_map_user_stack(uint64_t pml4_phys, uint64_t initial_bytes)
 {
-    for (uint64_t pn = 0; pn < AEGIS_USER_STACK_PAGES; pn++) {
+    if (initial_bytes > AEGIS_USER_STACK_TOP - AEGIS_USER_STACK_BASE)
+        return -E2BIG;
+    uint64_t pages = (initial_bytes + AEGIS_PAGE_SIZE - 1) / AEGIS_PAGE_SIZE;
+    if (pages < 4) pages = 4;
+    for (uint64_t pn = AEGIS_USER_STACK_PAGES - pages; pn < AEGIS_USER_STACK_PAGES; pn++) {
         uint64_t phys = pmm_alloc_page();
         if (!phys)
             return -ENOMEM;
         vmm_zero_page(phys);
         vmm_map_user_page(pml4_phys, AEGIS_USER_STACK_BASE + pn * AEGIS_PAGE_SIZE,
-                          phys, VMM_FLAG_PRESENT | VMM_FLAG_USER | VMM_FLAG_WRITABLE);
+                          phys, VMM_FLAG_PRESENT | VMM_FLAG_USER | VMM_FLAG_WRITABLE | VMM_FLAG_NX);
     }
     return 0;
 }
@@ -144,9 +151,6 @@ proc_spawn(const uint8_t *elf_data, size_t elf_len)
     uint64_t entry = er.entry;
     if (er.interp[0] && elf_load_interp(proc, er.interp, 0, 0, 1, &entry) != 0)
         panic_halt("[PROC] FAIL: cannot load trusted interpreter");
-    if (proc_map_user_stack(proc->pml4_phys) != 0)
-        panic_halt("[PROC] FAIL: OOM allocating user stack");
-
     /* PID 1 has one login-style argument and an empty environment. */
     const char login_name[] = "-init";
     uint8_t random[16];
@@ -160,6 +164,8 @@ proc_spawn(const uint8_t *elf_data, size_t elf_len)
     uint64_t aux_bytes = auxv.nwords * sizeof(uint64_t);
     /* Align argc, just as for execve and spawn. */
     uint64_t user_sp = (random_va - sizeof(args) - aux_bytes) & ~15ULL;
+    if (proc_map_user_stack(proc->pml4_phys, AEGIS_USER_STACK_TOP - user_sp) != 0)
+        panic_halt("[PROC] FAIL: OOM allocating user stack");
     if (vmm_write_user_bytes(proc->pml4_phys, str_va, login_name, sizeof(login_name)) ||
         vmm_write_user_bytes(proc->pml4_phys, random_va, random, sizeof(random)) ||
         vmm_write_user_bytes(proc->pml4_phys, user_sp, args, sizeof(args)) ||

@@ -125,10 +125,9 @@ _fb_scroll(void)
                           total * sizeof(uint32_t));
         __builtin_memset(s_shadow + (s_rows - 1u) * row_pixels, 0,
                          row_pixels * sizeof(uint32_t));
-        /* Cast away volatile: we want REP MOVSQ batched WC writes, not
-         * per-element volatile stores which prevent write-combining. */
-        __builtin_memmove((uint32_t *)s_fb_va, s_shadow,
-                          s_rows * row_pixels * sizeof(uint32_t));
+        /* The shadow and scanout are disjoint. Stream whole words. */
+        __builtin_memcpy((uint32_t *)s_fb_va, s_shadow,
+                         s_rows * row_pixels * sizeof(uint32_t));
     } else {
         /* Slow fallback (no shadow): scalar loop over WC reads */
         uint64_t i;
@@ -188,7 +187,7 @@ fb_init(int sunrise)
         uint64_t fb_bytes = (uint64_t)info.pitch * (uint64_t)info.height;
         fb_pages = (uint32_t)((fb_bytes + 0xFFFu) / 0x1000u);
     }
-    region = (uint8_t *)kva_map_mmio(info.addr, fb_pages);
+    region = (uint8_t *)kva_map_framebuffer(info.addr, fb_pages);
     if (!region) {
         serial_write_string("[FB] WARN: kva alloc failed\n");
         return;
@@ -452,6 +451,9 @@ fb_putchar(char c)
 {
     irqflags_t flags = spin_lock_irqsave(&s_text_lock);
     _fb_putchar_locked(c);
+    /* A release store alone does not order WC stores on x86. Drain the
+     * scanout writes before another CPU takes over the console. */
+    arch_wmb();
     spin_unlock_irqrestore(&s_text_lock, flags);
 }
 
@@ -479,6 +481,7 @@ fb_sunrise(int risen)
             __builtin_memcpy((uint32_t *)s_fb_va, s_shadow, s_fb_pixels * sizeof(uint32_t));
         __atomic_store_n(&s_twinkle, risen && s_shadow && s_fb_width >= 320 &&
                          s_fb_height >= 240, __ATOMIC_RELEASE);
+        arch_wmb();
     }
     spin_unlock_irqrestore(&s_text_lock, flags);
 }
@@ -511,6 +514,7 @@ fb_sunrise_poll(void)
             }
         }
     }
+    arch_wmb();
     spin_unlock(&s_text_lock);
 }
 
@@ -521,6 +525,7 @@ fb_lock_compositor(void)
     __atomic_store_n(&s_twinkle, 0, __ATOMIC_RELEASE);
     _fb_erase_cursor();
     s_fb_locked = 1;
+    arch_wmb();
     spin_unlock_irqrestore(&s_text_lock, flags);
 }
 
@@ -541,6 +546,7 @@ fb_heartbeat(void)
     for (y = 0; y < 4 && y < s_fb_height; y++)
         for (x = 0; x < 4 && x < s_fb_width; x++)
             s_fb_va[y * s_pitch_px + x] = color;
+    arch_wmb();
 out:
     spin_unlock_irqrestore(&s_text_lock, flags);
 }

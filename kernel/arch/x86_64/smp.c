@@ -131,11 +131,8 @@ smp_start_aps(void)
     /* Use RDTSC-based busy-wait delays for INIT-SIPI-SIPI timing.
      * Do NOT enable interrupts here — ISR SWAPGS + iretq path crashes
      * before the scheduler is running (no valid task frame on the boot
-     * stack). LAPIC timer calibration needs no interrupts either (it
-     * polls PIT channel 2 via port 0x61): each AP calibrates in ap_entry
-     * below, and the BSP calibrates in kernel_main just before
-     * sched_start — after this function returns, so the shared PIT
-     * channel 2 is never contended. */
+     * stack). The BSP has already calibrated the TSC and LAPIC timer.
+     * Each AP programs its own timer with the shared period in ap_entry. */
 
     /* 3. Bring up each AP serially.  Keep the complete INIT-SIPI-SIPI sequence
      * together: batching INIT across every core was VM-friendly but unreliable
@@ -233,6 +230,10 @@ smp_start_aps(void)
 void
 ap_entry(void)
 {
+    /* IA32_PAT is per CPU. The shared scanout PTEs must mean WC even
+     * when the renderer migrates from the boot CPU to an AP. */
+    arch_pat_init();
+
     /* Determine which CPU we are by LAPIC ID */
     uint8_t my_lapic = lapic_id();
     uint32_t my_idx = 0;

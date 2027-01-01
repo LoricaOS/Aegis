@@ -5,7 +5,7 @@ from c_source import ROOT, kernel_function, run_host_c
 
 memory = "kernel/syscall/sys_memory.c"
 src = (ROOT / memory).read_text()
-limits = re.findall(r"^#define MM_(?:FAULT|STREAM)_CLUSTER .+$", src, re.M)
+limits = re.findall(r"^#define MM_(?:FAULT|STREAM|ANON)_CLUSTER .+$", src, re.M)
 limits += re.findall(r"^#define EXT2_READ_RUN_BYTES .+$", (ROOT / "kernel/fs/ext2_internal.h").read_text(), re.M)
 buffers = re.findall(r"^static uint8_t [*]?s_filebuf.*;$", src, re.M)
 program = "\n".join(limits) + r"""
@@ -15,7 +15,7 @@ program = "\n".join(limits) + r"""
 #include <string.h>
 enum {
     PAGE = 4096, NP = 96, BASE = 0x100000, AEGIS_MAX_CPUS = 3,
-    PROT_READ = 1, PROT_WRITE = 2, PROT_EXEC = 4, VMA_FILE = 2, VMA_MMAP = 1,
+    PROT_READ = 1, PROT_WRITE = 2, PROT_EXEC = 4, VMA_FILE = 2, VMA_MMAP = 1, VMA_STACK = 4,
     VMM_FLAG_PRESENT = 1, VMM_FLAG_WRITABLE = 2, VMM_FLAG_USER = 4, VMM_FLAG_NX = 8,
     EXT2_EGEN = -42
 };
@@ -29,7 +29,7 @@ static vma_entry_t v;
 static struct cpu { unsigned cpu_id; } cpu;
 static struct cpu *percpu_self(void) {return &cpu;}
 static uint8_t pages[NP+1][PAGE], bounce[AEGIS_MAX_CPUS][32*PAGE];
-static unsigned mapped[NP], allocations, max_pages, reads, zeroes, frees, last_len;
+static unsigned mapped[NP], allocations, max_pages, reads, zeroes, frees, last_len, available;
 static int truncate_read, stale;
 
 static int vma_find_copy(aegis_process_t *p, uint64_t va, vma_entry_t *out) {
@@ -48,6 +48,7 @@ static void *kva_alloc_pages(unsigned n) {
     assert(n == 16 || n == 32);
     return cpu.cpu_id == 2 || (cpu.cpu_id == 1 && n > 16) ? NULL : bounce[cpu.cpu_id];
 }
+static uint64_t pmm_free_pages(void) { return available; }
 static uint64_t pmm_alloc_page(void) {
     if (allocations == max_pages) return 0;
     memset(pages[++allocations], 0xdd, PAGE);
@@ -61,7 +62,7 @@ static void vmm_write_phys_bytes(unsigned f, unsigned off, const void *src, unsi
 }
 static int vmm_try_map_user_page(uint64_t table, uint64_t va, unsigned frame, uint64_t mf) {
     unsigned i = page(table, va);
-    assert(mf == (unsigned)(13 | (v.prot & PROT_WRITE)));
+    assert(mf == (unsigned)(5 | (v.prot & PROT_WRITE) | ((v.prot & PROT_EXEC) ? 0 : 8)));
     if (mapped[i]) return 1;
     mapped[i] = frame;
     return 0;
@@ -86,6 +87,7 @@ static void reset(void) {
     memset(mapped, 0, sizeof mapped);
     allocations = reads = zeroes = frees = last_len = stale = cpu.cpu_id = 0;
     max_pages = NP;
+    available = 65536;
     v = (vma_entry_t){PROT_READ, VMA_FILE, 7, 13, BASE, NP*PAGE, 3*PAGE, (NP+3)*PAGE};
     truncate_read = -1;
 }
@@ -118,6 +120,44 @@ int main(void) {
     reset();
     v.type = VMA_MMAP;
     assert(!fault(1) && !reads && zeroes == 1); check(1,0);
+    assert(!fault(0) && !fault(2) && !mapped[3]);  /* read-only */
+    reset();
+    v.type = VMA_MMAP;
+    v.prot |= PROT_WRITE;
+    assert(!fault(0) && !fault(1) && !fault(2) && allocations == 10);
+    assert(!fault(10) && allocations == 18 && !mapped[18]);
+    for (unsigned i = 0; i < 18; ++i) check(i,0);
+    assert(!reads && zeroes == 18);
+    assert(!fault(26) && !mapped[27]);            /* sparse */
+    assert(!fault(92) && !fault(88) && !fault(89) && !fault(90));
+    assert(mapped[91] && !mapped[93]);           /* stop at a mapped page */
+    assert(!fault(80) && !fault(81));
+    v.len = 84*PAGE;
+    assert(!fault(82) && mapped[83] && !mapped[84]); /* mapping end */
+    reset();
+    v.type = VMA_MMAP;
+    v.prot |= PROT_WRITE;
+    available = 32;
+    assert(!fault(0) && !fault(1) && !fault(2) && !mapped[3]);
+    available = 65536;
+    max_pages = allocations + 4;
+    assert(!fault(8) && !fault(9) && !fault(10) && mapped[11] && !mapped[12]);
+    assert(fault(12) < 0 && !reads);
+    reset();
+    v.type = VMA_MMAP;
+    v.prot = PROT_WRITE | PROT_EXEC;
+    assert(!fault(0) && !fault(1) && !fault(2) && !mapped[3]);
+    reset();
+    v.type = VMA_MMAP;
+    v.prot = 0;
+    assert(fault(0) < 0 && !allocations);
+    reset();
+    v.type = VMA_STACK;
+    v.prot |= PROT_WRITE;
+    max_pages = 1;
+    assert(!fault(47) && !reads && zeroes == 1 && !mapped[46] && !mapped[48]);
+    check(47,0);
+    assert(fault(46) < 0 && !mapped[46] && !reads && zeroes == 1);
     reset();
     v.prot |= PROT_WRITE;
     assert(!fault(0) && !fault(16) && last_len == 16*PAGE);

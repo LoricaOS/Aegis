@@ -77,6 +77,7 @@ inw(uint16_t port)
  * bytes read (>=0) or -1 if absent / fw_cfg not present. */
 void fw_cfg_init(void);
 int  fw_cfg_read_file(const char *name, void *buf, uint32_t maxlen);
+int  fw_cfg_single_pci_root(void);
 
 /* -------------------------------------------------------------------------
  * Physical memory interface (Phase 2+)
@@ -337,9 +338,12 @@ void arch_sse_init(void);
 /* Apply the shared user register format before entering the scheduler. */
 void arch_xstate_activate(void);
 
-/* One AES-256 block using the existing encryption round keys. Only on
+/* One AES-256 block using the schedule for the requested direction. Only on
  * CPUs with has_aesni, with interrupts masked and resident kernel buffers. */
 void x86_aes256_block(uint8_t *data, const uint8_t *round_keys, int encrypt);
+
+/* One SHA-256 compression on boot CPU with has_shani and interrupts masked. */
+void x86_sha256_block(uint32_t state[8], const uint8_t data[64], const uint32_t k[64]);
 
 /* Set to 1 by arch_smap_init() after successfully enabling CR4.SMAP.
  * Checked by arch_stac/arch_clac to avoid #UD on CPUs without SMAP. */

@@ -263,6 +263,9 @@ kernel_main(uint32_t mb_magic, void *mb_info)
            (unsigned long)boot_stack_used());
     pic_init();             /* remap 8259A — [PIC] OK                        */
     pit_init();             /* 100 Hz timer — [PIT] OK                       */
+    /* The local APIC comes from the BSP's APIC_BASE MSR. Its masked
+     * countdown can run during input, CPU, ACPI and PCI setup. */
+    lapic_init();
     poll_sources_init();    /* register per-tick device pollers (silent)     */
     if (sunrise && fb_available)
         poll_source_register(fb_sunrise_poll, POLL_PRIO_CONSOLE, "sunrise");
@@ -283,27 +286,26 @@ kernel_main(uint32_t mb_magic, void *mb_info)
         uint64_t mod2_phys = 0, mod2_size = 0;
         uint64_t mod3_phys = 0, mod3_size = 0;
         arch_get_module(&mod_phys, &mod_size);
-        ramdisk_init(mod_phys, mod_size);    /* ramdisk0 = rootfs */
-        /* A supplied live image must survive the copy. If it failed, stop
-         * before starting persistent hardware or probing an installed OS. */
-        if (mod_size && !blkdev_get("ramdisk0"))
+        int packed = ramdisk_try_packed(0, mod_phys, mod_size);
+        if (!packed)
+            ramdisk_init(mod_phys, mod_size);
+        /* Never fall through to an installed system on a failed live boot. */
+        if (packed < 0 || (mod_size && !blkdev_get("ramdisk0")))
             panic_halt("[BOOT] could not load supplied root filesystem");
         arch_get_module2(&mod2_phys, &mod2_size);
-        ramdisk_init2(mod2_phys, mod2_size); /* ramdisk1 = ESP image */
+        int packed2 = ramdisk_try_packed(1, mod2_phys, mod2_size);
+        if (packed2 < 0)
+            panic_halt("[BOOT] could not load second packed disk");
+        if (!packed2)
+            ramdisk_init2(mod2_phys, mod2_size);
         arch_get_module3(&mod3_phys, &mod3_size);
         ramdisk_init_fw(mod3_phys, mod3_size); /* module2 = iwlwifi firmware blob */
 
-        /* ramdisk_init/ramdisk_init2 COPY the module bytes into fresh KVA
-         * pages (the originals may overlap future VMM page-table frames),
-         * so the module physical ranges reserved by pmm_init are dead the
-         * moment the copies complete. Release them — ~91 MB on a live
-         * boot. The x86_reserved[] module entries in arch_mm.c are a
-         * pmm_init-time input only and are never consulted again, so the
-         * stale array entries are harmless. Installed-system boots have
-         * no modules; this block is silent there. */
-        if (mod_size > 0 || mod2_size > 0 || mod3_size > 0) {
-            pmm_unreserve_region(mod_phys, mod_size);
-            pmm_unreserve_region(mod2_phys, mod2_size);
+        /* Raw disks and firmware were copied. Packed disks still own their
+         * original frames, including blocks shared by both snapshots. */
+        if ((!packed && mod_size) || (!packed2 && mod2_size) || mod3_size) {
+            if (!packed) pmm_unreserve_region(mod_phys, mod_size);
+            if (!packed2) pmm_unreserve_region(mod2_phys, mod2_size);
             pmm_unreserve_region(mod3_phys, mod3_size);
             printk("[PMM] OK: module pages reclaimed\n");
         }
@@ -330,7 +332,6 @@ kernel_main(uint32_t mb_magic, void *mb_info)
 #ifdef CONFIG_HYPERV
     hyperv_init();          /* Hyper-V hypercall + SynIC foundation; silent off-HV */
 #endif
-    lapic_init();           /* Local APIC — [LAPIC] OK or silent skip        */
     ioapic_init();          /* I/O APIC — [IOAPIC] OK or silent skip         */
     bph("apic");
     /* Flush i8042 output buffer after PIC→IOAPIC transition.
@@ -346,15 +347,12 @@ kernel_main(uint32_t mb_magic, void *mb_info)
          (inb(0x64) & 0x01) && i8042_drain < 64;
          i8042_drain++)
         (void)inb(0x60);
-    /* Calibrate the LAPIC-timer period + TSC ONCE, on the BSP, before any AP is
-     * woken (smp_start_aps below). Each AP's lapic_timer_init then inherits this
-     * value instead of re-running the ~10ms PIT-channel-2 spin — which, because
-     * PIT ch2 is a single shared resource, serialized AP bring-up at ~10ms/core.
-     * This is a no-op-cost move for single-CPU boots and saves ~10ms×(ncpu-1). */
-    lapic_timer_calibrate();
-    bph("intr+calib");
     pcie_init();            /* enumerate PCIe devices — [PCIE] OK            */
     bph("pcie");
+    /* Finish the BSP measurement before any device needs a deadline.
+     * Every AP inherits this period. Channel 2 is never shared. */
+    lapic_timer_calibrate();
+    bph("intr+calib");
 #ifdef CONFIG_USB_DEBUG
     /* USB first in a development build. One deadline covers all ports. */
     xhci_init();
@@ -551,15 +549,9 @@ kernel_main(uint32_t mb_magic, void *mb_info)
      * sched_start so a tick is guaranteed no matter which task runs first —
      * preemption must not depend on task_idle ever being scheduled (the PIT
      * no longer calls sched_tick; LAPIC = preemption, PIT = timekeeping +
-     * polling).  Safe with IF=0 (set since boot): the PIT-channel-2
-     * calibration inside lapic_timer_init is a polling spin on port 0x61
-     * and needs no interrupts, and the armed vector 0x30 stays pending
-     * until the first task enables interrupts — which happens only after
-     * sched_start has set the s_sched_ready guard (sched_tick additionally
-     * bails while no task is current).  APs finished their own channel-2
-     * calibrations inside smp_start_aps (g_ap_online is set after
-     * lapic_timer_init in ap_entry), so the shared PIT channel 2 is free.
-     * lapic_timer_init prints nothing — boot oracle unaffected. */
+     * polling). All cores use the period measured after PCI discovery.
+     * With IF=0, vector 0x30 stays pending until the first task enables
+     * interrupts, after sched_start has set the s_sched_ready guard. */
     lapic_timer_init();
 #ifdef CONFIG_FS_EXT2
     /* Run after LAPIC timer calibration so the benchmark can use the TSC. */

@@ -21,6 +21,7 @@ static unsigned long arch_irq_save(void) { return 0; }
 static void arch_irq_restore(unsigned long f) { (void)f; }
 static void arch_wmb(void) { __atomic_thread_fence(__ATOMIC_RELEASE); }
 static void arch_pause(void);
+void tlb_poll_incoming(void) { assert(0 && "unexpected lock contention"); }
 
 #include "blkdev.c"
 #include "gpt.c"

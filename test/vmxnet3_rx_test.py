@@ -23,6 +23,7 @@ source = r'''
 #define arch_irq_restore(f) ((void)(f))
 #define arch_pause() ((void)0)
 #define arch_wmb() ((void)0)
+void tlb_poll_incoming(void) { assert(0 && "unexpected lock contention"); }
 void *kmemcpy(void *d, const void *s, size_t n) { return memcpy(d, s, n); }
 void *kmemset(void *d, int v, size_t n) { return memset(d, v, n); }
 static uint32_t link;

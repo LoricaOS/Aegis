@@ -18,6 +18,7 @@ program = r"""
 
 static mouse_event_t event;
 static int pending, failed;
+static uint8_t tty_pointer_modifiers(void) { return 0; }
 static void buf_push(const mouse_event_t *e)
 {
     assert(!pending);

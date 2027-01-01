@@ -29,6 +29,7 @@ void arch_irq_restore(unsigned long);
 void arch_disable_irq(void);
 void arch_halt(void);
 void arch_pause(void);
+static inline void arch_wmb(void) { __atomic_thread_fence(__ATOMIC_RELEASE); }
 #endif
 """
 

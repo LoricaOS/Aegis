@@ -92,6 +92,8 @@ lapic_configure(void)
  * Public API
  * -------------------------------------------------------------------------- */
 
+static uint64_t sample_start;
+
 /*
  * lapic_init — BSP initialization.
  *
@@ -125,6 +127,19 @@ lapic_init(void)
 
     s_active = 1;
 
+    /* PIT channel 0 remains the scheduler reference. Run channel 2 and a
+     * masked LAPIC countdown in parallel with the rest of BSP discovery.
+     * Hyper-V Gen 2 has no PIT and uses its partition counter below. */
+    if (!hyperv_present()) {
+        lapic_write(LAPIC_TIMER_DCR, 0x03);
+        lapic_write(LAPIC_TIMER_LVT, 0x00010030);
+        outb(0x61, (inb(0x61) & 0xFD) | 0x01);
+        outb(0x43, 0xB0);              /* channel 2, mode 0, binary */
+        outb(0x42, 0xFF);
+        outb(0x42, 0xFF);              /* 65535 ticks, about 55 ms */
+        sample_start = arch_get_cycles();
+        lapic_write(LAPIC_TIMER_ICR, 0xFFFFFFFF);
+    }
     printk("[LAPIC] OK: id=%u base=0x%lx\n",
            (unsigned)lapic_id(), phys);
 }
@@ -270,22 +285,13 @@ lapic_active(void)
  * LAPIC Timer — calibrated via PIT channel 2, configured for periodic mode.
  *
  * Vector 0x30 (avoids conflict with PIT on 0x20).
- * Calibration: start a PIT channel 2 one-shot for ~10ms, count down the
- * LAPIC timer from 0xFFFFFFFF, then compute ticks-per-10ms. Configure
- * periodic mode at that rate (~100Hz).
- *
- * Must be called on EACH CPU (BSP and every AP) after lapic_init/lapic_init_ap.
- * BSP: kernel_main, immediately before sched_start (IF=0 — the calibration
- * spin polls port 0x61 and needs no interrupts; vector 0x30 stays pending
- * until the first task enables interrupts).  APs: ap_entry, before setting
- * g_ap_online — which serializes the shared-PIT-channel-2 calibration
- * against the BSP's later call.  This timer is the ONLY sched_tick source
+ * The BSP samples a masked countdown during device discovery. Each CPU
+ * arms its own periodic timer at the measured rate (~100 Hz). APs do it
+ * before setting g_ap_online and the BSP just before sched_start.
+ * This timer is the ONLY sched_tick source
  * per CPU: the PIT (vector 0x20, BSP) does timekeeping + polling only.
  * -------------------------------------------------------------------------- */
 
-/*
- * lapic_timer_init — calibrate and start the LAPIC timer in periodic mode.
- */
 /* BSP-measured LAPIC-timer period (ticks per ~10ms scheduler tick) + TSC. The
  * LAPIC timer and TSC run at the same frequency on every core, so this is
  * measured ONCE (on the BSP, before the APs are woken) and every other core
@@ -296,14 +302,52 @@ lapic_active(void)
 static uint32_t s_lapic_timer_ticks;
 static int      s_lapic_timer_calibrated;
 
-/* lapic_timer_calibrate — measure the LAPIC-timer period + TSC frequency over a
- * ~10ms window, ONCE. Idempotent: the first caller (the BSP, early in
- * kernel_main) does the spin; every later call returns immediately. Does not
- * program this core's timer — that is per-core work done by lapic_timer_init. */
+/* Latch the 8254 count before reading its halves. OUT stays high after
+ * terminal count in mode 0. Reject an expired sample even if the counter
+ * wrapped back to a plausible value. On slow boots (or a missing latch)
+ * fall back to the standalone one-shot below. */
+static int
+lapic_finish_sample(void)
+{
+    if (!sample_start) return 0;
+    for (unsigned tries = 0; tries < 100000; tries++) {
+        outb(0x43, 0x80);              /* latch counter 2 */
+        uint64_t cycles = arch_get_cycles() - sample_start;
+        uint32_t ticks = UINT32_MAX - lapic_read(LAPIC_TIMER_CCR);
+        uint32_t count = inb(0x42);
+        count |= (uint32_t)inb(0x42) << 8;
+        if ((inb(0x61) & 0x21) != 1 || !count || ticks == UINT32_MAX)
+            return 0;
+        uint32_t pit = 65535u - count;
+        if (pit < 11932u) {
+            arch_pause();             /* always measure at least 10 ms */
+            continue;
+        }
+        /* Convert the shared interval into ticks per 10 ms. Limit the
+         * input before scaling and retain the clock's 0.1–100 GHz gate. */
+        if (cycles > 10000000000ULL) return 0;
+        uint64_t divisor = pit * 100u;
+        uint64_t tsc = (cycles * 1193182u + divisor / 2) / divisor;
+        uint64_t apic = (ticks * 1193182ULL + divisor / 2) / divisor;
+        if (tsc < 1000000 || tsc > 1000000000 || !apic || apic > UINT32_MAX)
+            return 0;
+        arch_tsc_calibrate(tsc);
+        s_lapic_timer_ticks = (uint32_t)apic;
+        s_lapic_timer_calibrated = 1;
+        return 1;
+    }
+    return 0;
+}
+
+/* Finish the BSP sample or measure a fresh 10 ms window. Later callers
+ * reuse the period. Only lapic_timer_init enables preemption. */
 void
 lapic_timer_calibrate(void)
 {
     if (!s_active || s_lapic_timer_calibrated)
+        return;
+
+    if (lapic_finish_sample())
         return;
 
     lapic_write(LAPIC_TIMER_DCR, 0x03);        /* divide by 16 */

@@ -32,6 +32,7 @@ static void spin_unlock_irqrestore(int *lock, int flags) {
 }
 static uint64_t pt[64], frames[64];
 static int fail_frame, fail_map, unflushed;
+static uint64_t cache_flags;
 static unsigned index_of(uint64_t va) {
     assert(!(va % 4096) && va >= ARCH_KVA_BASE && va < ARCH_KVA_BASE + sizeof(pt)/8*4096);
     return (va - ARCH_KVA_BASE) / 4096;
@@ -48,7 +49,7 @@ static void pmm_free_page(uint64_t frame) {
 }
 static int vmm_try_map_page(uint64_t va, uint64_t frame, uint64_t flags) {
     unsigned i = index_of(va);
-    assert(!unflushed && !pt[i] && flags == VMM_FLAG_WRITABLE);
+    assert(!unflushed && !pt[i] && flags == (VMM_FLAG_WRITABLE | cache_flags));
     if (fail_map && !--fail_map) return -1;
     pt[i] = frame; return 0;
 }
@@ -70,6 +71,19 @@ static void empty(unsigned pages) {
 int main(void) {
     kva_init();
     assert(!kva_alloc_stack(0) && !kva_alloc_stack(UINT64_MAX));
+    for (unsigned kind = 0; kind < 3; ++kind) {
+        void *(*map)(uint64_t, uint32_t) = kind == 0 ? kva_map_phys_pages :
+            kind == 1 ? kva_map_framebuffer : kva_map_mmio;
+        cache_flags = kind == 0 ? 0 : kind == 1 ? VMM_FLAG_WC :
+            VMM_FLAG_WC | VMM_FLAG_UCMINUS;
+        assert(!map(4096, 0));
+        fail_map = 3; assert(!map(4096, 5)); empty(5);
+        void *mapping = map(4096, 5);
+        for (int j = 0; j < 5; ++j) assert(pt[j] == (uint64_t)(j+1)*4096);
+        kva_unmap_keep_frames(mapping, 5);
+        empty(5);
+    }
+    cache_flags = 0;
     for (int i = 1; i <= 4; ++i) {
         fail_frame = i; assert(!kva_alloc_stack(4)); empty(5);
         fail_map = i; assert(!kva_alloc_stack(4)); empty(5);

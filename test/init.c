@@ -293,6 +293,56 @@ static void exec_lifecycle(int mode, int fd)
 
 #include "futex.h"
 
+/* Exercise a signal at a fresh stack depth and both user and kernel
+ * accesses near the bottom of the reservation. Fork must preserve the
+ * zero-fill contract independently in both address spaces. */
+__attribute__((noinline)) static int deep_stack(void)
+{
+    volatile unsigned char frame[512 * 1024];
+    volatile unsigned char *base = (void *)AEGIS_USER_STACK_BASE;
+    g_sig_got = 0;
+    long self = sys3(SYS_getpid, 0, 0, 0);
+    if (sys3(SYS_kill, self, SIGUSR1, 0) || g_sig_got != SIGUSR1)
+        return 0;
+    for (unsigned i = 0; i < sizeof(frame); i += AEGIS_PAGE_SIZE)
+        frame[i] = 37;
+    if (sys3(SYS_getrandom, (long)base + AEGIS_PAGE_SIZE - 1, 2, 0) != 2 ||
+        base[0] || base[AEGIS_PAGE_SIZE + 1]) return 0;
+    base[0] = 11;
+    long pid = sys6(SYS_clone, SIGCHLD, 0, 0, 0, 0, 0);
+    if (pid == 0) {
+        int ok = frame[0] == 37 && base[0] == 11 && !base[8192];
+        base[0] = base[8192] = frame[0] = 91;
+        sys3(SYS_exit, ok ? 42 : 99, 0, 0);
+    }
+    int status = 0;
+    if (pid < 1 || sys3(SYS_wait4, pid, (long)&status, 0) != pid ||
+        status != (42 << 8) || base[0] != 11 || base[8192]) return 0;
+    for (unsigned i = 0; i < sizeof(frame); i += AEGIS_PAGE_SIZE)
+        if (frame[i] != 37) return 0;
+    return 1;
+}
+
+/* Both the strings and the pointer/auxiliary vectors have to be present
+ * before the child can take its first user-mode page fault. */
+static int large_exec(int spawn)
+{
+    static char arg[32769], env[24577];
+    for (unsigned i = 0; i < sizeof(arg)-1; ++i) arg[i] = 'a' + i % 23;
+    for (unsigned i = 0; i < sizeof(env)-1; ++i) env[i] = 'A' + i % 19;
+    const char *argv[] = { "/bin/exectest", "big", arg, 0 };
+    const char *envp[] = { env, 0 };
+    long pid = spawn ? sys6(SYS_spawn, (long)argv[0], (long)argv, (long)envp, 2, 0, 0)
+                     : sys6(SYS_clone, SIGCHLD, 0, 0, 0, 0, 0);
+    if (!pid && !spawn) {
+        sys3(SYS_execve, (long)argv[0], (long)argv, (long)envp);
+        sys3(SYS_exit, 99, 0, 0);
+    }
+    int status = 0;
+    return pid > 0 && sys3(SYS_wait4, pid, (long)&status, 0) == pid &&
+           status == (42 << 8);
+}
+
 /* Runs only after exec has independently issued THREAD_CREATE and VFS_READ.
  * New-stack thread bodies use globals, never the creator's local frame. */
 static void lifecycle_child(int mode, int fd)
@@ -797,6 +847,30 @@ __attribute__((used)) static void test_main(const unsigned long *stack)
         if (ok) {
             pass++; out("[KTEST] PASS getrandom ready + flags validated\n");
         } else out("[KTEST] FAIL getrandom\n");
+    }
+
+    total++;
+    {
+        enum { AF_UNIX = 1, SOCK_STREAM = 1, SOCK_NONBLOCK = 0x800,
+               SOL_SOCKET = 1, WAIT = 0x41470001 };
+        struct { unsigned short family; char path[32]; } addr = {AF_UNIX, "/ktest/missing"};
+        long fd = sys3(SYS_socket, AF_UNIX, SOCK_STREAM, 0);
+        long nb = sys3(SYS_socket, AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        unsigned ms = 30;
+        int ok = fd >= 0 && nb >= 0 &&
+                 sys3(SYS_connect, fd, (long)&addr, sizeof(addr)) == -ECONNREFUSED &&
+                 !sys6(SYS_setsockopt, fd, SOL_SOCKET, WAIT, (long)&ms, sizeof(ms), 0) &&
+                 !sys6(SYS_setsockopt, nb, SOL_SOCKET, WAIT, (long)&ms, sizeof(ms), 0) &&
+                 sys3(SYS_connect, nb, (long)&addr, sizeof(addr)) == -ECONNREFUSED &&
+                 sys3(SYS_connect, fd, (long)&addr, sizeof(addr)) == -ETIMEDOUT &&
+                 sys3(SYS_bind, fd, (long)&addr, sizeof(addr)) == -EPERM;
+        ms = 0;
+        ok &= !sys6(SYS_setsockopt, fd, SOL_SOCKET, WAIT, (long)&ms, sizeof(ms), 0) &&
+              sys3(SYS_connect, fd, (long)&addr, sizeof(addr)) == -ECONNREFUSED;
+        if (fd >= 0) sys3(SYS_close, fd, 0, 0);
+        if (nb >= 0) sys3(SYS_close, nb, 0, 0);
+        if (ok) { pass++; out("[KTEST] PASS local connect deadline + IPC_BIND gate\n"); }
+        else out("[KTEST] FAIL local connect deadline + IPC_BIND gate\n");
     }
 
     /* Unsupported compatibility surfaces must fail explicitly: a successful
@@ -1427,6 +1501,14 @@ __attribute__((used)) static void test_main(const unsigned long *stack)
         if (g_sig_got == SIGUSR1) { pass++; out("[KTEST] PASS signal+sigreturn\n"); }
         else out("[KTEST] FAIL signal\n");
     }
+
+    total++;
+    if (deep_stack()) { pass++; out("[KTEST] PASS deep stack, signals, zero fill and fork\n"); }
+    else out("[KTEST] FAIL deep stack, signals, zero fill and fork\n");
+    total++;
+    if (large_exec(0) && large_exec(1)) {
+        pass++; out("[KTEST] PASS large exec and spawn startup stacks\n");
+    } else out("[KTEST] FAIL large exec and spawn startup stacks\n");
 
     /* A terminal resize must be harmless by default, but still reach a
      * program that opts in. Use self-delivery: tty group sends skip PID 1. */

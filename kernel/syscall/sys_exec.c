@@ -90,6 +90,20 @@ copy_user_argv(uint64_t arr_uptr, char *strbuf, int strbuf_sz, char *ptrs[], int
     return n;
 }
 
+/* Count the final kernel-owned vectors, including any shebang rewrite.
+ * Include AT_RANDOM, up to 15 bytes of alignment, and the maximum auxv. */
+static int
+map_exec_stack(uint64_t pml4, const execve_argbuf_t *a, int argc, int envc)
+{
+    uint64_t size = 16 + 15 + sizeof(elf_auxv_t) +
+                    (argc + envc + 3) * sizeof(uint64_t);
+    for (int i = 0; i < argc; ++i)
+        size += __builtin_strlen(a->argv_ptrs[i]) + 1;
+    for (int i = 0; i < envc; ++i)
+        size += __builtin_strlen(a->env_ptrs[i]) + 1;
+    return proc_map_user_stack(pml4, size);
+}
+
 /* Place strings in reverse order and remember their relocated addresses.
  * The pointer arrays stay in the KVA argument buffer, off the kernel stack. */
 static int
@@ -472,7 +486,7 @@ reload_binary:
 
     /* 7-8. The old image is gone. A partial stack must never reach user mode. */
     uint64_t sp_va;
-    if (proc_map_user_stack(proc->pml4_phys) != 0 ||
+    if (map_exec_stack(proc->pml4_phys, abuf, argc, envc) != 0 ||
         vma_insert(proc, AEGIS_USER_STACK_BASE, AEGIS_USER_STACK_PAGES * AEGIS_PAGE_SIZE,
                    0x01 | 0x02, VMA_STACK) != 0 ||
         build_exec_stack(proc->pml4_phys, abuf, argc, envc, &er, secure_exec,
@@ -690,7 +704,7 @@ sys_spawn(uint64_t path_uptr, uint64_t argv_uptr,
 
     /* 7-8. Reserve the AT_SECURE value until the child's policy is final. */
     uint64_t sp_va, secure_auxv_va;
-    if (proc_map_user_stack(child->pml4_phys) != 0)
+    if (map_exec_stack(child->pml4_phys, abuf, argc, envc) != 0)
         goto fail_child;
     int rc = build_exec_stack(child->pml4_phys, abuf, argc, envc, &er, 0,
                               &sp_va, &secure_auxv_va);

@@ -195,7 +195,7 @@ DRIVER_SRCS = \
     kernel/drivers/hv_kbd.c kernel/drivers/hv_timesync.c kernel/drivers/hv_mouse.c \
     kernel/drivers/hv_ic.c kernel/drivers/hv_heartbeat.c kernel/drivers/hv_shutdown.c \
     kernel/drivers/hv_kvp.c \
-    kernel/drivers/fb.c kernel/drivers/ramdisk.c
+    kernel/drivers/fb.c kernel/drivers/ramdisk.c kernel/drivers/packed_disk.c
 
 NET_SRCS = \
     kernel/net/netdev.c kernel/net/eth.c kernel/net/ip.c kernel/net/ipv6.c \
@@ -222,6 +222,7 @@ BOOT_SRC  = kernel/arch/x86_64/boot.asm
 ARCH_ASMS = \
     kernel/arch/x86_64/isr.asm \
     kernel/arch/x86_64/aesni.asm \
+    kernel/arch/x86_64/sha256ni.asm \
     kernel/arch/x86_64/early_trap_stubs.asm \
     kernel/arch/x86_64/ctx_switch.asm \
     kernel/arch/x86_64/syscall_entry.asm \
@@ -608,7 +609,7 @@ test-cryptroot-crypto: $(BUILD)/cryptroot-crypto-test
 # shipped kernels. Use the same objects as the first kernel link.
 $(BUILD)/cryptroot-test.elf: test/cryptroot_qemu.c $(KERNEL_ELF) Makefile
 	$(CC) $(CFLAGS) -c $< -o $(BUILD)/cryptroot-test.o
-	$(LD) $(LDFLAGS) -s --wrap=arch_sse_init --wrap=x86_aes256_block \
+	$(LD) $(LDFLAGS) -s --wrap=arch_sse_init --wrap=x86_aes256_block --wrap=x86_sha256_block \
 	    -o $@ @$(OBJECT_LIST) $(BUILD)/cryptroot-test.o
 
 .PHONY: test-cryptroot-qemu

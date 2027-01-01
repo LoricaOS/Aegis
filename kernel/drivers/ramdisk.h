@@ -3,6 +3,10 @@
 
 #include <stdint.h>
 
+/* Probe an indexed boot disk. 1 retains the reserved module as immutable
+ * backing, 0 selects the raw path, -1 means a load error. */
+int ramdisk_try_packed(unsigned slot, uint64_t phys, uint64_t size);
+
 /* ramdisk_init — create a RAM-backed blkdev from a physical memory region.
  * Copies the source in bounded windows, registers as blkdev "ramdisk0".
  * Called from kernel_main after kva_init. If phys_base is 0 (no module),

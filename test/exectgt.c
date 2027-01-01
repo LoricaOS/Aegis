@@ -86,6 +86,16 @@ __attribute__((used)) static void test_main(const unsigned long *stack)
     int expected_secure = !confined || mode[0] == 'g';
     if (secure != expected_secure) finish(47);
     if (!policy_table(confined)) finish(48);
+    if (mode[0] == 'b') {
+        if (stack[0] != 3 || !stack[3] || !stack[5] || stack[6]) finish(46);
+        const char *arg = (const char *)stack[3];
+        const char *env = (const char *)stack[5];
+        for (unsigned i = 0; i < 32768; ++i)
+            if (arg[i] != (int)('a' + i % 23)) finish(46);
+        for (unsigned i = 0; i < 24576; ++i)
+            if (env[i] != (int)('A' + i % 19)) finish(46);
+        finish(arg[32768] || env[24576] ? 46 : 42);
+    }
     if (mode[0] == 'f') reexec("F");
     if (mode[0] == 'F' || mode[0] == 'r' || mode[0] == 'l' || mode[0] == 'g')
         finish(42);

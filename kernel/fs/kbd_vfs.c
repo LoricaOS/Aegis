@@ -6,7 +6,6 @@
 #include "kbd.h"
 #include "printk.h"
 #include "arch.h"
-#include "fb.h"
 #include "uaccess.h"
 #include "syscall_util.h"
 #include "../sched/waitq.h"
@@ -26,25 +25,14 @@ kbd_get_waitq_fn(void *priv)
 
 static tty_t s_console_tty;
 
-/* console_tty_write_out — backend callback: emit characters directly.
- * Bypasses printk so that printk_quiet (boot=quiet) does not suppress
- * TTY echo (username display, line editing). Writes char-by-char to
- * serial + VGA + FB for correct control character handling. */
+/* Serialize echo with console writes, including each complete TX burst.
+ * TTY echo stays visible in quiet mode and never enters the log ring. */
 static int
 console_tty_write_out(tty_t *tty, const char *buf, uint32_t len, unsigned flags)
 {
 	(void)tty;
 	(void)flags; /* Console output is synchronous and always accepts len. */
-	for (uint32_t i = 0; i < len; i++) {
-		char tmp[2];
-		tmp[0] = buf[i];
-		tmp[1] = '\0';
-		serial_write_string(tmp);
-		if (vga_available)
-			vga_write_string(tmp);
-		if (fb_available)
-			fb_putchar(buf[i]);
-	}
+	printk_emit_bytes(buf, len, PRINTK_TTY_ECHO);
 	return (int)len;
 }
 

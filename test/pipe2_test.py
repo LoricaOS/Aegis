@@ -97,7 +97,8 @@ for name in ("fd_table_pin", "fd_table_unpin", "fd_table_advance_offset", "fd_ta
     program += kernel_function("kernel/fs/fd_table.c", name)
 program += kernel_function("kernel/syscall/sys_file.c", "sys_pipe2")
 for name in ("fd_content_write_allowed", "write_chunk", "write_user_chunk", "finish_write",
-             "sys_write", "sys_writev", "sys_read", "sys_readv", "sys_pread64", "sys_close"):
+             "sys_write", "sys_writev", "read_user_chunk", "sys_read", "sys_readv",
+             "sys_pread64", "sys_close"):
     program += kernel_function("kernel/syscall/sys_io.c", name)
 
 program += r'''

@@ -117,6 +117,31 @@ printk_get_quiet(void)
 
 static const char *fmt_uint64(uint64_t val, int base, char *buf, int buflen);
 
+/* Combine character-at-a-time formatting into bounded UART writes. This
+ * buffer lives entirely under printk_lock. Even partial lines are drained
+ * before returning to the caller, including the early boot and panic paths. */
+static char serial_buf[64];
+static unsigned serial_len;
+
+static void
+flush_serial(void)
+{
+    if (serial_len) {
+        serial_buf[serial_len] = 0;
+        serial_write_string(serial_buf);
+        serial_len = 0;
+    }
+}
+
+static void
+emit_serial(char c)
+{
+    if (!c) return;  /* as with the original single-character C strings */
+    serial_buf[serial_len++] = c;
+    if (c == '\n' || serial_len == sizeof(serial_buf) - 1)
+        flush_serial();
+}
+
 /* emit_raw_char — write one byte to every sink (log ring + serial, plus
  * VGA/FB if available and not quiet).  No beginning-of-line decoration: this
  * is the low-level sink writer used both for normal output and for the
@@ -128,7 +153,7 @@ emit_raw_char(char c)
     char buf[2];
     buf[0] = c;
     buf[1] = '\0';
-    serial_write_string(buf);
+    emit_serial(c);
     if (!printk_quiet && vga_available) {
         vga_write_string(buf);
     }
@@ -323,6 +348,7 @@ printk(const char *fmt, ...)
                 } else {
                     /* fmt now points at NUL; the outer loop will exit. */
                     va_end(ap);
+                    flush_serial();
                     spin_unlock_irqrestore(&printk_lock, flags);
                     return;
                 }
@@ -341,6 +367,7 @@ printk(const char *fmt, ...)
     }
 
     va_end(ap);
+    flush_serial();
     spin_unlock_irqrestore(&printk_lock, flags);
 }
 
@@ -354,6 +381,7 @@ void
 printk_emit_bytes(const char *buf, uint32_t len, int allow_screen)
 {
     irqflags_t flags = spin_lock_irqsave(&printk_lock);
+    int screen = allow_screen == PRINTK_TTY_ECHO || (allow_screen && !printk_quiet);
     for (uint32_t i = 0; i < len; i++) {
         char c = buf[i];
         /* Deliberately NOT mirrored into the kernel log ring (klog_putc):
@@ -367,13 +395,15 @@ printk_emit_bytes(const char *buf, uint32_t len, int allow_screen)
         char b[2];
         b[0] = c;
         b[1] = '\0';
-        serial_write_string(b);
-        if (allow_screen && !printk_quiet && vga_available)
+        emit_serial(c);
+        if (screen && vga_available)
             vga_write_string(b);
-        if (allow_screen && !printk_quiet && fb_available)
+        if (screen && fb_available)
             fb_putchar(c);
-        s_at_bol = (c == '\n');
+        if (allow_screen != PRINTK_TTY_ECHO)
+            s_at_bol = (c == '\n');
     }
+    flush_serial();
     spin_unlock_irqrestore(&printk_lock, flags);
 }
 

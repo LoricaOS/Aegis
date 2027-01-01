@@ -81,7 +81,7 @@ int cryptroot_view(blkdev_t *parent, const uint8_t key[64], blkdev_t *view,
         le32(header+12)!=HEADER_SECTORS) return -1;
     cryptroot_verifier(key,check);
     int ok=ct_equal(check,header+36,32);
-    __builtin_memset(check,0,sizeof(check));
+    cryptroot_wipe(check,sizeof(check));
     if (!ok) return -1;
     state->parent=parent;
     cryptroot_xts_init(&state->xts,key);
@@ -102,15 +102,15 @@ const char *cryptroot_open(const char *devname)
     int quiet=printk_get_quiet();printk_set_quiet(0);
     for(int tries=0;tries<3;tries++){
         printk("Unlock LoricaOS root: ");uint32_t n=password_read(pw);
-        cryptroot_pbkdf2(pw,n,header+20,rounds,key);cryptroot_verifier(key,check);__builtin_memset(pw,0,sizeof(pw));
+        cryptroot_pbkdf2(pw,n,header+20,rounds,key);cryptroot_verifier(key,check);cryptroot_wipe(pw,sizeof(pw));
         if(ct_equal(check,header+36,32)){
             int rc=cryptroot_view(parent,key,&cryptdev,&priv);
-            __builtin_memset(key,0,sizeof(key));__builtin_memset(check,0,sizeof(check));
+            cryptroot_wipe(key,sizeof(key));cryptroot_wipe(check,sizeof(check));
             if(rc){printk_set_quiet(quiet);return 0;}
             if(blkdev_register(&cryptdev)<0){printk("[CRYPT] FAIL: block device table full\n");printk_set_quiet(quiet);return 0;}
             printk("[CRYPT] OK: encrypted root unlocked\n");printk_set_quiet(quiet);return cryptdev.name;
         }
-        __builtin_memset(key,0,sizeof(key));__builtin_memset(check,0,sizeof(check));printk("Incorrect passphrase\n");
+        cryptroot_wipe(key,sizeof(key));cryptroot_wipe(check,sizeof(check));printk("Incorrect passphrase\n");
     }
     printk("[CRYPT] FAIL: unlock attempts exhausted\n");printk_set_quiet(quiet);return 0;
 }

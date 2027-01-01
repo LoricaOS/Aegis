@@ -44,7 +44,11 @@ static uint8_t *
 map_module(uint64_t phys, uint64_t size, uint32_t *pages_out)
 {
     uint64_t start = phys & ~0xFFFULL;
-    uint32_t pages = (uint32_t)(((phys + size + 0xFFF) & ~0xFFFULL) - start) / 4096;
+    if (size > UINT64_MAX - phys || phys + size > UINT64_MAX - 4095)
+        return 0;
+    uint64_t pages = (phys + size + 4095 - start) / 4096;
+    if (!pages || pages > UINT32_MAX)
+        return 0;
     uint8_t *va = (uint8_t *)kva_map_phys_pages(start, pages);
     if (!va)
         return 0;
@@ -189,8 +193,8 @@ ramdisk_init_fw(uint64_t phys_base, uint64_t size)
     uint32_t num_pages = (uint32_t)((size + 4095) / 4096);
     s_fw_base = (uint8_t *)kva_alloc_pages(num_pages);
     if (s_fw_base) {
-        for (uint64_t i = 0; i < size; i++)
-            s_fw_base[i] = src[i];
+        arch_dcache_civac_range(src, size);
+        __builtin_memcpy(s_fw_base, src, size);
         s_fw_size = size;
         printk("[RAMDISK] OK: firmware module copied (%u KB)\n", (unsigned)(size / 1024));
     }
@@ -254,11 +258,8 @@ ramdisk_init2(uint64_t phys_base, uint64_t size)
         return;
     }
     s_size2 = size;
-    {
-        uint64_t i;
-        for (i = 0; i < size; i++)
-            s_base2[i] = src[i];
-    }
+    arch_dcache_civac_range(src, size);
+    __builtin_memcpy(s_base2, src, size);
     unmap_module((uint8_t *)src, src_pages);
     s_ramdisk2.name[0] = 'r'; s_ramdisk2.name[1] = 'a';
     s_ramdisk2.name[2] = 'm'; s_ramdisk2.name[3] = 'd';

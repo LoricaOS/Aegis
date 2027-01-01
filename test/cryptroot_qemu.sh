@@ -12,8 +12,11 @@ check_cpu() {
         tail -20 "$test_log"
         exit 1
     fi
-    echo "cryptroot: $cpu $expected PASS"
+    echo "cryptroot: $cpu $(grep -F '[XTS] PASS' "$test_log")"
 }
-check_cpu qemu64,-aes 'aes=0 avx=0 calls=0'
-check_cpu qemu64,+aes 'aes=1 avx=0 calls=132'
+check_cpu qemu64,-aes 'aes=0 avx=0 calls=0 sha=0'
+check_cpu qemu64,+aes 'aes=1 avx=0 calls=132 sha=0'
+check_cpu max,-sha-ni 'aes=1 avx=1 calls=132 sha=0'
+check_cpu max,-avx 'aes=1 avx=0 calls=132'
+check_cpu max,-ssse3 'aes=1 avx=1 calls=132 sha=0'
 check_cpu max 'aes=1 avx=1 calls=132'

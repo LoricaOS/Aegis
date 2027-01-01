@@ -100,6 +100,13 @@ static void signal_send_pgrp(uint32_t p, int sig) { (void)p; (void)sig; signals+
 UNIX = COMMON + header("kernel/limits.h") + header("kernel/net/unix_socket.h") + r'''
 static unix_sock_t s_unix[UNIX_SOCK_MAX];
 static spinlock_t unix_lock;
+static waitq_t listen_waiters;
+typedef enum { BLOCK_OK = 0, BLOCK_ETIMEDOUT = -110 } block_result_t;
+static uint64_t arch_get_ticks(void) { return 10; }
+#define wait_event_timeout(q, cond, deadline, result) do { \
+    assert(!held && (q) == &listen_waiters && (deadline) == 15); \
+    (result) = (cond) ? BLOCK_OK : BLOCK_ETIMEDOUT; \
+} while (0)
 const vfs_ops_t g_unix_sock_ops = {0};
 static int pages, closes;
 static void (*alloc_hook)(void);
@@ -117,7 +124,7 @@ static const vfs_ops_t other_ops = { .close=close_other };
 '''
 for name in ("unix_sock_get", "unix_sock_alloc", "unix_close_staged", "unix_put_locked",
              "unix_sock_free", "unix_reaches_locked", "unix_stage_locked", "unix_sock_stage_fds",
-             "unix_sock_pair", "unix_sock_listen", "unix_sock_connect", "unix_sock_peercred"):
+             "unix_sock_pair", "unix_sock_listen", "listener_ready", "unix_sock_connect", "unix_sock_peercred"):
     UNIX += function("kernel/net/unix_socket.c", name)
 UNIX += r'''
 static unix_passed_fd_t fd_for(unsigned id) {
@@ -170,11 +177,18 @@ int main(void) {
     assert(s_unix[a].in_use && s_unix[a].state==UNIX_CLOSED && s_unix[a].ring[0]==42);
     unix_sock_free(b); assert(live()==0 && pages==0);
 
+    listener_id=UNIX_NONE;
+    a=unix_sock_alloc(); s_unix[a].connect_wait_ticks=5;
+    assert(unix_sock_connect(a,"service")==BLOCK_ETIMEDOUT);
+    unix_sock_free(a); assert(!held && live()==0 && pages==0);
+
     for(int round=0;round<UNIX_SOCK_MAX;round++) {
         listener_id=unix_sock_alloc(); s_unix[listener_id].state=UNIX_BOUND;
         assert(unix_sock_listen(listener_id)==0);
         process.pid=40; process.uid=50; process.gid=60;
-        a=unix_sock_alloc(); assert(unix_sock_connect(a,"service")==0);
+        a=unix_sock_alloc();
+        if (round==0) s_unix[a].connect_wait_ticks=5;
+        assert(unix_sock_connect(a,"service")==0);
         uint32_t pid,uid,gid;
         assert(unix_sock_peercred(a,&pid,&uid,&gid)==0);
         if(round==0) assert(pid==10 && uid==20 && gid==30);

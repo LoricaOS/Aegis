@@ -1599,7 +1599,21 @@ sys_setsockopt(uint64_t fd, uint64_t level, uint64_t optname,
                uint64_t optval, uint64_t optlen)
 {
     SCOPED_FD_PIN(pin);
-    if (get_proc_unix_sock(fd, &pin) != UNIX_NONE) return SYS_ERR(ENOPROTOOPT);
+    uint32_t uid = get_proc_unix_sock(fd, &pin);
+    if (uid != UNIX_NONE) {
+        if (level != SOL_SOCKET || optname != SO_AEGIS_CONNECT_WAIT)
+            return SYS_ERR(ENOPROTOOPT);
+        uint32_t ms;
+        if (optlen != sizeof(ms)) return SYS_ERR(EINVAL);
+        if (!user_ptr_readable(optval, sizeof(ms)) ||
+            copy_from_user(&ms, (const void *)(uintptr_t)optval, sizeof(ms)) != 0)
+            return SYS_ERR(EFAULT);
+        if (ms > 60000) return SYS_ERR(EINVAL);
+        unix_sock_t *us = unix_sock_get(uid);
+        if (!us) return SYS_ERR(EBADF);
+        __atomic_store_n(&us->connect_wait_ticks, (ms + 9) / 10, __ATOMIC_RELAXED);
+        return 0;
+    }
     sock_t *s; uint32_t sid;
     uint64_t err = get_sock_from_pin(&pin, &s, &sid);
     if (err) return err;

@@ -49,6 +49,9 @@ void *kva_map_phys_pages(uint64_t phys_base, uint32_t num_pages);
  * exhaustion. */
 void *kva_map_mmio(uint64_t phys_base, uint32_t num_pages);
 
+/* Linear pixel memory only. Combine sequential stores, as in sys_fb_map. */
+void *kva_map_framebuffer(uint64_t phys_base, uint32_t num_pages);
+
 /* kva_page_phys — return the physical address of the page mapped at va.
  * va must be a VA previously returned by kva_alloc_pages (or offset within
  * such a range). Panics if any page-table level is absent. */

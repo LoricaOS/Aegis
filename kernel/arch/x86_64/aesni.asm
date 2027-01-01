@@ -1,5 +1,5 @@
 ; AES-256 block operation for the disk driver. RDI points at the 16-byte
-; block, RSI at the existing 15 round keys, EDX is nonzero for encryption.
+; block, RSI at the 15 round keys for this direction, EDX nonzero to encrypt.
 ; Neither pointer requires alignment. The caller has masked interrupts.
 ;
 ; Use only legacy (non-VEX) instructions to preserve the upper YMM halves.
@@ -31,12 +31,10 @@ x86_aes256_block:
 .decrypt:
     movdqu  xmm1, [rsi + 224]
     pxor    xmm0, xmm1
-    ; AESDEC takes inverse-mixed intermediate keys. Keep the encryption
-    ; schedule immutable so parallel readers and writers can share it.
+    ; Intermediate keys were inverse-mixed when the volume was opened.
 %assign i 13
 %rep 13
     movdqu  xmm1, [rsi + 16*i]
-    aesimc  xmm1, xmm1
     aesdec  xmm0, xmm1
 %assign i i-1
 %endrep

@@ -67,7 +67,7 @@ volatile int g_in_isr_poll;
 harness += declarations('#define XHCI_MAX_SLOTS', 'static volatile uint32_t s_poll_inflight')
 harness += declarations('#ifndef XHCI_MAX_HC', function(source, 'op_read32'))
 for device, stop in [('usb_eth_dev_t', 'extern volatile int g_in_isr_poll'),
-                     ('usb_msc_dev_t', '_Static_assert(XHCI_MSC_MAX')]:
+                     ('usb_msc_dev_t', 'static uint32_t s_storage_events')]:
     start = source.rindex('typedef struct {', 0, source.index('} ' + device + ';'))
     harness += source[start:source.index(stop, start)]
 harness += declarations('#define XHCI_PORTSC_RW1C_MASK', '\n') + '\n'

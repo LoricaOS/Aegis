@@ -55,7 +55,8 @@ with tempfile.TemporaryDirectory(prefix="aegis-pi5-") as tmp:
         if int(objects) != int(nvme):
             raise AssertionError(f"{option}: unexpected nvme.o count {objects}")
         source = subprocess.check_output(
-            [cc[0], "-E", "-P", "-DCONFIG_NVME", *flags.split(), "kernel/arch/arm64/main.c"],
+            [cc[0], "-E", "-P", "-ffreestanding", "-U__x86_64__", "-D__aarch64__",
+             "-DCONFIG_NVME", *flags.split(), "kernel/arch/arm64/main.c"],
             cwd=KERNEL.parent, text=True, timeout=20)
         main = function(source, "kernel_main_arm64")
         calls = tuple(main.count(call) for call in

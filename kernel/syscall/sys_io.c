@@ -423,6 +423,46 @@ sys_readv(uint64_t arg1, uint64_t arg2, uint64_t arg3)
     return total;
 }
 
+/* Read a bounded run from a regular root file in one operation. A
+ * private buffer is safe across scheduling and faultable copyout. Keep
+ * streams, devices and the low-memory fallback at one page. */
+static int read_user_chunk(vfs_file_t *f, uint64_t dst, uint64_t off,
+                           uint64_t count, int positioned)
+{
+    char page[4096];
+    void *data = page;
+    uint32_t n = count > sizeof(page) ? sizeof(page) : (uint32_t)count;
+    unsigned pages = 0;
+    if (count > sizeof(page) && f->ops == g_rootfs->file_ops) {
+        uint32_t bytes = count > 131072 ? 131072 : (uint32_t)count;
+        pages = (bytes + 4095) / 4096;
+        void *batch = kva_alloc_pages(pages);
+        if (batch) {
+            data = batch;
+            n = bytes;
+        }
+    }
+    /* A pipe read may block. O_NONBLOCK belongs to this task alone. */
+    if (!positioned)
+        sched_current()->read_nonblock = !!(f->flags & VFS_O_NONBLOCK);
+    int got = !positioned && f->ops->read_next
+        ? f->ops->read_next(f->priv, data, n)
+        : f->ops->read(f->priv, data, off, n);
+    if (!positioned)
+        sched_current()->read_nonblock = 0;
+    /* Revalidate after the backend returns. A sibling may have unmapped
+     * the destination while we slept. Never copy an unchecked byte count
+     * or advance the file offset on a fault. */
+    if (got > (int)n)
+        got = -EIO;
+    else if (got > 0 && (!user_ptr_valid(dst, (uint64_t)got) ||
+             copy_to_user((void *)(uintptr_t)dst, data, (uint64_t)got) != 0))
+        got = -EFAULT;
+    if (data != page)
+        kva_free_pages(data, pages);
+    return got;
+}
+
 /*
  * sys_read — syscall 0
  *
@@ -468,44 +508,9 @@ sys_read(uint64_t arg1, uint64_t arg2, uint64_t arg3)
         return SYS_ERR(EFAULT);
     }
 
-    /* Single read call — return whatever the VFS gives us.
-     * Pipe reads may block inside f->ops->read() via sched_block().
-     * After unblocking, f->ops->read() returns the byte count and we
-     * copy to user space and return normally via sysret.
-     *
-     * SYS_READ_BUF 4096: large enough for a full pipe. */
-    #define SYS_READ_BUF 4096
-    char kbuf[SYS_READ_BUF];
-    /* The whole destination is checked above and the actual copy is
-     * checked again below. Cutting at the first virtual page boundary
-     * truncates even small ELF headers in a valid unaligned buffer. */
-    uint64_t n = arg3;
-    if (n > SYS_READ_BUF) n = SYS_READ_BUF;
-    /* Keep O_NONBLOCK local to this task across preemption. */
-    sched_current()->read_nonblock = (f->flags & VFS_O_NONBLOCK) ? 1 : 0;
-    int64_t got = f->ops->read_next
-        ? (int64_t)f->ops->read_next(f->priv, kbuf, n)
-        : (int64_t)f->ops->read(f->priv, kbuf, f->offset, n);
-    sched_current()->read_nonblock = 0;
-    if (got < 0) {
-        fd_table_unpin(&pin);
-        return (uint64_t)got;
-    }
-    if (got == 0) {
-        fd_table_unpin(&pin);
-        return 0;
-    }
-    /* Re-validate the user buffer before the copy: f->ops->read above may have
-     * BLOCKED (pipe/tty/socket), and a sibling thread (CLONE_VM) could have
-     * munmap'd arg2 during that block. The copy is fault-contained, but the
-     * entry-time validation is stale after a block, so re-check the range and
-     * reject any residual below. */
-    if (!user_ptr_valid(arg2, (uint64_t)got) ||
-        copy_to_user((void *)(uintptr_t)arg2, kbuf, (uint64_t)got) != 0) {
-        fd_table_unpin(&pin);
-        return SYS_ERR(EFAULT);
-    }
-    fd_table_advance_offset(proc->fd_table, (int)arg1, &pin, (uint64_t)got);
+    int got = read_user_chunk(f, arg2, f->offset, arg3, 0);
+    if (got > 0)
+        fd_table_advance_offset(proc->fd_table, (int)arg1, &pin, (uint64_t)got);
     fd_table_unpin(&pin);
     return (uint64_t)got;
 }
@@ -546,24 +551,7 @@ sys_pread64(uint64_t fd, uint64_t buf, uint64_t count, uint64_t off)
         fd_table_unpin(&pin);
         return SYS_ERR(EFAULT);
     }
-    char kbuf[4096];
-    uint64_t n = count < sizeof(kbuf) ? count : sizeof(kbuf);
-    int64_t got = (int64_t)f->ops->read(f->priv, kbuf, off, n);
-    if (got < 0) {
-        fd_table_unpin(&pin);
-        return (uint64_t)got;
-    }
-    if (got == 0) {
-        fd_table_unpin(&pin);
-        return 0;
-    }
-    /* Re-validate after a possibly-blocking read and reject any fault-contained
-     * short copy — see sys_read. */
-    if (!user_ptr_valid(buf, (uint64_t)got) ||
-        copy_to_user((void *)(uintptr_t)buf, kbuf, (uint64_t)got) != 0) {
-        fd_table_unpin(&pin);
-        return SYS_ERR(EFAULT);
-    }
+    int got = read_user_chunk(f, buf, off, count, 1);
     fd_table_unpin(&pin);
     return (uint64_t)got;   /* pread does NOT advance f->offset */
 }

@@ -87,8 +87,8 @@ xstate_enable(uint8_t mask)
  *   CR4.OSXMMEXCPT (bit 10) — OS handles SSE numeric exceptions (#XF)
  *
  * This must be called before sched_start() hands control to user space.
- * Kernel C is built without SSE. The AES-NI leaf preserves the XMM
- * registers it borrows and is available only after this setup.
+ * Kernel C is built without SSE. The disk AES and SHA assembly leaves
+ * preserve every borrowed XMM register and require this setup.
  */
 void
 arch_sse_init(void)
@@ -112,6 +112,8 @@ arch_sse_init(void)
     percpu_t *cpu = percpu_self();
     uint32_t features = xstate_cpuid(1, 0).ecx;
     cpu->has_aesni = (features >> 25) & 1u;
+    cpu->has_shani = (features & (1u << 9)) && xstate_cpuid(0, 0).eax >= 7 &&
+                     (xstate_cpuid(7, 0).ebx & (1u << 29));
     cpu->xsave_mask = xstate_probe(features, cpu->cpu_id);
     if (!cpu->cpu_id) {
         printk("[CPU] disk AES: %s\n", cpu->has_aesni ? "AES-NI" : "software");

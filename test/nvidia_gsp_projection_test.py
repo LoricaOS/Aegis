@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the resident GPU projection path with byte-exact CAB5 and delayed grids."""
+import platform
+
 from c_source import ROOT, run_host_c
 
 HARNESS = r"""
@@ -1441,6 +1443,10 @@ flags = ["-O2", "-fsanitize=undefined", "-fno-sanitize-recover=all",
          "-DCONFIG_NVIDIA_COMPUTE_LIVE", "-DCONFIG_NVIDIA_TENSOR_TEST",
          "-DCONFIG_NVIDIA_INFERENCE", "-DCONFIG_NVIDIA_PERSISTENT",
          *(f"-I{k / d}" for d in ("drivers", "core", "arch/x86_64", "sched", "mm"))]
+# The simulated 2080 MiB VRAM alone exceeds the small code model's
+# RIP-relative range. Keep the full device size under Linux PIE builds.
+if platform.machine() == "x86_64" and platform.system() == "Linux":
+    flags.append("-mcmodel=medium")
 for profile in ([], ["-DCONFIG_NVIDIA_FP16_PREFILL"]):
     run_host_c(HARNESS, *flags, *profile, str(nv / "memory.c"), str(nv / "gsp_launch.c"))
 print("GB205 projection staging, program selection, delayed grids and error retirement passed")

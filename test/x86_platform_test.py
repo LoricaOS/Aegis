@@ -12,6 +12,80 @@ from c_source import function, run_host_c
 ROOT = Path(__file__).resolve().parents[1]
 ARCH = ROOT / "kernel/arch/x86_64"
 
+cfg = (ARCH / "fw_cfg.c").read_text()
+cfg = re.sub('^#include ".*$', '', cfg, flags=re.M)
+cfg, count = re.subn(r'__asm__ volatile \("rep insb"[^;]+;', 'stream(buf, n);', cfg)
+assert count == 1
+run_host_c(r"""
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+static unsigned char dir[4 + 256 * 64], name[130];
+static const unsigned char *cursor;
+static unsigned applied;
+static void outw(uint16_t port, uint16_t key) {
+    assert(port == 0x510);
+    if (key == 0) cursor = (const unsigned char *)"QEMU";
+    else if (key == 0x19) cursor = dir;
+    else { assert(key == 0x21); cursor = name; }
+}
+static void stream(void *buf, size_t n) {
+    assert(n <= 64);
+    memcpy(buf, cursor, n);
+    cursor += n;
+}
+static void hostname_set(const char *host, uint32_t n) {
+    assert(n == 4 && !strcmp(host, "demo"));
+    ++applied;
+}
+void printk(const char *fmt, ...) { (void)fmt; }
+""" + cfg + r"""
+static void entry(unsigned i, const char *file, unsigned len) {
+    unsigned char *e = dir + 4 + 64*i;
+    e[3] = len;
+    e[5] = 0x20 + i;
+    strcpy((char *)e + 8, file);
+}
+int main(void) {
+    assert(!fw_cfg_single_pci_root());
+    fw_cfg_init();
+    assert(!applied && !fw_cfg_single_pci_root());
+    dir[3] = 2;
+    entry(0, "etc/acpi/tables", 1);
+    entry(1, "opt/aegis.hostname", 6);
+    memcpy(name, "demo\r\n", 6);
+    fw_cfg_init();
+    assert(applied == 1 && fw_cfg_single_pci_root());
+    /* A match must never end the scan before the extra root entry. */
+    dir[3] = 3;
+    entry(2, "etc/extra-pci-roots", 8);
+    fw_cfg_init();
+    assert(applied == 2 && !fw_cfg_single_pci_root());
+    entry(2, "etc/other", 1);
+    fw_cfg_init();
+    assert(applied == 3 && fw_cfg_single_pci_root());
+    dir[4 + 3*64 - 1] = 'x';
+    fw_cfg_init();
+    assert(!fw_cfg_single_pci_root());
+    dir[4 + 3*64 - 1] = 0;
+    dir[3] = 4; /* truncated */
+    fw_cfg_init();
+    assert(!fw_cfg_single_pci_root());
+    dir[3] = 2;
+    dir[7] = 0; /* empty ACPI blob */
+    fw_cfg_init();
+    assert(!fw_cfg_single_pci_root());
+    dir[7] = 1;
+    dir[2] = 1; /* above the directory cap */
+    entry(1, "opt/aegis.hostname", sizeof(name));
+    char prefix[3];
+    assert(fw_cfg_read_file("opt/aegis.hostname", prefix, 3) == 3);
+    assert(!memcmp(prefix, "dem", 3) && cursor == name + sizeof(name));
+    assert(!fw_cfg_single_pci_root());
+}
+""")
+print("x86 fw_cfg directory, hostname and extra PCI roots: ok")
+
 
 pcie = (ARCH / "pcie.c").read_text()
 pcie = pcie.replace(function(pcie, "cfg_inl"), """
@@ -33,6 +107,9 @@ code = r'''
 #include "acpi.h"
 #include "arch_vmm.h"
 #include "printk.h"
+#define ARCH_H
+static int single_root;
+int fw_cfg_single_pci_root(void) { return single_root; }
 
 static struct __attribute__((packed)) {
     acpi_mcfg_t header;
@@ -169,6 +246,33 @@ int main(void)
     assert(pcie_read8(0xff, 31, 7, 0xfff) == 0x12);
     pcie_write32(0xff, 31, 7, 0x1000, 0);
     assert(pcie_read32(0xff, 31, 7, 0) == 0x20031003);
+    /* The full physical scan above includes nonzero roots. Check the
+     * forwarding proof separately with a multifunction root port whose
+     * subordinate range includes nested bridges and a second root port. */
+    memset(g_mcfg_bus_phys, 0, sizeof(g_mcfg_bus_phys));
+    for (unsigned b = 0; b <= 255; ++b)
+        g_mcfg_bus_phys[b] = 0x80000000u + (b << 20);
+    s_ecam_bus[0] = (void *)config[0];
+    s_device_count = 3;
+    s_devices[0] = (pcie_device_t){.class_code=6, .vendor_id=0x8086, .device_id=0x29c0};
+    s_devices[1] = (pcie_device_t){.class_code=6, .subclass=4, .dev=2, .fn=1};
+    s_devices[2] = (pcie_device_t){.class_code=6, .subclass=4, .dev=3};
+    uint32_t *port = config[0] + ((2u << 15) | (1u << 12)) / 4;
+    uint32_t *other = config[0] + (3u << 15) / 4;
+    port[3] = 0x00810000; port[6] = 0x00292000;
+    other[3] = 0x00010000; other[6] = 0x00fffe00;
+    uint8_t buses[256] = {0};
+    assert(!root_bus_ranges(buses));   /* absent or extra root */
+    single_root = 1;
+    assert(root_bus_ranges(buses));
+    for (unsigned b = 0; b < 256; ++b)
+        assert(buses[b] == ((b >= 0x20 && b <= 0x29) || b >= 0xfe));
+    other[6] = 0; assert(!root_bus_ranges(buses));
+    other[6] = 0x00feff00; assert(!root_bus_ranges(buses));
+    other[6] = 0x00fffe04; assert(!root_bus_ranges(buses));
+    s_devices[2].subclass = 0; assert(!root_bus_ranges(buses));
+    s_device_count = 1;
+    g_mcfg_bus_phys[3] = 0; assert(!root_bus_ranges(buses));
     puts("ECAM complete");
 
     g_bsp_apic_id = 7;
@@ -249,3 +353,55 @@ int main(void)
 """
 assert run_host_c(code, "-O2") == "TSC complete\n"
 print("x86 TSC calibration, tick boundaries and long-uptime conversion: ok")
+
+code = r"""
+#include <assert.h>
+#include <stdint.h>
+#define LAPIC_TIMER_CCR 0x390u
+static uint64_t sample_start, cycles, tsc;
+static uint32_t s_lapic_timer_ticks, ticks, pit;
+static int s_lapic_timer_calibrated, out, reads, pauses;
+static void outb(int port, int value)
+{
+    assert(port == 0x43 && value == 0x80 && !(reads & 1));
+}
+static uint8_t inb(int port)
+{
+    if (port == 0x61) return out;
+    assert(port == 0x42);
+    return (65535u - pit) >> ((reads++ & 1) * 8);
+}
+static uint64_t arch_get_cycles(void) { return sample_start + cycles; }
+static uint32_t lapic_read(unsigned reg)
+{ assert(reg == LAPIC_TIMER_CCR); return UINT32_MAX - ticks; }
+static void arch_tsc_calibrate(uint64_t val) { tsc = val; }
+static void arch_pause(void) { ++pauses; ++pit; }
+""" + function(lapic, "lapic_finish_sample") + r"""
+int main(void)
+{
+    assert(!lapic_finish_sample() && !reads);
+    sample_start = 42;
+    pit = 23864;
+    ticks = 1250000;
+    cycles = 94000000;
+    out = 0x21; /* expired even if the count subsequently wrapped */
+    assert(!lapic_finish_sample() && !s_lapic_timer_calibrated);
+    out = 0;    /* gate closed */
+    assert(!lapic_finish_sample());
+    out = 1;
+    ticks = UINT32_MAX;
+    assert(!lapic_finish_sample());
+    ticks = 1250000;
+    cycles = UINT64_MAX;
+    assert(!lapic_finish_sample());
+    cycles = 94000000;
+    assert(!tsc && !s_lapic_timer_calibrated);
+    assert(lapic_finish_sample() && !pauses && s_lapic_timer_calibrated);
+    assert(tsc == 46999291 && s_lapic_timer_ticks == 624991);
+    pit = 11930; ticks /= 2; cycles /= 2;
+    assert(lapic_finish_sample() && pauses == 2);
+    assert(tsc == 46999291 && s_lapic_timer_ticks == 624991);
+}
+"""
+run_host_c(code, "-O2")
+print("x86 concurrent PIT, TSC and LAPIC measurement and expiry fallback: ok")

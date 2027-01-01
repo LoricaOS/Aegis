@@ -134,7 +134,7 @@ uint32_t proc_alloc_pid(void);
 void proc_spawn_init(void);
 
 /* The fresh user stack and first context switch into a new ELF image. */
-int proc_map_user_stack(uint64_t pml4_phys);
+int proc_map_user_stack(uint64_t pml4_phys, uint64_t initial_bytes);
 void proc_build_user_frame(aegis_process_t *proc, uint8_t *kstack,
                            uint64_t entry, uint64_t user_sp);
 

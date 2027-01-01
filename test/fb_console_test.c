@@ -94,7 +94,7 @@ const pcie_device_t *pcie_find_device(uint8_t c, uint8_t s, uint8_t p)
     (void)c; (void)s; (void)p;
     return NULL;
 }
-void *kva_map_mmio(uint64_t phys, uint32_t pages)
+void *kva_map_framebuffer(uint64_t phys, uint32_t pages)
 {
     assert(!irq_disabled); /* no allocator/hardware mapping under text lock */
     assert(phys == mock_info.addr);
@@ -434,6 +434,27 @@ takeover_and_panic_cases(void)
 static void
 sunrise_cases(void)
 {
+    /* Whole-frame fingerprints from the original scalar renderer, including
+     * zeroed pitch padding and the final partial sample at odd dimensions. */
+    static const struct {
+        unsigned w, h, stride;
+        uint32_t frame[2];
+    } modes[] = {
+        {1280, 800, 1280, {0x138bc515, 0x34e2c7a1}},
+        {641, 401, 648, {0x519a2927, 0x9b9eb411}},
+        {1920, 1080, 1924, {0xd4e7ecc5, 0x9a6a6a79}},
+        {1024, 768, 1036, {0x61d964e1, 0x22b26b1a}},
+    };
+    for (unsigned m = 0; m < sizeof(modes)/sizeof(modes[0]); m++) {
+        setup_mode(modes[m].w, modes[m].h, modes[m].stride*4, 0, 1);
+        for (int f = 0; f < 2; f++) {
+            if (f) fb_sunrise(1);
+            uint32_t hash = 2166136261u;
+            for (size_t i = 0; i < hardware.bytes/4; i++)
+                hash = (hash ^ ((uint32_t *)hardware.data)[i]) * 16777619u;
+            assert(hash == modes[m].frame[f]);
+        }
+    }
     for (int no_shadow = 0; no_shadow <= 1; no_shadow++) {
         setup_mode(641,401,648*4,no_shadow,1);
         uint32_t *pixels = (uint32_t *)hardware.data;

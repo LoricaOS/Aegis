@@ -6,19 +6,38 @@
 #include "string.h"
 #include <stdint.h>
 
-void *
-kmemcpy(void *dst, const void *src, size_t n)
+/* Stage through a local word so even overlapping memmove ranges separated
+ * by a single byte never pass overlapping regions to __builtin_memcpy. */
+static inline void
+copy_word(unsigned char *d, const unsigned char *s)
 {
-    unsigned char *d = (unsigned char *)dst;
-    const unsigned char *s = (const unsigned char *)src;
+    uint64_t w;
+    __builtin_memcpy(&w, s, 8);
+    __builtin_memcpy(d, &w, 8);
+}
+
+static inline void
+copy_forward(unsigned char *d, const unsigned char *s, size_t n)
+{
+    while (n >= 32) {
+        copy_word(d, s);
+        copy_word(d + 8, s + 8);
+        copy_word(d + 16, s + 16);
+        copy_word(d + 24, s + 24);
+        d += 32; s += 32; n -= 32;
+    }
     while (n >= 8) {
-        uint64_t w;
-        __builtin_memcpy(&w, s, 8);
-        __builtin_memcpy(d, &w, 8);
+        copy_word(d, s);
         d += 8; s += 8; n -= 8;
     }
     while (n--)
         *d++ = *s++;
+}
+
+void *
+kmemcpy(void *dst, const void *src, size_t n)
+{
+    copy_forward(dst, src, n);
     return dst;
 }
 
@@ -27,6 +46,13 @@ kmemset(void *dst, int val, size_t n)
 {
     unsigned char *d = (unsigned char *)dst;
     uint64_t w = 0x0101010101010101ULL * (unsigned char)val;
+    while (n >= 32) {
+        __builtin_memcpy(d, &w, 8);
+        __builtin_memcpy(d + 8, &w, 8);
+        __builtin_memcpy(d + 16, &w, 8);
+        __builtin_memcpy(d + 24, &w, 8);
+        d += 32; n -= 32;
+    }
     while (n >= 8) {
         __builtin_memcpy(d, &w, 8);
         d += 8; n -= 8;
@@ -83,9 +109,17 @@ memmove(void *dst, const void *src, size_t n)
     const unsigned char *s = (const unsigned char *)src;
     if (d == s || n == 0)
         return dst;
-    if (d < s)                          /* forward copy is safe when dst < src */
-        for (size_t i = 0; i < n; i++) d[i] = s[i];
-    else                                /* overlap with dst > src: copy backward */
-        for (size_t i = n; i > 0; i--)  d[i-1] = s[i-1];
+    if ((uintptr_t)d - (uintptr_t)s >= n) {
+        copy_forward(d, s, n);
+    } else {
+        while (n >= 8) {
+            n -= 8;
+            copy_word(d + n, s + n);
+        }
+        while (n) {
+            --n;
+            d[n] = s[n];
+        }
+    }
     return dst;
 }

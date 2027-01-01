@@ -32,6 +32,12 @@ void printk(const char *fmt, ...);
 #define FW_CFG_MAX_FILES 256u      /* sanity cap on the directory walk */
 
 static int s_present = 0;
+static int s_single_pci_root;
+
+int fw_cfg_single_pci_root(void)
+{
+    return s_single_pci_root;
+}
 
 /* Select a key, then stream `len` bytes from the data port into buf. */
 static void
@@ -43,19 +49,23 @@ fw_cfg_select(uint16_t key)
 static void
 fw_cfg_read_bytes(void *buf, uint32_t len)
 {
-    uint8_t *p = (uint8_t *)buf;
-    uint32_t i;
-    for (i = 0; i < len; i++)
-        p[i] = inb(FW_CFG_PORT_DATA);
+    /* The selector exposes a sequential byte stream. Keep the port width
+     * at one byte but transfer a directory entry in one string I/O. */
+    size_t n = len;
+    __asm__ volatile ("rep insb" : "+D"(buf), "+c"(n)
+                      : "d"((uint16_t)FW_CFG_PORT_DATA) : "memory");
 }
 
 /* Skip `len` bytes of the current selection's data stream. */
 static void
 fw_cfg_skip(uint32_t len)
 {
-    uint32_t i;
-    for (i = 0; i < len; i++)
-        (void)inb(FW_CFG_PORT_DATA);
+    uint8_t discard[64];
+    while (len) {
+        unsigned n = len > sizeof(discard) ? sizeof(discard) : len;
+        fw_cfg_read_bytes(discard, n);
+        len -= n;
+    }
 }
 
 static uint32_t
@@ -82,8 +92,7 @@ streq(const char *a, const char *b)
 }
 
 /* fw_cfg_find — walk the file directory for `name`; on match store the file's
- * selector key and size. Returns 1 if found, 0 otherwise. Leaves the data
- * stream mid-directory (caller re-selects before reading the file). */
+ * selector key and size. Returns 1 if found, 0 otherwise. */
 static int
 fw_cfg_find(const char *name, uint16_t *out_sel, uint32_t *out_size)
 {
@@ -91,6 +100,8 @@ fw_cfg_find(const char *name, uint16_t *out_sel, uint32_t *out_size)
     fw_cfg_select(FW_CFG_FILE_DIR);
     fw_cfg_read_bytes(hdr, 4);
     uint32_t count = be32(hdr);
+    int complete = count > 0 && count <= FW_CFG_MAX_FILES;
+    int found = 0, acpi = 0, extra_roots = 0;
     if (count > FW_CFG_MAX_FILES) count = FW_CFG_MAX_FILES;
 
     uint32_t i;
@@ -98,19 +109,22 @@ fw_cfg_find(const char *name, uint16_t *out_sel, uint32_t *out_size)
         /* FWCfgFile: size(BE32) select(BE16) reserved(16) name[56] = 64 bytes */
         uint8_t ent[64];
         fw_cfg_read_bytes(ent, 64);
+        if (ent[63] || !ent[8] || !be16(&ent[4])) complete = 0;
         ent[63] = '\0';                  /* defensive: bound the name */
-        if (streq((const char *)&ent[8], name)) {
+        const char *key = (const char *)&ent[8];
+        if (streq(key, "etc/acpi/tables") && be32(ent)) acpi = 1;
+        if (streq(key, "etc/extra-pci-roots")) extra_roots = 1;
+        if (!found && streq(key, name)) {
             *out_size = be32(&ent[0]);
             *out_sel  = be16(&ent[4]);
-            /* Drain the remaining directory entries so the device is left in a
-             * clean state for the next selection (not strictly required, but
-             * tidy). */
-            uint32_t rest = count - i - 1u;
-            fw_cfg_skip(rest * 64u);
-            return 1;
+            found = 1;
         }
     }
-    return 0;
+    /* QEMU emits etc/extra-pci-roots only for a nonzero root count
+     * (hw/pci/pci.c, pci_bus_fw_cfg_gen_data). A missing, truncated or
+     * unfamiliar directory provides no topology guarantee. */
+    s_single_pci_root = complete && acpi && !extra_roots;
+    return found;
 }
 
 /* fw_cfg_read_file — public: read a named blob into buf (up to maxlen).

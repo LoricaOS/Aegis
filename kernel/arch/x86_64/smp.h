@@ -27,7 +27,8 @@ typedef struct percpu {
     uint8_t                lapic_id;          /* offset 9 */
     uint8_t                has_aesni;         /* offset 10, after SSE setup */
     uint8_t                xsave_mask;        /* offset 11, local XSAVE support */
-    uint8_t                _pad[4];           /* offset 12-15 */
+    uint8_t                has_shani;         /* offset 12, SHA + SSSE3 */
+    uint8_t                _pad[3];           /* offset 13-15 */
     struct aegis_task_t   *current_task;      /* offset 16 */
     uint64_t               kernel_stack;      /* offset 24 */
     uint64_t               user_rsp_scratch;  /* offset 32 */

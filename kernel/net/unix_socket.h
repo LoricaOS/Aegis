@@ -40,6 +40,9 @@
 #endif
 #define UNIX_BUF_PAGES   (UNIX_BUF_SIZE / 4096)
 #define UNIX_NONE        0xFFFFFFFFU
+/* SOL_SOCKET, uint32_t milliseconds. Opt in to waiting for a server to
+ * start listening. Zero (default) and nonblocking sockets never wait. */
+#define SO_AEGIS_CONNECT_WAIT 0x41470001
 
 /* Staged fd for SCM_RIGHTS passing */
 typedef struct {
@@ -89,8 +92,7 @@ typedef struct {
     uint32_t       accept_queue[8];
     uint8_t        accept_head, accept_tail;
 
-    /* Pending connections waiting for accept */
-    aegis_task_t  *connect_waiter; /* task blocked in connect() */
+    uint32_t       connect_wait_ticks;
 
     uint32_t       listen_pid, listen_uid, listen_gid;
 

@@ -35,6 +35,7 @@ SECTIONS
 
     .text   : AT(ADDR(.text)   - KERN_VMA) { *(.text .text.*) }
     .rodata : AT(ADDR(.rodata) - KERN_VMA) {
+        KEEP(*(.aegis.boot))
         *(.rodata .rodata.*)
         /* Exception table: {fault_pc, fixup_pc} pairs for fault-tolerant
          * uaccess (copy_*_user). The #PF handler (isr_dispatch) looks up a

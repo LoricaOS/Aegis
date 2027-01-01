@@ -117,7 +117,11 @@ static long sys3(long n, long a, long b, long c) { return sys6(n, a, b, c, 0, 0,
 #define SYS_fsync        82
 #define SYS_exit_group   94
 #define SYS_uname        160
+#define SYS_socket       198
 #define SYS_socketpair   199
+#define SYS_bind         200
+#define SYS_connect      203
+#define SYS_setsockopt   208
 #define SYS_recvfrom     207
 #define SYS_getrandom    278
 #define SYS_inotify_init1 26
@@ -200,7 +204,11 @@ static long sys3(long n, long a, long b, long c) { return sys6(n, a, b, c, 0, 0,
 #define SYS_ioctl        16
 #define SYS_exit_group   231
 #define SYS_uname        63
+#define SYS_socket       41
+#define SYS_connect      42
+#define SYS_bind         49
 #define SYS_socketpair   53
+#define SYS_setsockopt   54
 #define SYS_recvfrom     45
 #define SYS_getrandom    318
 #define SYS_inotify_init1 294

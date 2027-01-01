@@ -15,6 +15,7 @@
 static unsigned long arch_irq_save(void) { return 0; }
 static void arch_irq_restore(unsigned long flags) { (void)flags; }
 static void arch_pause(void) { abort(); }
+void tlb_poll_incoming(void) { abort(); } /* no contention in this fixture */
 static struct aegis_task_t *percpu_current(void);
 uint64_t __uaccess_copy(void *dst, const void *src, uint64_t len);
 

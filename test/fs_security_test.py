@@ -423,7 +423,7 @@ static uint64_t copy_to_user(void*d,const void*s,uint64_t n){if(host_fault)retur
 static uint64_t copy_from_user(void*d,const void*s,uint64_t n){if(host_fault)return n;memcpy(d,s,n);return 0;}
 static const vfs_ops_t g_pipe_read_ops;
 static void fd_table_assert_live(fd_table_t*t,const char*w){(void)w;assert(t->magic==FD_TABLE_MAGIC);}
-''' + '\n'.join(function('kernel/fs/fd_table.c', n) for n in ['fd_table_pin','fd_table_unpin','fd_table_advance_offset','fd_table_set_offset']) + '\n' + '\n'.join(function('kernel/syscall/sys_io.c', n) for n in ['fd_content_write_allowed','write_chunk','write_user_chunk','finish_write','sys_read','sys_write','sys_writev','sys_readv','sys_pread64','sys_pwrite64']) + '\n' + '\n'.join(function('kernel/syscall/sys_file.c', n) for n in ['fd_dup_lowest','sys_dup','sys_lseek']) + r'''
+''' + '\n'.join(function('kernel/fs/fd_table.c', n) for n in ['fd_table_pin','fd_table_unpin','fd_table_advance_offset','fd_table_set_offset']) + '\n' + '\n'.join(function('kernel/syscall/sys_io.c', n) for n in ['fd_content_write_allowed','write_chunk','write_user_chunk','finish_write','read_user_chunk','sys_read','sys_write','sys_writev','sys_readv','sys_pread64','sys_pwrite64']) + '\n' + '\n'.join(function('kernel/syscall/sys_file.c', n) for n in ['fd_dup_lowest','sys_dup','sys_lseek']) + r'''
 static ramfs_t fs;
 static fd_table_t table;
 static char data[8192] __attribute__((aligned(4096)));
@@ -879,6 +879,7 @@ int main(void) {
 '''
 MEMFD = r'''
 #include "kernel/fs/memfd.c"
+int fd_table_install(fd_table_t *t, const vfs_file_t *file){(void)t;(void)file;abort();}
 uint64_t pmm_alloc_page(void){void*p=calloc(1,4096);if(p)__atomic_add_fetch(&host_frames,1,__ATOMIC_SEQ_CST);return(uintptr_t)p;}
 void pmm_free_page(uint64_t p){free((void*)(uintptr_t)p);__atomic_sub_fetch(&host_frames,1,__ATOMIC_SEQ_CST);}
 int pmm_ref_page(uint64_t p){(void)p;return 0;}

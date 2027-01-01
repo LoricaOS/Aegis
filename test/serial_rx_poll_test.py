@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Run x86 COM1 and ARM PL011 receive paths against simulated FIFOs."""
+"""Run x86 COM1 and ARM PL011 paths against simulated FIFOs."""
+
+import re
 
 from c_source import ROOT, function, run_host_c
 
@@ -64,6 +66,67 @@ output = run_host_c(program)
 # Each row records idle status, status polls and actual bytes delivered.
 assert output.splitlines() == ["ff 1 0", "60 1 0", "60 5 4", "60 256 256"], output
 
+program = "\n".join(line for line in serial.splitlines() if line.startswith("#define "))
+program += r'''
+#include <assert.h>
+#include <string.h>
+static int tx_fifo, dlab, enabled;
+static unsigned char iir;
+static char stream[128];
+static unsigned length, polls, credit, batches;
+static unsigned char inb(unsigned short port) {
+    if (port == COM1_IIR) { assert(enabled); return iir; }
+    assert(port == COM1_LSR && !dlab);
+    if (++polls % 2) return 0; /* make each write wait once */
+    credit = tx_fifo ? 16 : 1;
+    return LSR_TXEMPTY;
+}
+static void outb(unsigned short port, unsigned char value) {
+    if (port == COM1_LCR) dlab = value & 0x80;
+    if (port == COM1_FCR) enabled = value & 1;
+    if (port == COM1_DATA && !dlab) {
+        assert(credit && length < sizeof(stream));
+        credit--;
+        stream[length++] = value;
+    }
+}
+static void burst_write(const char *p, unsigned long n) {
+    assert(tx_fifo && n && n <= 16 && credit == 16);
+    batches++;
+    while (n--) outb(COM1_DATA, *p++);
+}
+'''
+program += function(serial, "serial_write_char")
+tx, count = re.subn(r'__asm__ volatile \("rep outsb"[^;]+;', 'burst_write(p, n);',
+                    function(serial, "serial_write_string"))
+assert count == 1
+program += tx + function(serial, "serial_init")
+program += r'''
+static void check(unsigned char status, int fifo) {
+    iir = status;
+    enabled = length = credit = batches = polls = 0;
+    serial_init();
+    const char init[] = "[SERIAL] OK: COM1 initialized at 115200 baud\r\n";
+    assert(tx_fifo == fifo && length == sizeof(init)-1 && !memcmp(stream, init, length));
+    length = credit = batches = polls = 0;
+    serial_write_string("");
+    serial_write_string("0123456789abcde\n\n0123456789abcdef\xfe");
+    serial_write_char('\n');
+    const char expected[] = "0123456789abcde\r\n\r\n0123456789abcdef\xfe\r\n";
+    assert(length == sizeof(expected)-1 && !memcmp(stream, expected, length));
+    assert(batches == (fifo ? 3 : 0));
+    assert(polls == 2 * (fifo ? batches + 2 : length));
+}
+int main(void) {
+    check(0xc1, 1);
+    check(0xe1, 1);
+    check(0x81, 0);
+    check(0x01, 0);
+    check(0xff, 0);
+}
+'''
+run_host_c(program)
+
 uart = (ROOT / "kernel/arch/arm64/uart_pl011.c").read_text()
 procfs = (ROOT / "kernel/fs/procfs.c").read_text()
 program = "\n".join(line for line in uart.splitlines() if line.startswith("#define "))
@@ -127,4 +190,4 @@ int main(void) {
 '''
 output = run_host_c(program)
 assert output == "0 1 3\nps2=0 usb=1 serial=3\n", output
-print("serial RX polling checks: ok")
+print("serial RX polling and TX FIFO checks: ok")

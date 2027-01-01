@@ -10,6 +10,7 @@
 #define COM1_DATA   (COM1_BASE + 0)   /* Data register (DLAB=0) / DLL (DLAB=1) */
 #define COM1_IER    (COM1_BASE + 1)   /* Interrupt Enable (DLAB=0) / DLH (DLAB=1) */
 #define COM1_FCR    (COM1_BASE + 2)   /* FIFO Control */
+#define COM1_IIR    (COM1_BASE + 2)   /* Interrupt Identification (read) */
 #define COM1_LCR    (COM1_BASE + 3)   /* Line Control */
 #define COM1_MCR    (COM1_BASE + 4)   /* Modem Control */
 #define COM1_LSR    (COM1_BASE + 5)   /* Line Status */
@@ -18,6 +19,7 @@
 #define LSR_DATAREADY (1 << 0)        /* Received data available in RBR/FIFO */
 #define IER_RX_AVAIL  (1 << 0)        /* Enable "received data available" IRQ */
 #define SERIAL_RX_BUDGET 256u         /* bound IRQ/tick work under continuous RX */
+static int tx_fifo;
 
 /* outb — write byte to I/O port.
  * Clobbers: none (volatile prevents reordering). */
@@ -42,6 +44,10 @@ void serial_init(void)
     outb(COM1_IER,  0x00);  /* divisor high byte: 0 */
     outb(COM1_LCR, 0x03);   /* 8 data bits, no parity, 1 stop bit; clear DLAB */
     outb(COM1_FCR, 0xC7);   /* enable FIFO, clear TX/RX, 14-byte threshold */
+    /* Both high bits must be set for a working 16550A-compatible FIFO.
+     * Interrupts are still disabled here. An absent port reads as 0xff. */
+    unsigned char iir = inb(COM1_IIR);
+    tx_fifo = iir != 0xff && (iir & 0xc0) == 0xc0;
     outb(COM1_MCR, 0x0B);   /* assert DTR, RTS, OUT2 */
 
     serial_write_string("[SERIAL] OK: COM1 initialized at 115200 baud\n");
@@ -61,9 +67,27 @@ void serial_write_char(char c)
 
 void serial_write_string(const char *s)
 {
-    while (*s != '\0') {
-        serial_write_char(*s);
-        s++;
+    if (!tx_fifo) {
+        while (*s) serial_write_char(*s++);
+        return;
+    }
+    /* THRE means the entire TX FIFO is empty. Fill at most the standard
+     * 16 bytes per poll, including CRLF expansion. Console callers hold
+     * printk_lock for the whole message. Keep emergency putc independent. */
+    while (*s) {
+        char chunk[16];
+        unsigned long n = 0;
+        while (*s && n < sizeof(chunk)) {
+            if (*s == '\n') {
+                if (n == sizeof(chunk) - 1) break;
+                chunk[n++] = '\r';
+            }
+            chunk[n++] = *s++;
+        }
+        while (!(inb(COM1_LSR) & LSR_TXEMPTY)) {}
+        const char *p = chunk;
+        __asm__ volatile ("rep outsb" : "+S"(p), "+c"(n)
+                          : "d"((unsigned short)COM1_DATA) : "memory");
     }
 }
 

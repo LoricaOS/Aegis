@@ -64,6 +64,9 @@ int klog_read_since(uint64_t *cursor, uint8_t *buf, unsigned size);
  * No CPU/timestamp decoration is added.  Unlike kernel printk, this does NOT
  * write to the kernel log ring (klog) — /proc/dmesg holds kernel log lines
  * only, so userspace console output never pollutes it. */
+/* Local tty echo remains visible in quiet mode and does not participate
+ * in kernel log line decoration. */
+#define PRINTK_TTY_ECHO 2
 void printk_emit_bytes(const char *buf, uint32_t len, int allow_screen);
 
 /* printk_set_decorate — when on, every kernel printk LINE is prefixed with

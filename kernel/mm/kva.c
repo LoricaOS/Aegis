@@ -231,8 +231,8 @@ kva_alloc_pages_low_nc(uint64_t n)
     return kva_alloc_pages_low_flags(n, VMM_FLAG_WRITABLE | VMM_FLAG_WC);
 }
 
-void *
-kva_map_phys_pages(uint64_t phys_base, uint32_t num_pages)
+static void *
+map_phys(uint64_t phys_base, uint32_t num_pages, uint64_t cache_flags)
 {
     if (num_pages == 0) return NULL;
 
@@ -252,7 +252,7 @@ kva_map_phys_pages(uint64_t phys_base, uint32_t num_pages)
     for (i = 0; i < num_pages; i++) {
         if (vmm_try_map_page(base + (uint64_t)i * 4096UL,
                              phys_base + (uint64_t)i * 4096UL,
-                             VMM_FLAG_WRITABLE) < 0) {
+                             VMM_FLAG_WRITABLE | cache_flags) < 0) {
             rollback_mapping(base, num_pages, i);
             return NULL;
         }
@@ -261,38 +261,23 @@ kva_map_phys_pages(uint64_t phys_base, uint32_t num_pages)
 }
 
 void *
+kva_map_phys_pages(uint64_t phys_base, uint32_t num_pages)
+{
+    return map_phys(phys_base, num_pages, 0);
+}
+
+void *
 kva_map_mmio(uint64_t phys_base, uint32_t num_pages)
 {
-    if (num_pages == 0) return NULL;
+    return map_phys(phys_base, num_pages, VMM_FLAG_WC | VMM_FLAG_UCMINUS);
+}
 
-    irqflags_t fl = spin_lock_irqsave(&kva_lock);
-    uint64_t base = freelist_alloc(num_pages);
-    if (!base) {
-        if (num_pages > (UINT64_MAX - s_kva_next) / 4096UL) {
-            spin_unlock_irqrestore(&kva_lock, fl);
-            return NULL;
-        }
-        base = s_kva_next;
-        s_kva_next += (uint64_t)num_pages * 4096UL;
-    }
-    spin_unlock_irqrestore(&kva_lock, fl);
-
-    /* Map the device BAR directly into fresh KVA as uncached MMIO
-     * (WC|UC-). Unlike the old per-driver map_mmio(), this never allocates
-     * a real frame first, so there is no "unmap the present mapping then
-     * remap to the BAR" dance (vmm_map_page panics on a double-map) — the
-     * VA is virgin, mapped straight to phys. */
-    uint32_t i;
-    for (i = 0; i < num_pages; i++) {
-        if (vmm_try_map_page(base + (uint64_t)i * 4096UL,
-                             phys_base + (uint64_t)i * 4096UL,
-                             VMM_FLAG_WRITABLE | VMM_FLAG_WC |
-                             VMM_FLAG_UCMINUS) < 0) {
-            rollback_mapping(base, num_pages, i);
-            return NULL;
-        }
-    }
-    return (void *)base;
+void *
+kva_map_framebuffer(uint64_t phys_base, uint32_t num_pages)
+{
+    /* Match the scanout mapping in sys_fb_map. Device registers still
+     * require the strongly uncached mapping in kva_map_mmio. */
+    return map_phys(phys_base, num_pages, VMM_FLAG_WC);
 }
 
 uint64_t

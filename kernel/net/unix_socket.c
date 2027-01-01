@@ -28,6 +28,9 @@ typedef struct {
 } unix_name_t;
 
 static unix_name_t s_names[UNIX_NAME_MAX];
+/* A name can disappear and be rebound while a client waits. Never pin a
+ * server or hold a reference to a listener's queue across that interval. */
+static waitq_t listen_waiters = WAITQ_INIT;
 
 /* ── Local helpers ─────────────────────────────────────────────────────── */
 
@@ -497,15 +500,40 @@ int unix_sock_listen(uint32_t id)
     us->listen_gid = proc->gid;
     us->state = UNIX_LISTENING;
     spin_unlock_irqrestore(&unix_lock, fl);
+    waitq_wake_all(&listen_waiters);
     return 0;
 }
 
 /* ── Connect ───────────────────────────────────────────────────────────── */
 
+static int listener_ready(const char *path)
+{
+    irqflags_t fl = spin_lock_irqsave(&unix_lock);
+    unix_sock_t *us = unix_sock_get(name_lookup(path));
+    int ready = us && us->state == UNIX_LISTENING;
+    spin_unlock_irqrestore(&unix_lock, fl);
+    return ready;
+}
+
 int unix_sock_connect(uint32_t id, const char *path)
 {
     irqflags_t fl = spin_lock_irqsave(&unix_lock);
     unix_sock_t *client = unix_sock_get(id);
+    /* sys_connect pins the calling socket and copies the path. Wakeup is
+     * only a hint. Resolve the name again and take the normal connection
+     * path, including its queue, lifetime and peer credential checks. */
+    if (client && client->state == UNIX_CREATED && !client->nonblocking) {
+        uint32_t ticks = __atomic_load_n(&client->connect_wait_ticks, __ATOMIC_RELAXED);
+        if (ticks) {
+            spin_unlock_irqrestore(&unix_lock, fl);
+            uint64_t deadline = arch_get_ticks() + ticks;
+            block_result_t result;
+            wait_event_timeout(&listen_waiters, listener_ready(path), deadline, result);
+            if (result != BLOCK_OK) return result;
+            fl = spin_lock_irqsave(&unix_lock);
+            client = unix_sock_get(id);
+        }
+    }
     if (!client || client->state != UNIX_CREATED) {
         spin_unlock_irqrestore(&unix_lock, fl);
         return -EINVAL;

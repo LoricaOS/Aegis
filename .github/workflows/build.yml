@@ -61,6 +61,7 @@ jobs:
         run: |
           python3 test/ksym_test.py
           python3 test/printk_test.py
+          python3 test/string_test.py
           python3 test/trace_test.py
           python3 test/iso_inputs_test.py
           python3 test/procfs_test.py
@@ -79,8 +80,10 @@ jobs:
           python3 test/fb_console_test.py
           python3 test/hda_write_test.py
           python3 test/virtio_completion_test.py
+          python3 test/virtio_blk_test.py
           python3 test/virtio_gpu_cursor_test.py
           python3 test/ramdisk_test.py
+          python3 test/packed_disk_test.py
           python3 test/nvidia_test.py
           python3 test/nvidia_memory_test.py
           python3 test/nvidia_copy_test.py
@@ -131,6 +134,7 @@ jobs:
           python3 test/spinlock_shootdown_test.py
           python3 test/vma_shootdown_test.py
           python3 test/file_fault_test.py
+          python3 test/file_read_test.py
           python3 test/x86_platform_test.py
           python3 test/serial_rx_poll_test.py
           python3 test/keyboard_test.py

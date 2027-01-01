@@ -41,18 +41,30 @@ static uint64_t mapped[16];
 static void *kva_alloc_pages(uint64_t n) {
     assert(n && n < 16); allocations++; return calloc(n, 4096);
 }
-static void kva_unmap_keep_frames(void *p, uint64_t n) { (void)n; free(p); }
 static void kva_free_pages(void *p, uint64_t n) { assert(n == 1); free(p); }
-static uint64_t kva_page_phys(void *p) { return (uintptr_t)p; }
-static uint64_t vmm_phys_of_user_raw(uint64_t p, uint64_t a) {
-    (void)p;
-    for (unsigned i=0; i<mappings; i++) if (mapped[i]==a) return 4096;
+static uint8_t frames[16][4096];
+static uint64_t leaf_flags[16];
+static int map_failure;
+static unsigned freed, synced;
+static uint64_t pmm_alloc_page(void) {
+    assert(allocations < 16);
+    memset(frames[allocations], 0xa5, 4096);
+    return ++allocations * 4096;
+}
+static void pmm_free_page(uint64_t f) { assert(f == allocations*4096); freed++; }
+static void *vmm_window_map(uint64_t f) { return frames[f/4096-1]; }
+static void vmm_window_unmap(void) {}
+static void arch_sync_icache_range(void *p, uint64_t n) {
+    assert(p==frames[allocations-1] && n==4096); synced++;
+}
+static int vmm_try_map_user_page(uint64_t p, uint64_t a, uint64_t f, uint64_t flags) {
+    assert(p==4096 && f==allocations*4096 && mappings<16);
+    if (map_failure) return map_failure;
+    for (unsigned i=0; i<mappings; i++) if (mapped[i]==a) return 1;
+    leaf_flags[mappings]=flags;
+    mapped[mappings++]=a;
     return 0;
 }
-static void vmm_map_user_page(uint64_t p, uint64_t a, uint64_t f, uint64_t flags) {
-    (void)p; (void)f; (void)flags; assert(mappings<16); mapped[mappings++]=a;
-}
-static void arch_sync_icache_range(void *p, uint64_t n) { (void)p; (void)n; }
 static int vma_insert(aegis_process_t *p, uint64_t a, uint64_t n, uint32_t prot, uint8_t t) {
     (void)p; (void)a; (void)n; (void)prot; (void)t; return 0;
 }
@@ -106,7 +118,7 @@ static void arch_set_fs_base(uint64_t a) { installed_tls=a; }
 '''
 code += function("kernel/syscall/sys_identity.c", "sys_arch_prctl")
 code += r'''
-static struct { Elf64_Ehdr eh; Elf64_Phdr ph[2]; } image;
+static struct { Elf64_Ehdr eh; Elf64_Phdr ph[2]; uint8_t content[8801]; } image;
 static void check_image(enum elf_image_kind kind, int expected) {
     void *buf = NULL;
     uint64_t pages = 0;
@@ -155,7 +167,7 @@ static int load_at(uint64_t address, uint64_t bytes, uint64_t base) {
     image.eh.e_entry=address;
     image.ph[0].p_type=PT_LOAD; image.ph[0].p_flags=PF_X;
     image.ph[0].p_vaddr=address; image.ph[0].p_memsz=bytes;
-    allocations=mappings=0;
+    allocations=mappings=synced=freed=0;
     elf_load_result_t out;
     return elf_load(0,4096,(const uint8_t *)&image,sizeof(image),base,&out);
 }
@@ -172,6 +184,34 @@ int main(void) {
     assert(load_at(AEGIS_USER_STACK_BASE-4096,4096,0)==0 && mappings==1);
     assert(load_at(AEGIS_USER_STACK_TOP,4096,0)==0 && mappings==1);
     assert(load_at(0x400000,4096,0)==0 && mappings==1);
+    assert(load_at(0x400059,12530,0)==0 && mappings==4 && synced==4);
+    for (unsigned j=0; j<4; j++)
+        for (unsigned i=0; i<4096; i++) assert(!frames[j][i]);
+    allocations=mappings=synced=0;
+    image.ph[0].p_offset = sizeof(image.eh) + sizeof(image.ph);
+    image.ph[0].p_filesz = sizeof(image.content);
+    for (unsigned i=0; i<sizeof(image.content); i++) image.content[i] = (i%249)+1;
+    image.eh.e_phnum = 2;
+    image.ph[1] = image.ph[0];
+    image.ph[1].p_flags = PF_W;
+    image.ph[1].p_vaddr += 0x4000;
+    elf_load_result_t out;
+    assert(!elf_load(NULL,4096,(const uint8_t *)&image,sizeof(image),0,&out));
+    assert(mappings==8 && synced==4 && !freed);
+    for (unsigned j=0; j<8; j++) {
+        assert(leaf_flags[j]==(VMM_FLAG_USER | (j<4 ? 0 : VMM_FLAG_WRITABLE|VMM_FLAG_NX)));
+        for (unsigned i=0; i<4096; i++) {
+            unsigned offset = (j%4)*4096+i-0x59;
+            assert(frames[j][i]==(offset<sizeof(image.content) ? image.content[offset] : 0));
+        }
+    }
+    image.ph[1].p_vaddr = image.ph[0].p_vaddr + 4096;
+    allocations=mappings=0;
+    assert(elf_load(NULL,4096,(const uint8_t *)&image,sizeof(image),0,&out)<0);
+    assert(allocations==5 && mappings==4 && freed==1);
+    map_failure=-1;
+    assert(load_at(0x400000,4096,0)<0 && allocations==1 && !mappings && freed==1);
+    map_failure=0;
     assert(load_at(UINT64_MAX-4096,4096,INTERP_BASE)<0 && !allocations);
     cap_slot_t before[CAP_TABLE_SIZE]={0}, after[CAP_TABLE_SIZE]={0};
     assert(!exec_gains_caps(before,after));

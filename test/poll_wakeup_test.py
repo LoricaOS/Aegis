@@ -24,6 +24,7 @@ common = r'''
 #include <string.h>
 #include <errno.h>
 #include <assert.h>
+#include "kernel/lib/refcount.h"
 typedef int spinlock_t;
 typedef int irqflags_t;
 #define SPINLOCK_INIT 0
@@ -44,7 +45,7 @@ typedef struct {int unused;} aegis_process_t;
 typedef struct {uint16_t (*poll)(void *);} vfs_ops_t;
 typedef struct {const vfs_ops_t *ops;void *priv;} vfs_file_t;
 '''
-common += header('kernel/lib/refcount.h') + header('kernel/net/epoll.h')
+common += header('kernel/net/epoll.h')
 common += r'''
 static epoll_fd_t s_epoll[EPOLL_MAX_INSTANCES]; static spinlock_t epoll_lock;
 static aegis_process_t process;
@@ -151,5 +152,5 @@ with tempfile.TemporaryDirectory(prefix='aegis-poll-wakeup-') as tmp:
     for name, code in [('epoll',common),('eventfd',event),('poll',poll)]:
         path=Path(tmp)/f'{name}.c'; exe=Path(tmp)/name
         path.write_text(code)
-        subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror',str(path),'-o',str(exe)],check=True)
+        subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror','-iquote',str(ROOT),str(path),'-o',str(exe)],check=True)
         subprocess.run([str(exe)],check=True)

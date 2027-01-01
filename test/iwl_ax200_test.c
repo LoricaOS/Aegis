@@ -21,6 +21,7 @@ static unsigned long irq;
 
 unsigned long arch_irq_save(void) { unsigned long old = irq; irq = 1; return old; }
 void arch_irq_restore(unsigned long old) { assert(irq); irq = old; }
+void tlb_poll_incoming(void) { assert(0 && "unexpected lock contention"); }
 void printk(const char *fmt, ...) { (void)fmt; }
 int random_get_bytes(void *buf, size_t len) { (void)buf; (void)len; return -1; }
 /* Both TX queues are preallocated. No control operation may replace live DMA. */

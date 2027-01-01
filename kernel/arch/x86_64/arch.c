@@ -37,13 +37,13 @@ void arch_init(void)
  */
 void arch_pat_init(void)
 {
-    uint32_t cpuid_edx;
+    uint32_t cpuid_edx, eax = 1;
 
     /* Check CPUID.1:EDX[16] — PAT support bit. */
     __asm__ volatile (
         "cpuid"
-        : "=d"(cpuid_edx)
-        : "a"(1u)
+        : "=d"(cpuid_edx), "+a"(eax)
+        :
         : "ebx", "ecx"
     );
     if (!(cpuid_edx & (1u << 16)))

@@ -4,6 +4,7 @@
 #include "arch.h"     /* USER_ADDR_MAX */
 #include "vmm.h"
 #include "kva.h"
+#include "pmm.h"
 #include "printk.h"
 #include "vma.h"
 #include "proc.h"
@@ -340,78 +341,17 @@ elf_load(struct aegis_process *proc, uint64_t pml4_phys, const uint8_t *data,
             return -1;
         }
 
-        /* Allocate kva pages for this segment — no contiguity assumption on
-         * physical frames; kva maps each PMM page to a consecutive kernel VA. */
         uint64_t page_count = (va_offset + ph->p_memsz + 4095UL) / 4096UL;
         uint64_t j;
+        if (!page_count) return -1;
 
         /* Every caller installs this stack after loading the ELF. */
-        if (page_count && va_base < AEGIS_USER_STACK_TOP &&
+        if (va_base < AEGIS_USER_STACK_TOP &&
             va_base + page_count * 4096UL > AEGIS_USER_STACK_BASE) {
             printk("[ELF] FAIL: PT_LOAD overlaps the user stack\n");
             return -1;
         }
 
-        /* Reject a PT_LOAD whose target pages are ALREADY mapped in this PML4.
-         * vmm_map_user_page panic_halt()s on a present PTE ("double-map"), so a
-         * crafted ELF could panic the kernel (unprivileged-execve DoS) two ways:
-         * two PT_LOADs sharing a page within one image, OR a segment that lands
-         * on a page already mapped by an earlier elf_load into the same address
-         * space (the main executable's segments are mapped before the PT_INTERP
-         * interpreter is loaded at INTERP_BASE — a main segment at INTERP_BASE,
-         * or an interp segment overlapping the main, double-maps). Checking the
-         * live PML4 with vmm_phys_of_user_raw covers all of these uniformly,
-         * including PROT_NONE pages. Reject cleanly (every caller turns -1 into a
-         * graceful exec failure / teardown) instead of panicking. */
-        for (j = 0; j < page_count; j++) {
-            if (vmm_phys_of_user_raw(pml4_phys, va_base + j * 4096UL) != 0) {
-                printk("[ELF] FAIL: PT_LOAD overlaps an already-mapped page\n");
-                return -1;
-            }
-        }
-
-        uint8_t *dst = kva_alloc_pages(page_count);
-        /* BUG #4 part 5: kva_alloc_pages returns NULL on exhaustion.
-         * The copy/zero loops below dereference dst unconditionally. */
-        if (!dst) {
-            printk("[ELF] FAIL: kva_alloc_pages exhausted\n");
-            return -1;
-        }
-
-        /* Zero the WHOLE allocation before filling any of it. kva_alloc_pages
-         * does not zero and pmm_free_page does not scrub, so these frames still
-         * hold the memory of whatever process last owned them — and all
-         * page_count pages get mapped user-readable below. Zeroing only
-         * [0, va_offset) and the BSS range left the tail from
-         * va_offset + p_memsz to the end of the final page intact: an
-         * unprivileged exec of an ELF with 64 one-byte PT_LOAD segments
-         * harvested ~256 KB of another process's freed memory per call.
-         * Covering the whole allocation also means any future gap in the fill
-         * logic reads as zero rather than as somebody else's data. */
-        __builtin_memset(dst, 0, page_count * 4096UL);
-
-        /* Copy file bytes through kernel VA, at the sub-page offset. Bytes
-         * before p_vaddr within the first page, and the BSS past p_filesz,
-         * are already zero from the memset above. */
-        uint64_t k;
-        const uint8_t *src = data + ph->p_offset;
-        for (k = 0; k < ph->p_filesz; k++)
-            dst[va_offset + k] = src[k];
-
-        /* We just wrote this segment's bytes through a cacheable kernel
-         * mapping. On ARM the I-cache is not coherent with those stores, and
-         * these frames were likely recycled from an exited process, so the
-         * PIPT I-cache can still hold the old occupant's instructions — sync
-         * D→PoU + invalidate I before the frames become executable, or the
-         * process fetches stale/garbage code (undefined-instruction / wild
-         * faults). No-op on x86. Done while `dst` still maps the frames. */
-        if (ph->p_flags & PF_X)
-            arch_sync_icache_range(dst, (uint64_t)page_count * 4096UL);
-
-        /* Map each page into the user address space.
-         * kva_page_phys recovers the physical address of each page
-         * (individual walk — O(page_count × 4) invlpg, acceptable at this scale).
-         * Mapping starts at the page-aligned va_base, not raw p_vaddr. */
         /* BUG #2b: W^X — set NX on every non-executable segment so data and
          * BSS pages cannot be executed.  Executable segments (PF_X) leave NX
          * clear.  The W+X combination was already rejected above. */
@@ -421,24 +361,38 @@ elf_load(struct aegis_process *proc, uint64_t pml4_phys, const uint8_t *data,
         if (!(ph->p_flags & PF_X))
             map_flags |= VMM_FLAG_NX;
 
+        /* Populate each new, private frame through the permanent RAM
+         * mapping. No temporary KVA range or remote TLB invalidation is
+         * needed. Publish only after EVERY byte is initialized, including
+         * the first-page prefix, BSS and the tail beyond p_memsz. */
+        uint64_t copied = 0;
         for (j = 0; j < page_count; j++) {
-            vmm_map_user_page(pml4_phys,
-                              va_base + j * 4096UL,
-                              kva_page_phys(dst + j * 4096UL),
-                              map_flags);
-        }
+            uint64_t frame = pmm_alloc_page();
+            if (!frame) return -1;
+            uint8_t *dst = vmm_window_map(frame);
+            uint64_t start = j ? 0 : va_offset;
+            uint64_t n = ph->p_filesz - copied;
+            if (n > 4096 - start) n = 4096 - start;
+            if (n != 4096) __builtin_memset(dst, 0, 4096);
+            if (n) {
+                __builtin_memcpy(dst + start, data + ph->p_offset + copied, n);
+                copied += n;
+            }
+            if (ph->p_flags & PF_X)
+                arch_sync_icache_range(dst, 4096);
+            vmm_window_unmap();
 
-        /* The segment's frames now belong to the user PML4 (implicit refcount
-         * 1). Drop the kernel-side kva mapping WITHOUT freeing the frames and
-         * reclaim its VA. Previously `dst` was leaked forever: kva_free_pages
-         * would pmm_free_page the frames the user now owns (double-free at exit),
-         * so the old code deliberately never freed dst — leaking the kva VA and
-         * the page-table entries backing it, once per PT_LOAD segment per exec
-         * (an unbounded KVA + PT-memory leak over uptime). kva_unmap_keep_frames
-         * clears the kva PTEs only and returns the VA to the freelist; the frames
-         * stay allocated for their new user owner and are freed exactly once at
-         * process teardown via the user-half page-table walk. */
-        kva_unmap_keep_frames(dst, page_count);
+            /* An occupied leaf (including PROT_NONE) is an overlapping
+             * PT_LOAD or interpreter. Reject it and page-table OOM without
+             * replacing an existing mapping. The caller tears down all
+             * earlier frames in the unpublished address space on failure. */
+            if (vmm_try_map_user_page(pml4_phys, va_base + j * 4096UL,
+                                      frame, map_flags) != 0) {
+                pmm_free_page(frame);
+                printk("[ELF] FAIL: cannot map PT_LOAD page\n");
+                return -1;
+            }
+        }
 
         /* Record VMA for this PT_LOAD segment into the TARGET process `proc`
          * (the owner of pml4_phys) — never sched_current(), which for
@@ -462,10 +416,7 @@ elf_load(struct aegis_process *proc, uint64_t pml4_phys, const uint8_t *data,
                  * every caller responds by tearing down the whole user
                  * address space (sys_execve → sched_exit; sys_spawn →
                  * vmm_free_user_pml4; proc_spawn → panic_halt), which frees
-                 * this segment's frames via the user-half page-table walk.
-                 * The kva `dst` mapping was already dropped above by
-                 * kva_unmap_keep_frames (frames kept, owned by the user PML4),
-                 * so there is nothing to free here and no double-free risk. */
+                 * this segment's frames via the user-half page-table walk. */
                 if (vma_insert(p, va_base, page_count * 4096UL,
                                seg_prot, seg_type) != 0) {
                     printk("[ELF] FAIL: VMA table full\n");

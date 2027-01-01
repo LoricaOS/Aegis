@@ -36,8 +36,17 @@ static aegis_process_t caller = {&table, 1000, 1000};
 #define current_proc() (&caller)
 #define sched_current() (&task)
 #include "kernel/fs/ramfs.c"
-void *kva_alloc_pages(uint64_t n) { (void)n; assert(0); }
-void kva_free_pages(void *p, uint64_t n) { (void)p; (void)n; assert(0); }
+static ramfs_dir_handle_t handle;
+static int allocated;
+void *kva_alloc_pages(uint64_t n) {
+    assert(n == 1 && !allocated);
+    allocated = 1;
+    return &handle;
+}
+void kva_free_pages(void *p, uint64_t n) {
+    assert(n == 1 && allocated && p == &handle);
+    allocated = 0;
+}
 
 static ramfs_t fs;
 static char buf[80];
@@ -98,8 +107,8 @@ int main(void)
     assert(record(0, 24, 8, "one") == 1);
     assert(record(24, 32, 4, "cache") == 2);
     assert(record(56, 24, 8, "last") == 3);
-    table.fds[3].ops->close(&fs);
-    assert(!ramfs_busy(&fs));
+    table.fds[3].ops->close(table.fds[3].priv);
+    assert(!allocated && !ramfs_busy(&fs));
 
     static const vfs_ops_t stream;
     table.fds[4].ops = &stream;

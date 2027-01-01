@@ -614,6 +614,17 @@ static int read_int(int level,int option) {
     assert(n==sizeof(val)); return val;
 }
 static void test_options(void) {
+    reset_real(); is_unix=1;
+    uint32_t wait_ms=11;
+    assert(!set_int(SOL_SOCKET,SO_AEGIS_CONNECT_WAIT,wait_ms));
+    assert(s_unix[0].connect_wait_ticks==2);
+    assert(set_int(SOL_SOCKET,SO_AEGIS_CONNECT_WAIT,60001)==SYS_ERR(EINVAL));
+    assert(set_int(IPPROTO_TCP,SO_AEGIS_CONNECT_WAIT,11)==SYS_ERR(ENOPROTOOPT));
+    assert(sys_setsockopt(0,SOL_SOCKET,SO_AEGIS_CONNECT_WAIT,(uintptr_t)&wait_ms,1)==SYS_ERR(EINVAL));
+    input_fault_ptr=(uintptr_t)&wait_ms; fault_left=1;
+    assert(sys_setsockopt(0,SOL_SOCKET,SO_AEGIS_CONNECT_WAIT,input_fault_ptr,4)==SYS_ERR(EFAULT));
+    assert(s_unix[0].connect_wait_ticks==2);
+    assert(!set_int(SOL_SOCKET,SO_AEGIS_CONNECT_WAIT,0) && !s_unix[0].connect_wait_ticks);
     reset_real(); is_unix=0; sock.type=SOCK_TYPE_STREAM;
     const int fixed[][3]={
         {SOL_SOCKET,SO_REUSEADDR,1},{SOL_SOCKET,SO_KEEPALIVE,0},

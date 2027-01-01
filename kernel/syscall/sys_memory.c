@@ -64,6 +64,10 @@ static uint8_t s_filebuf_pages[AEGIS_MAX_CPUS];
 /* A read-only scan can fill one 128 KiB NVMe command. Keep the usual
  * 64 KiB window for isolated faults, writable mappings and executables. */
 #define MM_STREAM_CLUSTER 32u
+/* Large private buffers tend to be written in order. After two consecutive
+ * resident pages, fault in up to 32 KiB at a time. Keep isolated touches
+ * cheap, especially in sparse allocator arenas. */
+#define MM_ANON_CLUSTER 8u
 
 /*
  * sys_brk — syscall 12
@@ -742,7 +746,7 @@ sys_mmap(uint64_t arg1, uint64_t arg2, uint64_t arg3,
  * the page is now present (populated or already mapped), -1 if va is not a
  * populatable lazy page (→ the caller raises SIGSEGV / EFAULT).
  *
- * Lazy types: VMA_MMAP (anonymous private — zero page) and VMA_FILE (ext2
+ * Lazy types: VMA_STACK and VMA_MMAP (private zero pages), VMA_FILE (ext2
  * MAP_PRIVATE — read the backing file page, zero-fill the EOF tail). PROT_NONE
  * regions are never populated (guard pages → real fault). Runs with IF=0
  * (interrupt-gate #PF / syscall context). */
@@ -760,7 +764,7 @@ mm_populate_fault_impl(aegis_process_t *proc, uint64_t va)
      * the wrong file's backing. */
     vma_entry_t v;
     if (!vma_find_copy(proc, va, &v) ||
-        (v.type != VMA_MMAP && v.type != VMA_FILE))
+        (v.type != VMA_MMAP && v.type != VMA_STACK && v.type != VMA_FILE))
         return -1;
     if ((v.prot & (PROT_READ | PROT_WRITE | PROT_EXEC)) == 0)
         return -1;                       /* PROT_NONE guard — real fault */
@@ -853,17 +857,32 @@ mm_populate_fault_impl(aegis_process_t *proc, uint64_t va)
     if (vprot & PROT_WRITE) mf |= VMM_FLAG_WRITABLE;
     if (vprot & PROT_EXEC)  mf &= ~VMM_FLAG_NX;
 
+    /* Test once per cluster, two pages in. The VMA snapshot and PTEs are
+     * stable against munmap/mprotect under vma_op_lock. Don't speculate on
+     * stacks, shared mappings or executable pages, or below 16 MiB free. */
+    if (vtype == VMA_MMAP && vprot == (PROT_READ | PROT_WRITE) &&
+        vlen >= 128u * 1024 && ((va - vbase) / 4096) % MM_ANON_CLUSTER == 2 &&
+        vmm_phys_of_user_raw(proc->pml4_phys, va - 4096) &&
+        vmm_phys_of_user_raw(proc->pml4_phys, va - 8192) &&
+        pmm_free_pages() >= 4096) {
+        uint64_t left = (vlen - (va - vbase)) / 4096;
+        cluster = left < MM_ANON_CLUSTER ? (uint32_t)left : MM_ANON_CLUSTER;
+    }
+
     for (uint32_t i = 0; i < cluster; i++) {
         uint64_t page_off = (uint64_t)i * 4096u;
         uint64_t frame;
         if (i == 0) {
             frame = phys;
         } else {
-            /* Prefetch pages only while backed by read data — a page beyond
-             * `got` is either past EOF or after a short read; let it fault
-             * on its own later. Best-effort: OOM just ends the readahead. */
-            if (page_off >= got)
+            /* Stop at the first resident anonymous page (including COW) or
+             * the end of a file read. OOM just ends the speculative work. */
+            if (vtype == VMA_MMAP) {
+                if (vmm_phys_of_user_raw(proc->pml4_phys, va + page_off))
+                    break;
+            } else if (page_off >= got) {
                 break;
+            }
             frame = pmm_alloc_page();
             if (!frame)
                 break;

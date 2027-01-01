@@ -9,6 +9,7 @@
  *   Offset 0x10: BAR0 ... Offset 0x24: BAR5
  */
 #include "pcie.h"
+#include "arch.h"
 #include "acpi.h"
 #include "printk.h"
 #include "kva.h"
@@ -175,6 +176,40 @@ static void enumerate_function(uint8_t bus, uint8_t dev, uint8_t fn)
            (unsigned)d->class_code, (unsigned)bus, (unsigned)dev, (unsigned)fn);
 }
 
+/* On a known single-root fabric every downstream bus must be routed by
+ * a bridge on bus zero. Include each entire [secondary, subordinate]
+ * interval, preserving ascending BDF order even for nested bridges.
+ * Keep exhaustive ECAM discovery for physical machines, extra roots,
+ * disjoint windows, unconfigured bridges and unknown header types. */
+static int root_bus_ranges(uint8_t *routed)
+{
+    if (!fw_cfg_single_pci_root() || !s_device_count ||
+        s_device_count == PCIE_MAX_DEVICES) return 0;
+    const pcie_device_t *root = &s_devices[0];
+    if (root->bus || root->dev || root->fn || root->class_code != 6 ||
+        root->subclass || root->vendor_id != 0x8086 ||
+        root->device_id != 0x29c0) return 0;  /* Q35 host bridge */
+    for (unsigned b = 1; b < ACPI_MCFG_BUS_COUNT; b++) {
+        if (g_mcfg_bus_phys[b] && (!g_mcfg_bus_phys[b - 1] ||
+            g_mcfg_bus_phys[b] != g_mcfg_bus_phys[b - 1] + ACPI_MCFG_BUS_SIZE))
+            return 0;
+    }
+    for (int i = 1; i < s_device_count; i++) {
+        const pcie_device_t *d = &s_devices[i];
+        unsigned type = pcie_read8(0, d->dev, d->fn, 0x0e) & 0x7f;
+        if (!type && (d->class_code != 6 || d->subclass == 1)) continue;
+        if (type != 1 || d->class_code != 6 || d->subclass != 4) return 0;
+        uint32_t buses = pcie_read32(0, d->dev, d->fn, 0x18);
+        unsigned secondary = (buses >> 8) & 255;
+        unsigned subordinate = (buses >> 16) & 255;
+        if ((buses & 255) || !secondary || subordinate < secondary ||
+            !g_mcfg_bus_phys[subordinate]) return 0;
+        for (unsigned b = secondary; b <= subordinate; ++b)
+            routed[b] = 1;
+    }
+    return 1;
+}
+
 void pcie_init(void)
 {
     if (!g_mcfg_found) {
@@ -232,6 +267,8 @@ void pcie_init(void)
         return;
     }
 
+    uint8_t routed[ACPI_MCFG_BUS_COUNT] = {0};
+    int single_root = 0;
     for (unsigned bus = 0; bus < ACPI_MCFG_BUS_COUNT; bus++) {
         if (!g_mcfg_bus_phys[bus])
             continue;
@@ -241,6 +278,8 @@ void pcie_init(void)
             printk("[PCIE] FAIL: out of memory mapping ECAM bus %u\n", bus);
             continue;
         }
+        /* Keep config space mapped even for direct BDF callers. */
+        if (single_root && !routed[bus]) continue;
         for (uint8_t dev = 0; dev < 32; dev++) {
             if (pcie_read16(bus, dev, 0, 0x00) == 0xFFFF)
                 continue;   /* no device at dev:fn0 — skip all fns */
@@ -251,6 +290,7 @@ void pcie_init(void)
                     enumerate_function(bus, dev, fn);
             }
         }
+        if (!bus) single_root = root_bus_ranges(routed);
     }
 
     printk("[PCIE] OK: enumeration complete, %u devices\n", (unsigned)s_device_count);
