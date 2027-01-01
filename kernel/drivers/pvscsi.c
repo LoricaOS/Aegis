@@ -55,7 +55,7 @@
 
 #define POLL_BUDGET   100000000u
 
-typedef struct __attribute__((packed)) {
+typedef struct __attribute__((packed, aligned(4))) {
     uint32_t reqRingNumPages;
     uint32_t cmpRingNumPages;
     uint64_t ringsStatePPN;
