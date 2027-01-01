@@ -10,6 +10,7 @@
 
 void xhci_init(void) {}
 void xhci_poll(void) {}
+uint32_t xhci_storage_event(unsigned slot) { (void)slot; return 0; }
 void xhci_usbnet_diag(xhci_usbnet_diag_t *out) { if (out) *out = (xhci_usbnet_diag_t){0}; }
 void xhci_host_diag(xhci_host_diag_t *out)     { if (out) *out = (xhci_host_diag_t){0}; }
 
