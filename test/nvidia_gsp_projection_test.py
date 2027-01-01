@@ -483,8 +483,9 @@ static void recurrent_grid(uint64_t a, uint64_t b, uint64_t out)
 
 static unsigned tile_offset(int expert, unsigned i)
 {
-    /* Make the last contiguous vocabulary tile end at the 1.5 GiB bound. */
-    return expert ? slots[i] : (1536u << 20) - (64-i) * 960 * 64 * 34;
+    /* Make the last contiguous vocabulary tile end at the 2.5 GiB bound. */
+    unsigned bytes = job.format == NV_PROJECTION_BF16 ? (1u << 20) : job.k == 256 ? 960*8*34 : 960*64*34;
+    return expert ? slots[i] : (2560u << 20) - (64-i) * bytes;
 }
 
 static unsigned group_index(unsigned i)
@@ -500,7 +501,8 @@ static void group_launch(enum nv_gsp_program op, uint64_t a, uint64_t b, uint64_
     unsigned columns = job.group.tokens ? job.group.tokens : 1;
     unsigned pairs = job.group.count * columns;
     assert(n && n % job.n == 0 && group_tiles + n/job.n <= pairs);
-    assert(op == (expert ? NV_GSP_Q4DOT : NV_GSP_Q8DOT));
+    assert(op == (expert ? NV_GSP_Q4DOT : job.format == NV_PROJECTION_BF16 ?
+                  NV_GSP_BF16DOT : NV_GSP_Q8DOT));
     uint32_t bytes[3];
     assert(nv_gsp_gemm_sizes(op, 1, job.n, job.k, bytes));
     if (job.k == 512) assert(n == job.n);
@@ -509,8 +511,8 @@ static void group_launch(enum nv_gsp_program op, uint64_t a, uint64_t b, uint64_
     assert(!memcmp(vram + (a-video.base), job.group.activations + pos, bytes[0]));
     assert(out == video.base + RESULT + group_tiles*bytes[2]);
     if (dense_order || columns > 1) {
-        assert(!expert && a == video.base + INPUT && b == a+2176*columns && n == pairs*960);
-        assert(!memcmp(vram + INPUT, job.group.activations, 2176*columns));
+        assert(!expert && a == video.base + INPUT && b == a+bytes[0]*columns && n == pairs*job.n);
+        assert(!memcmp(vram + INPUT, job.group.activations, bytes[0]*columns));
     }
     for (unsigned t = 0; t < n/job.n; ++t) {
         unsigned index = group_tiles++;
@@ -520,7 +522,7 @@ static void group_launch(enum nv_gsp_program op, uint64_t a, uint64_t b, uint64_
         uint64_t addr = b + t*bytes[1];
         if (dense_order || columns > 1) {
             memcpy(&addr, vram + (b - video.base) + 8*t, sizeof(addr));
-            assert((addr >> 40) == (index / job.group.count)*2176);
+            assert((addr >> 40) == (index / job.group.count)*bytes[0]);
             addr &= (1ull << 40) - 1;
         }
         assert(addr == expected);
@@ -629,7 +631,8 @@ int nv_gsp_math_gemm(enum nv_gsp_program op, uint64_t code, uint64_t a,
     }
     if (job.op == NV_DOT_GROUP) {
         unsigned mode = job.group.tokens > 1 ? 1 + job.group.tokens : dense_order ? NV_DOT_ROUTED : 1;
-        assert(m == mode && k == job.k && page.qmd[39] == n/16);
+        assert(m == mode && k == job.k &&
+               page.qmd[39] == n/(op == NV_GSP_BF16DOT ? 4 : 16));
         group_launch(op, a, b, out, n);
         launches++;
         return 1;
@@ -1046,16 +1049,17 @@ static void grouped(unsigned n, unsigned k)
     job.op = NV_STORE;
     job.n = n;
     job.k = k;
-    job.expert_slot = n != 960;
-    job.format = job.expert_slot ? NV_PROJECTION_Q4_K : NV_PROJECTION_Q8;
+    int bf16 = n*k == 524288;
+    job.expert_slot = !bf16 && (n == 512 || n == 2048);
+    job.format = job.expert_slot ? NV_PROJECTION_Q4_K : bf16 ? NV_PROJECTION_BF16 : NV_PROJECTION_Q8;
     job.packed_input = 0;
     /* Direct and routed dense runs must each fit one grid. Exercise
      * reversed, repeated and scattered handles in addition to direct runs.
      * The expert list contains one adjacent pair and a final run of eight. */
-    unsigned limit = n == 960 ? 64 : n == 512 ? 16 : 8;
+    unsigned limit = !job.expert_slot ? 64 : n == 512 ? 16 : 8;
     for (unsigned i = 0; i < limit; ++i) {
         job.offset = tile_offset(job.expert_slot, i);
-        memset(job.weights, 0x21+i+n/32, nv_projection_bytes(n, k, job.format));
+        memset(job.weights, 0x21+i+n/32, bf16 ? 1048576 : nv_projection_bytes(n, k, job.format));
         assert(nv_gsp_project(&ce, &video, stage, ram, &job));
     }
     job.op = NV_DOT_GROUP;
@@ -1066,19 +1070,19 @@ static void grouped(unsigned n, unsigned k)
     for (unsigned t = 0; t < (limit == 8 ? 3 : limit == 16 ? 4 : 5); ++t) {
         unsigned count = counts[t], before = launches;
         job.group.count = count;
-        dense_order = n == 960 ? (t == 1 ? 1 : t == 4 ? 2 : 0) : 0;
+        dense_order = !job.expert_slot ? (t == 1 ? 1 : t == 4 ? 2 : 0) : 0;
         for (unsigned i = 0; i < count; ++i)
             job.group.offsets[i] = tile_offset(job.expert_slot, group_index(i));
         for (unsigned i = 0; i < sizeof job.group.activations; ++i)
             job.group.activations[i] = (uint8_t)(i*3 + i/584 + count);
         memset(job.group.results, 0x5a, sizeof job.group.results);
         group_tiles = readback = operand_bytes = 0;
-        unsigned expected_grids = n == 2048 ? count : n == 512 ? gate_grids[t] : 1;
+        unsigned expected_grids = !bf16 && n == 2048 ? count : n == 512 ? gate_grids[t] : 1;
         unsigned copies = transfers;
         assert(nv_gsp_project(&ce, &video, stage, ram, &job));
         assert(!chain && !busy && group_tiles == count && launches-before == expected_grids);
         if (t) assert(transfers-copies == 1 + (count*n*4 + stage.buffer.size-1)/stage.buffer.size);
-        assert(operand_bytes == (n == 2048 ? count*584 : n == 960 ? 2176 : 2336)
+        assert(operand_bytes == (bf16 ? k*2 : n == 2048 ? count*584 : n == 512 ? 2336 : k/32*34)
                                 + (dense_order ? count*8 : 0));
         assert(readback == count*n*4);
         for (unsigned i = 0; i < sizeof job.group.results / 4; ++i) {
@@ -1103,6 +1107,7 @@ static void grouped(unsigned n, unsigned k)
  * also require routing when each column uses a different activation. */
 static void q8_windows(void)
 {
+    unsigned rows = job.n, pitch = job.format == NV_PROJECTION_BF16 ? job.k*2 : job.k/32*34;
     const unsigned counts[] = {32, 3, 16, 12, 10, 1, 8, 7};
     for (unsigned columns = 2; columns <= 9; ++columns) {
         unsigned count = counts[columns-2], pairs = columns*count;
@@ -1112,16 +1117,16 @@ static void q8_windows(void)
         for (unsigned i = 0; i < count; ++i)
             job.group.offsets[i] = tile_offset(0, group_index(i));
         for (unsigned i = 0; i < columns; ++i)
-            memset(job.group.activations + i*2176, 0x31 + 9*columns + i, 2176);
+            memset(job.group.activations + i*pitch, 0x31 + 9*columns + i, pitch);
         memset(job.group.results, 0x5a, sizeof job.group.results);
         group_tiles = readback = operand_bytes = 0;
         unsigned before = launches, copies = transfers;
         assert(nv_gsp_project(&ce, &video, stage, ram, &job));
         assert(!chain && !busy && group_tiles == pairs && launches == before+1);
-        assert(operand_bytes == columns*2176 + pairs*8 && readback == pairs*960*4);
+        assert(operand_bytes == columns*pitch + pairs*8 && readback == pairs*rows*4);
         assert(transfers-copies == 1 + (readback + stage.buffer.size - 1)/stage.buffer.size);
         for (unsigned i = 0; i < sizeof job.group.results / 4; ++i) {
-            uint32_t expected = i < pairs*960 ? 0x47000000u + (i/960)*4096 + i%960 : 0x5a5a5a5au;
+            uint32_t expected = i < pairs*rows ? 0x47000000u + (i/rows)*4096 + i%rows : 0x5a5a5a5au;
             assert(job.group.results[i] == expected);
         }
     }
@@ -1404,6 +1409,25 @@ static void run(int packing)
     assert(nv_alloc(&cpu, sizeof ram, 4096, &stage.buffer));
     hybrid();
     qwen4_cache();
+    /* The largest routed input no longer fits the legacy 48 KiB stage.
+     * Exercise each new width through upload, one grid and all windows. */
+    code_loads = transfers = fences = launches = downloads = 0;
+    group_tiles = expert_grids = 0;
+    memset(&job, 0, sizeof job);
+    for (unsigned i = 2; i <= 5; ++i) {
+        grouped(960/i, 2048*i);
+        q8_windows();
+        assert(launches == 13*(i-1) && stats.q8dot == 531*(i-1));
+    }
+    grouped(960, 256);
+    q8_windows();
+    grouped(64, 8192);
+    q8_windows();
+    grouped(2048, 256);
+    q8_windows();
+    assert(launches == 91 && stats.q8dot == 2655 && stats.bf16dot == 1062 && stats.bf16calls == 26);
+    assert(nv_gsp_project_close(&video, 0) && !video.count);
+    assert(strstr(report, "Qwen4 BF16 calls=26 tiles=1062\n"));
     assert(nv_free(&cpu, stage.buffer));
     assert(nv_alloc(&cpu, 48*1024, 4096, &stage.buffer));
     /* Fail the second batch at the final fence. Its descriptors were
@@ -1443,7 +1467,7 @@ flags = ["-O2", "-fsanitize=undefined", "-fno-sanitize-recover=all",
          "-DCONFIG_NVIDIA_COMPUTE_LIVE", "-DCONFIG_NVIDIA_TENSOR_TEST",
          "-DCONFIG_NVIDIA_INFERENCE", "-DCONFIG_NVIDIA_PERSISTENT",
          *(f"-I{k / d}" for d in ("drivers", "core", "arch/x86_64", "sched", "mm"))]
-# The simulated 2080 MiB VRAM alone exceeds the small code model's
+# The simulated 3104 MiB VRAM alone exceeds the small code model's
 # RIP-relative range. Keep the full device size under Linux PIE builds.
 if platform.machine() == "x86_64" and platform.system() == "Linux":
     flags.append("-mcmodel=medium")

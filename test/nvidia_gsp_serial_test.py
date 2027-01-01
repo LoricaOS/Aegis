@@ -400,7 +400,7 @@ def check_joined_grids(video_mib, extents):
     # One packing grid per tile, including when it writes both views.
     # The dual-view driver needs one more CE transfer for its programs.
     tiled = video_mib != 1568
-    dual = video_mib in (6240, 6752)
+    dual = video_mib in (6240, 6752, 7776)
     for layers, head, pre, body, total, issued, fences, old, new in (
             (24, 240, 768, 31680, 40640, 8285, 8543,
              (21632, 75, 2780, 38496), (15488, 63, 2396, 32352)),
@@ -439,7 +439,7 @@ def check_joined_grids(video_mib, extents):
                            f"[NV-GSP] compute batches={kicks} grids={work} waits={work-kicks}\n"
                            "[NV-GSP] math drained"))
         summary = verify(joined, selection=layers, flash=True)
-        if video_mib == 6752:
+        if video_mib in (6752, 7776):
             # The live inference mapping needs 10 extents for CE and
             # another five for methods, compute and the math workspace.
             last = (1 << 40) - 15 * 65536
@@ -474,6 +474,7 @@ check_joined_grids(1568, 57)
 check_joined_grids(2592, 90)
 check_joined_grids(6240, 204)
 check_joined_grids(6752, 220)
+check_joined_grids(7776, 252)
 check_joined_grids(8864, 286)
 
 # Asynchronous events and additional periodic samples may be absent.

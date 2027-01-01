@@ -7,7 +7,7 @@ struct nv_gsp_boot;
 
 #define NV_GSP_MMU_VA           0x1000000000ULL
 #ifdef CONFIG_NVIDIA_INFERENCE
-#define NV_GSP_MMU_WINDOW_BYTES (6992ull << 20) /* decoder, packed and FP16 weights, compute and GR */
+#define NV_GSP_MMU_WINDOW_BYTES (8016ull << 20) /* decoder, packed and FP16 weights, compute and GR */
 #elif defined(CONFIG_NVIDIA_COMPUTE_TEST)
 #define NV_GSP_MMU_WINDOW_BYTES (512u << 20) /* include GR context buffers */
 #else

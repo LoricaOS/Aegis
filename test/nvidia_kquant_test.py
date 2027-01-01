@@ -9,10 +9,10 @@ from c_source import ROOT
 # Review the lane model whenever a program changes.
 for name, digest in (
     ("q4_k", "8cb39b76572949b44fe9d008a5b49e1b77193073b4d4c61b76b7fe61d5c8131a"),
-    ("q4dot", "f4a68d207e1d3b7b490012ecf3bbbd03c3d441f91a4c72a529324a7d2a6d86be"),
+    ("q4dot", "46124574a4c46e424a5d5f423f4ebdfc57715c4e2fc52f10fc30c899976f026c"),
     ("q6_k", "093fdbfbdff136a2d980d1d0d43698c7b71aa6cc3d6e5df0dc0c7f524d28253e"),
     ("q8_0", "fab8e5b47e3ac91d3cdd50a7e856cce629439b51abd4adfeae88f9ed780c4c92"),
-    ("q8dot", "3b7df5eadbff39a982e16cc0c0b584411822373f352e86a594b221af2e192eb3"),
+    ("q8dot", "26ca07d4f3c57ec75c34e388bd5ce2d607d789f2bb2f51f147d8ac9e9516d36f"),
     ("q4_0", "11d732f24b381913d6d1f99b4ef0a3e0c1e5c339beb9349603e8a72941b2bd99"),
     ("batch", "cff181d51f50032668cfbe4f7f1a72e745ac1d9b5bd810ebaac32f176ffd0fe1"),
     ("bias", "c6e58f19cd24755f3e1203d7bd0e3f533bff80ee9b324039c3a9832c2bfcf412"),
@@ -111,7 +111,7 @@ def f32(value):
     return unpack_from("<f", pack("<f", value))[0]
 
 
-def check_q8dot():
+def check_q8dot(k):
     # Paired 34-byte blocks alternate between halfword and word alignment.
     # Compare each signed DP4A product to independently packed components.
     def codes(data, lane, off):
@@ -123,19 +123,19 @@ def check_q8dot():
             word, = unpack_from("<I", data, addr)
         return [((word >> (8*j)) & 255) - 256*((word >> (8*j+7)) & 1) for j in range(4)]
 
-    rng = Random(2048)
-    x = [rng.randint(-127, 127) for _ in range(2048)]
-    data = b"".join(pack("<e32b", 0.03, *x[j:j+32]) for j in range(0, 2048, 32))
+    rng = Random(k)
+    x = [rng.randint(-127, 127) for _ in range(k)]
+    data = b"".join(pack("<e32b", 0.03, *x[j:j+32]) for j in range(0, k, 32))
     weights = bytearray()
     for row in range(17):
         w = [rng.randint(-128, 127) for _ in x]
-        weights.extend(b"".join(pack("<e32b", 0.02, *w[j:j+32]) for j in range(0, 2048, 32)))
+        weights.extend(b"".join(pack("<e32b", 0.02, *w[j:j+32]) for j in range(0, k, 32)))
         for lane in range(8):
-            for pair in range(32):
+            for pair in range(k//64):
                 for side, initial in enumerate((2, 36)):
                     addr = 68*pair + initial
                     left = codes(data, lane, addr)
-                    right = codes(weights, lane, addr + row*2176)
+                    right = codes(weights, lane, addr + row*len(data))
                     i = pair*64 + side*32 + lane*4
                     assert sum(a*b for a, b in zip(left, right)) == sum(x[j]*w[j] for j in range(i, i+4))
 
@@ -443,7 +443,8 @@ for n, gap in ((1152, 64), (2048, 128)):
                 out[row*gap+index] = prompt[index] + bias[col]
         assert out[row*(n+gap):(row+1)*(n+gap)] == [n*row+3*i+1 for i in range(n)] + [-1]*gap
 check_q6_product()
-check_q8dot()
+for k in (256, 2048, 4096, 6144, 8192, 10240):
+    check_q8dot(k)
 for k in (512, 2048):
     check_q4dot(k)
 for shape in ((1, 256), (4, 512), (5, 768), (6, 1536), (7, 2048), (9, 4096)):

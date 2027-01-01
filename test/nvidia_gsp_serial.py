@@ -124,7 +124,7 @@ def verify_model(take, teardown, layers, batched, selection, code_copies, tmma, 
         return (size + 49151) // 49152
 
     take("inference ready")
-    dual = video_mib in (6240, 6752)
+    dual = video_mib in (6240, 6752, 7776)
     chained = code_copies == (5 if dual else 4)
     tiled = dual or video_mib in (2592, 8864)
     joined = (video_mib == 1568 or tiled) and layers in (24, 28)
@@ -682,13 +682,13 @@ def verify(log, *, copy=False, persistent=False, compute=False, math=False, tens
         # of the program count reported later.
         wide = model and (selection or decoder == 28 or instance - video == 1488 << 20)
         if model:
-            if instance - video in (1568 << 20, 2592 << 20, 6240 << 20, 6752 << 20, 8864 << 20):
+            if instance - video in (1568 << 20, 2592 << 20, 6240 << 20, 6752 << 20, 7776 << 20, 8864 << 20):
                 video_mib = (instance - video) >> 20
             else:
                 video_mib = 1488 if wide else 1296
             # Host memory starts 16 MiB above video, followed by a 32 MiB
             # host region and 192 MiB for GR. One PD0 per 512 MiB, one leaf
-            # per 2 MiB, plus four upper levels (3514 pages at 6992 MiB).
+            # per 2 MiB, plus four upper levels (4028 pages at 8016 MiB).
             host_mib = video_mib + 16
             window_mib = host_mib + 32 + gr_mib
             table_pages = 4 + (window_mib + 511) // 512 + window_mib // 2
@@ -696,7 +696,7 @@ def verify(log, *, copy=False, persistent=False, compute=False, math=False, tens
             video_mib = 144 if extended else 30
             table_pages = 261 if compute else 21
         table_bytes = ((table_pages + 15) // 16) * 65536
-        if video_mib == 6752:
+        if video_mib in (6752, 7776):
             host_bytes += 9 * 65536  # coherent bulk stage for hybrid inference
         if not ram or ram % 4096 or ram + host_bytes > 1 << 40:
             raise ValueError("invalid coherent RAM extent")
@@ -737,7 +737,7 @@ def verify(log, *, copy=False, persistent=False, compute=False, math=False, tens
             take("persistent firmware ready")
             take("DMA pages pinned until VM teardown")
             if model:
-                copies = (5 if video_mib in (6240, 6752) else 4) if chained else (3 if wide else 2)
+                copies = (5 if video_mib in (6240, 6752, 7776) else 4) if chained else (3 if wide else 2)
                 detail += verify_model(take, teardown, decoder, batched, selection, copies, tmma, video_mib)
             elif inference is not None:
                 detail += verify_inference(records, take, teardown, inference, extended)

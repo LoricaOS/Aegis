@@ -67,10 +67,12 @@ digests = {
              "ea5cca5c1b454ef2d9da84664dffef45929f5e1235f7eb04bc545da21cc9fa2a"),
     "combine": ("6ce526a0b245fd8bb2d49f8a1995dc7be58ec7132f30789137426545217f8371",
                 "5fb3439ea8dbc0f15f87e55e9a35150599dc3c76c70a9990b2b26ae0379237a5"),
-    "q8dot": ("3b7df5eadbff39a982e16cc0c0b584411822373f352e86a594b221af2e192eb3",
-              "51d74b8af17a935d2882726a8849c1481405827b7f9cf74d0cb9050e10e615da"),
-    "q4dot": ("f4a68d207e1d3b7b490012ecf3bbbd03c3d441f91a4c72a529324a7d2a6d86be",
-              "066c8363aa1d6e471af842703015eb785952c31f0215b0321f83c4c99a45d4d8"),
+    "q8dot": ("26ca07d4f3c57ec75c34e388bd5ce2d607d789f2bb2f51f147d8ac9e9516d36f",
+              "4fd397d0ef911d1efbdb7cd12cb7d0c7cfb73dc4d25eab35901040096a649e05"),
+    "bf16dot": ("5d8285083ebbdddebba79027e79c1e07186f1f625079076a05f082bf9e16b720",
+                "2d5bbffb816510bff1e5306d6a993caeb1e09d6177c8d50cd00397ddb7fe2fd8"),
+    "q4dot": ("46124574a4c46e424a5d5f423f4ebdfc57715c4e2fc52f10fc30c899976f026c",
+              "1d17c278a5440aecdb136494b94909af71248108728deab4e3569be529e5d238"),
     "q4act": ("0d68f5dcd711fc184b582071584657e83ff512d8a8a5e29ad6056c2d7f56df3b",
               "4f92d425381ae17777640b51632c9a85d6c2999e56ff921d6a117a4ed4c9aeed"),
     "q4gdn": ("ef969c515edc294c8ab5380507a7006925f05d736d32c7102259f7fef2ca7196",
@@ -110,8 +112,9 @@ _Static_assert(NV_FLASH64_REGISTERS == 72 && sizeof(nv_flash64_code) == 3968, "f
 _Static_assert(NV_FLASH128_REGISTERS == 72 && sizeof(nv_flash128_code) == 3968, "flash128");
 _Static_assert(NV_PACK_REGISTERS == 28 && sizeof(nv_pack_code) == 1792, "pack");
 _Static_assert(NV_COMBINE_REGISTERS == 26 && sizeof(nv_combine_code) == 2560, "combine");
-_Static_assert(NV_Q8DOT_REGISTERS == 26 && sizeof(nv_q8dot_code) == 1536, "q8dot");
-_Static_assert(NV_Q4DOT_REGISTERS == 32 && sizeof(nv_q4dot_code) == 2304, "q4dot");
+_Static_assert(NV_Q8DOT_REGISTERS == 38 && sizeof(nv_q8dot_code) == 2816, "q8dot");
+_Static_assert(NV_BF16DOT_REGISTERS == 19 && sizeof(nv_bf16dot_code) == 1408, "bf16dot");
+_Static_assert(NV_Q4DOT_REGISTERS == 39 && sizeof(nv_q4dot_code) == 2688, "q4dot");
 _Static_assert(NV_Q4ACT_REGISTERS == 22 && sizeof(nv_q4act_code) == 4736, "q4act");
 _Static_assert(NV_Q4GDN_REGISTERS == 31 && sizeof(nv_q4gdn_code) == 1920, "q4gdn");
 _Static_assert(NV_Q4ATTN_REGISTERS == 30 && sizeof(nv_q4attn_code) == 4096, "q4attn");
@@ -153,6 +156,7 @@ int main(void) {
     dump(nv_pack_code, sizeof(nv_pack_code));
     dump(nv_combine_code, sizeof(nv_combine_code));
     dump(nv_q8dot_code, sizeof(nv_q8dot_code));
+    dump(nv_bf16dot_code, sizeof(nv_bf16dot_code));
     dump(nv_q4dot_code, sizeof(nv_q4dot_code));
     dump(nv_q4act_code, sizeof(nv_q4act_code));
     dump(nv_q4gdn_code, sizeof(nv_q4gdn_code));
@@ -388,26 +392,42 @@ for name, text in zip(digests, images):
         words = list(struct.iter_unpack("<III4x", code))
         # Each pair consumes two 34-byte blocks. The first code word is
         # halfword aligned, the second one is naturally 4-byte aligned.
-        assert loads == {0x0c1e1500: 8, 0x0c1e1900: 2, 0x0c1e1b00: 1}
-        assert sorted(arg >> 8 for op, arg, _ in words if op & 0xfff == 0x981) == [
-            0, 0, 0, 2, 2, 4, 4, 34, 34, 36, 36]
+        assert loads == {0x0c1e1500: 32, 0x0c1e1900: 8, 0x0c1e1b00: 1}
+        assert sorted(arg >> 8 for op, arg, _ in words if op & 0xfff == 0x981) == [0] + [
+            i*68+j for i in range(4) for j in (0, 0, 2, 2, 4, 4, 34, 34, 36, 36)]
         # Read the routed index multiplier from IMAD.HI in the assembled
         # image and check all CTAs, including both sides of every boundary.
-        multiplier, stride = [arg for op, arg, _ in words if op & 0xffff == 0x8827]
+        multiplier, stride = [arg for op, arg, _ in words if op & 0xfff == 0x827 and arg != 4]
         assert stride == 8
-        for cta in range(64*60):
-            assert cta * multiplier >> 32 == cta // 60
-        assert any(op & 0xfff == 0x824 and arg == (1<<32)-960 for op, arg, _ in words)
-        assert [arg for op, arg, _ in words if op & 0xfff == 0x835] == [68]*4
+        compact, regular = sorted((1<<32)-arg for op, arg, _ in words if op & 0xfff == 0x825)
+        assert compact == 960*272 and regular == 960*2176
+        for width in (256, 2048, 4096, 6144, 8192, 10240):
+            pitch = width//32*34
+            units, tile_bytes = (1, compact) if width == 256 else (width//2048, regular)
+            for cta in range(64*60//units):
+                tile = cta * units * multiplier >> 32
+                assert tile == cta // (60//units)
+                local = cta*16*pitch - tile*tile_bytes
+                assert 0 <= local <= tile_bytes-16*pitch
+        assert [arg for op, arg, _ in words if op & 0xfff == 0x835] == [272]*4
         assert [arg >> 21 & 31 for op, arg, _ in words if op & 0xfff == 0xf89] == [4, 2, 1]
-        assert ops[0x226] == ops[0x223] == 2 and ops[0x986] == 1  # IDP.4A and FFMA
+        assert ops[0x226] == ops[0x223] == 8 and ops[0x986] == 1  # IDP.4A and FFMA
+    elif name == "bf16dot":
+        words = list(struct.iter_unpack("<III4x", code))
+        assert loads == {0x0c1e1500: 8, 0x0c1e1b00: 1}
+        assert sorted(arg >> 8 for op, arg, flags in words
+                      if op & 0xfff == 0x981 and flags == 0x0c1e1500) == [0, 0, 64, 64, 128, 128, 192, 192]
+        # Preserve all 32 accumulator lanes through the four sequential
+        # products, then merge the same pairs as the pinned AVX2 kernel.
+        assert [arg >> 21 & 31 for op, arg, _ in words if op & 0xfff == 0xf89] == [16, 8, 4, 2, 1]
+        assert ops[0x223] == 4 and ops[0x221] == 5 and ops[0x986] == 1
     elif name == "q4dot":
         words = list(struct.iter_unpack("<III4x", code))
         # Each warp handles four independent 8-lane reductions, plus
         # the four-lane correction from the signed Q8_K block sums.
         # The high word of the single routed LDG.64 is split into the
         # matrix address high byte and the activation byte displacement.
-        assert loads == {0x0c1e1900: 8, 0x0c1e1700: 4, 0x0c1e1b00: 1}
+        assert loads == {0x0c1e1900: 17, 0x0c1e1700: 4, 0x0c1e1b00: 1}
         high, = [(op >> 16 & 255)+1 for op, _, flags in words
                  if op & 0xffff == 0x9981 and flags == 0x0c1e1b00]
         mask, = [arg for op, arg, _ in words if op & 0xffff == 0x9812 and op >> 24 == high]
@@ -417,7 +437,10 @@ for name, text in zip(digests, images):
         assert any(op & 0xffff == 0x9235 and op >> 24 == offset for op, _, _ in words)
         assert [arg >> 8 for op, arg, flags in words
                 if op & 0xfff == 0x981 and flags == 0x0c1e1700] == [260, 262, 264, 266]
-        assert [arg for op, arg, _ in words if op & 0xfff == 0x835] == [32, 64, 292, 292, 144]
+        assert sorted(arg >> 8 for op, arg, flags in words if op & 0xfff == 0x981 and flags == 0x0c1e1900) == [
+            0, 0, 4, 4, 8, 12, 16, 36, 48, 68, 80, 100, 112, 132, 164, 196, 228]
+        assert ops[0x226] == 8 and ops[0x223] == 2
+        assert [arg for op, arg, _ in words if op & 0xfff == 0x835] == [292, 292, 144]
         assert [arg >> 21 & 31 for op, arg, _ in words if op & 0xfff == 0xf89] == [4, 2, 2, 1, 1]
         assert ops[0x986] == 1
     elif name == "q4act":

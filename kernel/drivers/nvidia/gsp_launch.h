@@ -41,6 +41,7 @@ enum nv_gsp_program {
     NV_GSP_Q4DOT,
     NV_GSP_Q8DOT,
     NV_GSP_Q4ACT,
+    NV_GSP_BF16DOT,
 #endif
     NV_GSP_PROGRAM_COUNT,
 };
@@ -68,6 +69,25 @@ static inline uint32_t nv_gsp_program_bytes(enum nv_gsp_program program)
 #define NV_CHAIN_TOKENS 9u
 #define NV_CHAIN_ROUTES (NV_EXPERT_ROUTES * NV_CHAIN_TOKENS)
 #define NV_DOT_ROUTED 2u
+
+/* The 256-wide hyperconnection up projection uses 960 rows per tile.
+ * Other Q8 dot tiles span 60 units of 16 rows by 2048 weights. */
+#define NV_Q8DOT_MAX_K 10240u
+static inline uint32_t nv_q8dot_rows(uint64_t k)
+{
+    if (k == 256)
+        return 960;
+    if (!k || k > NV_Q8DOT_MAX_K || k % 2048)
+        return 0;
+    return 960 / (k / 2048);
+}
+
+/* Hyperconnection projections use 1 MiB BF16 tiles. The shader routes
+ * exactly 2^19 elements per handle, with four whole rows per CTA. */
+static inline uint32_t nv_bf16dot_rows(uint64_t k)
+{
+    return k == 8192 ? 64 : k == 256 ? 2048 : 0;
+}
 
 #define NV_Q4_WINDOW 9u
 #ifdef CONFIG_NVIDIA_TENSOR_TEST

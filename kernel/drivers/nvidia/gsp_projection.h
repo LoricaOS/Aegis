@@ -9,7 +9,7 @@
 #define NV_PROJECTION_DIM    4096u
 #define NV_PROJECTION_BYTES  (2u << 20)
 #define NV_MODEL_BYTES       (1024u << 20)
-#define NV_Q8_MODEL_BYTES    (1536u << 20)
+#define NV_Q8_MODEL_BYTES    (2560u << 20)
 /* The Q4_K expert pool borrows the decoder's two packed Q4_0 views.
  * A tile in this pool carries a slot index, never a truncated byte offset. */
 #define NV_EXPERT_SLOTS 8192u
@@ -20,14 +20,15 @@
 #define NV_GDN_LAYERS 40u
 enum nv_projection_format {
     NV_PROJECTION_Q4, NV_PROJECTION_FP32, NV_PROJECTION_Q4_K, NV_PROJECTION_Q6_K,
-    NV_PROJECTION_Q8,
+    NV_PROJECTION_Q8, NV_PROJECTION_BF16, /* BF16 is store + dot group only */
 };
 
-/* Only Q8_0 can extend beyond the original decoder arena. Q4_0 offsets
+/* Dense hybrid weights can extend beyond the original decoder arena. Q4_0 offsets
  * must also fit the compact and expanded views after the copy heap. */
 static inline uint32_t nv_model_limit(uint32_t format)
 {
-    return format == NV_PROJECTION_Q8 ? NV_Q8_MODEL_BYTES : NV_MODEL_BYTES;
+    return format == NV_PROJECTION_Q8 || format == NV_PROJECTION_BF16 ?
+           NV_Q8_MODEL_BYTES : NV_MODEL_BYTES;
 }
 enum nv_projection_op { NV_STREAM, NV_UPLOAD, NV_REUSE, NV_RELEASE, NV_STORE, NV_TOKEN, NV_Q4_ATTENTION,
                         NV_GDN_SEED, NV_GDN_ADVANCE, NV_GDN_DOWNLOAD, NV_DOT_GROUP, NV_EXPERT_CHAIN };
@@ -73,7 +74,7 @@ struct nv_projection {
         struct {
             uint32_t count, tokens, offsets[NV_CHAIN_HANDLES];
             uint8_t token_index[NV_CHAIN_ROUTES];
-            uint8_t activations[NV_CHAIN_TOKENS * NV_CHAIN_INPUT];
+            uint8_t activations[NV_CHAIN_TOKENS * 8192 * 2]; /* largest BF16 window */
             uint32_t results[NV_CHAIN_ROUTES * 2048];
         } group;
         struct {
@@ -93,7 +94,9 @@ struct nv_projection {
 
 static inline uint32_t nv_projection_bytes(uint64_t n, uint64_t k, uint64_t format)
 {
-    if (!n || n > NV_PROJECTION_DIM || !k || (k > NV_PROJECTION_DIM && k != NV_QWEN_FF && k != NV_BIG_FF) ||
+    if (!n || n > NV_PROJECTION_DIM || !k ||
+        (k > NV_PROJECTION_DIM && k != NV_QWEN_FF && k != NV_BIG_FF &&
+         !(format == NV_PROJECTION_Q8 && n == nv_q8dot_rows(k))) ||
         format > NV_PROJECTION_Q8 ||
         ((format == NV_PROJECTION_Q4 || format == NV_PROJECTION_Q8) && k % 32) ||
         ((format == NV_PROJECTION_Q4_K || format == NV_PROJECTION_Q6_K) && k % 256))
@@ -106,6 +109,22 @@ static inline uint32_t nv_projection_bytes(uint64_t n, uint64_t k, uint64_t form
     return bytes <= NV_PROJECTION_BYTES ? (uint32_t)bytes : 0;
 }
 
+/* Only fully packed BF16 tiles can be stored. They are never valid
+ * decoder pieces or operands of the FP32-input projection operation. */
+static inline uint32_t nv_store_bytes(uint64_t n, uint64_t k, uint64_t format)
+{
+    if (format == NV_PROJECTION_BF16)
+        return n && n == nv_bf16dot_rows(k) ? 1u << 20 : 0;
+    return nv_projection_bytes(n, k, format);
+}
+
+/* These exact shapes do not overlap. Use after nv_dot_window_bytes. */
+static inline uint32_t nv_dot_format(uint64_t n, uint64_t k)
+{
+    return n == nv_bf16dot_rows(k) ? NV_PROJECTION_BF16 :
+           n == nv_q8dot_rows(k) ? NV_PROJECTION_Q8 : NV_PROJECTION_Q4_K;
+}
+
 /* Q4_K gate/up and vocabulary tiles share one packed input. Down
  * projections receive a distinct Q8_K input for each selected expert. */
 static inline uint32_t nv_dot_input_bytes(uint64_t n, uint64_t k, uint64_t count)
@@ -116,17 +135,20 @@ static inline uint32_t nv_dot_input_bytes(uint64_t n, uint64_t k, uint64_t count
         return 8 * 292;
     if (n == 2048 && k == 512 && count <= NV_EXPERT_ROUTES)
         return count * 2 * 292;
-    if (n == 960 && k == 2048)
-        return 64 * 34;
+    if (n && n == nv_q8dot_rows(k))
+        return k / 32 * 34;
+    if (n && n == nv_bf16dot_rows(k))
+        return k * 2;
     return 0;
 }
 
-/* A dense window applies the same handle list to each Q8_0 column.
+/* A dense window applies the same handle list to each Q8_0 or BF16 column.
  * Both the table and the packed results have one entry per pair. */
 static inline uint32_t nv_dot_window_bytes(uint64_t n, uint64_t k, uint64_t count, unsigned columns)
 {
     if (!columns || columns > NV_CHAIN_TOKENS ||
-        (columns != 1 && n != 960) || count > NV_DOT_BATCH / columns)
+        (columns != 1 && nv_dot_format(n, k) == NV_PROJECTION_Q4_K) ||
+        count > NV_DOT_BATCH / columns)
         return 0;
     return nv_dot_input_bytes(n, k, count) * columns;
 }

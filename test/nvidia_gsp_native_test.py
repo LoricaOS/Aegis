@@ -27,16 +27,16 @@ void arch_pause(void);
 #define SPACE 0xcf000003u
 #define TOKEN 0x400d002au
 #ifdef CONFIG_NVIDIA_INFERENCE
-#define VIDEO_BYTES (6752ull << 20)
-#define COMPUTE_OFFSET (6768ull << 20)
+#define VIDEO_BYTES (7776ull << 20)
+#define COMPUTE_OFFSET (7792ull << 20)
 #else
 #define VIDEO_BYTES (30u << 20)
 #define COMPUTE_OFFSET (32ull << 20)
 #endif
 #ifdef CONFIG_NVIDIA_COMPUTE_TEST
 #ifdef CONFIG_NVIDIA_INFERENCE
-#define PT_PAGES 3514
-#define PT_EXTENTS 220
+#define PT_PAGES 4028
+#define PT_EXTENTS 252
 #else
 #define PT_PAGES 261
 #define PT_EXTENTS 17

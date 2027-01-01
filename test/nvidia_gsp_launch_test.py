@@ -101,7 +101,8 @@ static void gemm(enum nv_gsp_program op, uint32_t m, uint32_t n, uint32_t k, uin
     if (op == NV_GSP_Q4GDN) result = 32*128*(128+(n&255))*4;
     if (op == NV_GSP_Q4ATTN) result = m*256*4;
     if (op == NV_GSP_Q4ACT) result = (n/512)*2*292;
-    int routed = (op == NV_GSP_Q4DOT || op == NV_GSP_Q8DOT) && m >= NV_DOT_ROUTED;
+    int routed = (op == NV_GSP_Q4DOT || op == NV_GSP_Q8DOT || op == NV_GSP_BF16DOT) &&
+                 m >= NV_DOT_ROUTED;
     if (routed) result = n*4;
     unsigned height = op == NV_GSP_BIAS ? m : 1;
     if (op == NV_GSP_SPLIT64 || op == NV_GSP_SPLIT128) {
@@ -225,6 +226,46 @@ static void check_packed_dot(void)
         for (unsigned count = c; count <= 64; count += c)
             gemm(NV_GSP_Q8DOT, 1+c, count*960, 2048, count*60, 34*64*c, count*8,
                  sizeof(nv_q8dot_code), NV_Q8DOT_REGISTERS);
+    for (unsigned u = 2; u <= 5; ++u) {
+        unsigned rows = 960 / u;
+        gemm(NV_GSP_Q8DOT, 1, rows, u*2048, 60/u, u*2176, 960*2176,
+             sizeof(nv_q8dot_code), NV_Q8DOT_REGISTERS);
+        for (unsigned c = 2; c <= 9; ++c) {
+            unsigned pairs = (64/c)*c;
+            gemm(NV_GSP_Q8DOT, 1+c, pairs*rows, u*2048, pairs*60/u, u*2176*c, pairs*8,
+                 sizeof(nv_q8dot_code), NV_Q8DOT_REGISTERS);
+        }
+        uint32_t sizes[3];
+        assert(!nv_gsp_gemm_sizes(NV_GSP_Q8DOT, 1, rows-1, u*2048, sizes));
+        assert(!nv_gsp_gemm_sizes(NV_GSP_Q8DOT, 1, rows, u*2048-1, sizes));
+        assert(!nv_gsp_gemm_sizes(NV_GSP_Q8DOT, 1, 65*rows, u*2048, sizes));
+    }
+    gemm(NV_GSP_Q8DOT, 1, 960, 256, 60, 272, 960*272,
+         sizeof(nv_q8dot_code), NV_Q8DOT_REGISTERS);
+    gemm(NV_GSP_Q8DOT, 9, 64*960, 256, 64*60, 272*8, 64*8,
+         sizeof(nv_q8dot_code), NV_Q8DOT_REGISTERS);
+    {
+        uint32_t sizes[3];
+        assert(!nv_gsp_gemm_sizes(NV_GSP_Q8DOT, 1, 959, 256, sizes));
+        assert(!nv_gsp_gemm_sizes(NV_GSP_Q8DOT, 1, 960, 257, sizes));
+    }
+    check_image(NV_GSP_BF16DOT, nv_bf16dot_code, sizeof(nv_bf16dot_code));
+    for (unsigned k = 256; k <= 8192; k *= 32) {
+        unsigned rows = 524288 / k;
+        gemm(NV_GSP_BF16DOT, 1, rows, k, rows/4, k*2, 1<<20,
+             sizeof(nv_bf16dot_code), NV_BF16DOT_REGISTERS);
+        for (unsigned c = 1; c <= 9; ++c) {
+            unsigned pairs = (64/c)*c;
+            gemm(NV_GSP_BF16DOT, 1+c, pairs*rows, k, pairs*rows/4, k*2*c, pairs*8,
+                 sizeof(nv_bf16dot_code), NV_BF16DOT_REGISTERS);
+        }
+        uint32_t sizes[3];
+        assert(!nv_gsp_gemm_sizes(NV_GSP_BF16DOT, 1, rows-1, k, sizes));
+        assert(!nv_gsp_gemm_sizes(NV_GSP_BF16DOT, 1, rows, k+1, sizes));
+        assert(!nv_gsp_gemm_sizes(NV_GSP_BF16DOT, 1, 65*rows, k, sizes));
+        assert(!nv_gsp_gemm_sizes(NV_GSP_BF16DOT, 10, 35*rows, k, sizes));
+        assert(!nv_gsp_gemm_sizes(NV_GSP_BF16DOT, 11, 40*rows, k, sizes));
+    }
     check_image(NV_GSP_Q4DOT, nv_q4dot_code, sizeof(nv_q4dot_code));
     gemm(NV_GSP_Q4DOT, 1, 512, 2048, 32, 292*8, 512*8*144,
          sizeof(nv_q4dot_code), NV_Q4DOT_REGISTERS);

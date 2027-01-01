@@ -1,4 +1,5 @@
-// Q8_0 weights x Q8_0 activation. Each dense tile has 960 x 2048 values.
+// Q8_0 weights x Q8_0 activation. Each tile holds 960 * 2048 values
+// except for compact 960 * 256 hyperconnection tiles.
 // Reproduce GGML AVX2's eight signed dot products and FMA reduction.
 .version 8.7
 .target sm_120
@@ -14,8 +15,8 @@
 )
 .reqntid 128, 1, 1
 {
-    .reg .pred %outside, %more, %leader, %direct;
-    .reg .u32 %mode, %tile;
+    .reg .pred %outside, %more, %leader, %direct, %compact;
+    .reg .u32 %mode, %tile, %width, %units;
     .reg .u32 %thread, %cta, %lane, %row, %rows, %bytes, %pairs, %mask;
     .reg .u64 %a, %w, %c, %ax, %wx, %entry;
     .reg .u32 %al, %ah, %wl, %wh, %qa, %qw;
@@ -36,25 +37,32 @@
     ld.param.u64 %w, [rhs];
     ld.param.u64 %c, [dst];
     mad.wide.u32 %c, %row, 4, %c;
-    // Each 960-row tile uses 60 complete CTAs. In routed mode the
-    // output keeps the global row, but the weight address is tile-local.
+    // A CTA consumes k / 2048 units of a 60-unit weight tile. Supported
+    // widths divide 60 exactly, so no block crosses a tile boundary.
     // The low 40 bits are the weight VA. The remaining bits select
     // the activation column by byte offset, zero for a single column.
     ld.param.u32 %mode, [m];
+    ld.param.u32 %width, [k];
     setp.eq.u32 %direct, %mode, 1;
     @%direct bra.uni matrix;
-    // ceil(2^32 / 60). With at most 3840 CTAs, the rounding error
+    // ceil(2^32 / 60). With fewer than 3840 units, the rounding error
     // before truncation is below 3840/2^32, safely less than 1/60.
-    mul.hi.u32 %tile, %cta, 0x04444445;
+    shr.u32 %units, %width, 11;
+    setp.eq.u32 %compact, %width, 256;
+    @%compact mov.u32 %units, 1;
+    mul.lo.u32 %units, %cta, %units;
+    mul.hi.u32 %tile, %units, 0x04444445;
     mad.wide.u32 %w, %tile, 8, %w;
     ld.global.u64 %entry, [%w];
     and.b64 %w, %entry, 0xffffffffff;
     shr.u64 %ax, %entry, 40;
     add.u64 %a, %a, %ax;
-    mad.lo.s32 %row, %tile, -960, %row;
+    // Keep the global row for the output and subtract the preceding
+    // tiles from its byte offset when addressing the weight matrix.
+    @%compact mad.wide.s32 %w, %tile, -261120, %w;
+    @!%compact mad.wide.s32 %w, %tile, -2088960, %w;
 matrix:
-    ld.param.u32 %pairs, [k];
-    shr.u32 %pairs, %pairs, 6;
+    shr.u32 %pairs, %width, 6;
     mul.lo.u32 %bytes, %pairs, 68;
     mad.wide.u32 %w, %row, %bytes, %w;
     mad.wide.u32 %ax, %lane, 4, %a;
@@ -63,6 +71,8 @@ matrix:
 
 pair:
     .pragma "nounroll";
+    // Read 4 independent pairs per iteration. Keep FFMA ordering
+    // unchanged while the SM overlaps the next pair's memory reads.
     // The first 34-byte block's codes are only halfword aligned.
     ld.global.b16 %ha, [%a];
     ld.global.b16 %hw, [%w];
@@ -90,13 +100,92 @@ pair:
     cvt.f32.f16 %dw, %hw;
     mul.rn.f32 %scale, %da, %dw;
     fma.rn.f32 %sum, %scale, %v, %sum;
-    add.u64 %a, %a, 68;
-    add.u64 %w, %w, 68;
-    add.u64 %ax, %ax, 68;
-    add.u64 %wx, %wx, 68;
-    sub.u32 %pairs, %pairs, 1;
+
+    ld.global.b16 %ha, [%a+68];
+    ld.global.b16 %hw, [%w+68];
+    ld.global.u16 %al, [%ax+70];
+    ld.global.u16 %ah, [%ax+72];
+    ld.global.u16 %wl, [%wx+70];
+    ld.global.u16 %wh, [%wx+72];
+    bfi.b32 %qa, %ah, %al, 16, 16;
+    bfi.b32 %qw, %wh, %wl, 16, 16;
+    dp4a.s32.s32 %dot, %qw, %qa, 0;
+    cvt.rn.f32.s32 %v, %dot;
+    cvt.f32.f16 %da, %ha;
+    cvt.f32.f16 %dw, %hw;
+    mul.rn.f32 %scale, %da, %dw;
+    fma.rn.f32 %sum, %scale, %v, %sum;
+
+    ld.global.b16 %ha, [%a+102];
+    ld.global.b16 %hw, [%w+102];
+    ld.global.u32 %qa, [%ax+104];
+    ld.global.u32 %qw, [%wx+104];
+    dp4a.s32.s32 %dot, %qw, %qa, 0;
+    cvt.rn.f32.s32 %v, %dot;
+    cvt.f32.f16 %da, %ha;
+    cvt.f32.f16 %dw, %hw;
+    mul.rn.f32 %scale, %da, %dw;
+    fma.rn.f32 %sum, %scale, %v, %sum;
+
+    ld.global.b16 %ha, [%a+136];
+    ld.global.b16 %hw, [%w+136];
+    ld.global.u16 %al, [%ax+138];
+    ld.global.u16 %ah, [%ax+140];
+    ld.global.u16 %wl, [%wx+138];
+    ld.global.u16 %wh, [%wx+140];
+    bfi.b32 %qa, %ah, %al, 16, 16;
+    bfi.b32 %qw, %wh, %wl, 16, 16;
+    dp4a.s32.s32 %dot, %qw, %qa, 0;
+    cvt.rn.f32.s32 %v, %dot;
+    cvt.f32.f16 %da, %ha;
+    cvt.f32.f16 %dw, %hw;
+    mul.rn.f32 %scale, %da, %dw;
+    fma.rn.f32 %sum, %scale, %v, %sum;
+
+    ld.global.b16 %ha, [%a+170];
+    ld.global.b16 %hw, [%w+170];
+    ld.global.u32 %qa, [%ax+172];
+    ld.global.u32 %qw, [%wx+172];
+    dp4a.s32.s32 %dot, %qw, %qa, 0;
+    cvt.rn.f32.s32 %v, %dot;
+    cvt.f32.f16 %da, %ha;
+    cvt.f32.f16 %dw, %hw;
+    mul.rn.f32 %scale, %da, %dw;
+    fma.rn.f32 %sum, %scale, %v, %sum;
+
+    ld.global.b16 %ha, [%a+204];
+    ld.global.b16 %hw, [%w+204];
+    ld.global.u16 %al, [%ax+206];
+    ld.global.u16 %ah, [%ax+208];
+    ld.global.u16 %wl, [%wx+206];
+    ld.global.u16 %wh, [%wx+208];
+    bfi.b32 %qa, %ah, %al, 16, 16;
+    bfi.b32 %qw, %wh, %wl, 16, 16;
+    dp4a.s32.s32 %dot, %qw, %qa, 0;
+    cvt.rn.f32.s32 %v, %dot;
+    cvt.f32.f16 %da, %ha;
+    cvt.f32.f16 %dw, %hw;
+    mul.rn.f32 %scale, %da, %dw;
+    fma.rn.f32 %sum, %scale, %v, %sum;
+
+    ld.global.b16 %ha, [%a+238];
+    ld.global.b16 %hw, [%w+238];
+    ld.global.u32 %qa, [%ax+240];
+    ld.global.u32 %qw, [%wx+240];
+    dp4a.s32.s32 %dot, %qw, %qa, 0;
+    cvt.rn.f32.s32 %v, %dot;
+    cvt.f32.f16 %da, %ha;
+    cvt.f32.f16 %dw, %hw;
+    mul.rn.f32 %scale, %da, %dw;
+    fma.rn.f32 %sum, %scale, %v, %sum;
+
+    add.u64 %a, %a, 272;
+    add.u64 %w, %w, 272;
+    add.u64 %ax, %ax, 272;
+    add.u64 %wx, %wx, 272;
+    sub.u32 %pairs, %pairs, 4;
     setp.ne.u32 %more, %pairs, 0;
-    @%more bra pair;
+    @%more bra.uni pair;
 
     shfl.sync.bfly.b32 %other, %sum, 4, 31, %mask;
     add.rn.f32 %sum, %sum, %other;

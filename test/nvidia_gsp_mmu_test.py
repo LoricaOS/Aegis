@@ -18,7 +18,7 @@ void arch_pause(void);
 #define BASE_VA 0x1000000000ULL
 
 #ifdef CONFIG_NVIDIA_INFERENCE
-enum { leaves = 3496, pd0_pages = 14 };
+enum { leaves = 4008, pd0_pages = 16 };
 #elif defined(CONFIG_NVIDIA_COMPUTE_TEST)
 enum { leaves = 256, pd0_pages = 1 };
 #else
@@ -68,11 +68,11 @@ static void tables(void)
 #ifdef CONFIG_NVIDIA_INFERENCE
     /* The copy queue precedes a single VRAM allocation. The 4 GiB
      * boundary lies inside the FP16 weight mapping. */
-    const uint64_t bytes = 6752ull << 20, host = 640 * 1024;
+    const uint64_t bytes = 7776ull << 20, host = 640 * 1024;
     struct nv_gsp_map device[] = {
         {BASE_VA, RAM_PA, host, 1},
         {BASE_VA + host, ROOT_PA - 65536 - bytes, bytes, 0},
-        {BASE_VA + (6768ull << 20), RAM_PA + host + 65536, 65536, 1},
+        {BASE_VA + (7792ull << 20), RAM_PA + host + 65536, 65536, 1},
     };
     assert(nv_gsp_mmu_build(pt, ROOT_PA, device, 3));
     for (unsigned i = 0; i < host / 4096; ++i)
@@ -80,7 +80,7 @@ static void tables(void)
     for (unsigned i = 0; i < bytes / 4096; ++i)
         assert(pt[leaf + host / 4096 + i] == device[1].pa + 4096ull*i + 0x681);
     assert(!pt[leaf + (host + bytes) / 4096]);
-    assert(pt[leaf + 6768 * 256] == RAM_PA + host + 65536 + 0x68d);
+    assert(pt[leaf + 7792 * 256] == RAM_PA + host + 65536 + 0x68d);
 
     /* A second mapping cannot alias the tail even above 4 GiB. */
     device[2].sysmem = 0;
@@ -221,4 +221,4 @@ for profile in ([], compute, [*compute, "-DCONFIG_NVIDIA_INFERENCE=1"]):
     run_host_c(HARNESS, "-O2", "-fsanitize=undefined", "-fno-sanitize-recover=all",
                "-DCONFIG_NVIDIA_GSP_TEST=1", *profile, f"-I{kernel / 'drivers'}",
                f"-I{kernel / 'core'}", f"-I{kernel / 'arch/x86_64'}")
-print("GB205 32/512/6992 MiB MMU v3 tables, aperture bounds, directory controls and TLB flush passed")
+print("GB205 32/512/8016 MiB MMU v3 tables, aperture bounds, directory controls and TLB flush passed")

@@ -210,7 +210,9 @@ config NVIDIA_INFERENCE
 	  operation at a time in an isolated GB205 guest. Only programs with
 	  the explicit COMPUTE capability can submit operands. The firmware
 	  worker owns all GPU addresses, command buffers and program selection.
-	  Keep up to 1 GiB of model tiles and 448 MiB of KV history in VRAM.
+	  Reserve 7,776 MiB of contiguous VRAM. The model heap holds 1 GiB
+	  of general tiles and another 1,536 MiB for Q8_0 and BF16 tiles.
+	  The decoder can keep up to 448 MiB of KV history in VRAM.
 	  Run Llama or Qwen2.5 (0.5B and 1.5B) decoding and optional greedy
 	  token selection on the GPU. Qwen contexts support up to 8192 tokens.
 	  This replaces periodic diagnostic traffic in this profile.

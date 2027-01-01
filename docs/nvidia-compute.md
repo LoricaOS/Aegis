@@ -35,7 +35,7 @@ hashes and channel release. It also checks the copy worker through shutdown.
 Aegis queries R570 for graphics buffer sizes, reserves contiguous VRAM
 from the guest's pool and installs the mappings in a private GPU address
 window. The compute diagnostic uses 512 MiB of address space. The
-inference profile uses 6,992 MiB. A temporary unscheduled channel creates
+inference profile uses 8,016 MiB. A temporary unscheduled channel creates
 the firmware's initial graphics context. A second channel gets its own main and patch
 buffers, shares the global buffers and binds BLACKWELL_COMPUTE_B.
 See [context setup](../kernel/drivers/nvidia/gsp_compute_rm.c),
@@ -230,6 +230,7 @@ stride, including the final partial tile.
 | 2 | Q4_K, N rows of K/256 blocks of 144 bytes | Input × transpose(W) |
 | 3 | Q6_K, N rows of K/256 blocks of 210 bytes | Input × transpose(W) |
 | 4 | Q8_0, N rows of K/32 blocks of 34 bytes | Input × transpose(W) |
+| 5 | BF16, 1 MiB tile | Store with 527, project with 532 |
 
 Packed rows require whole blocks. The [Q4_0](../tools/nvidia-q4_0.ptx),
 [Q4_K](../tools/nvidia-q4_k.ptx) and [Q6_K](../tools/nvidia-q6_k.ptx)
@@ -268,7 +269,7 @@ immutable. Replaceable tiles cannot be bound into a decoder.
 For an expert projection with Q8_K activations, use format `0x302`
 with N × K of 512 × 2048 or 2048 × 512. The input has 292 bytes per
 256 elements. For Q8_0 output weights and Q8_0 activations, use `0x204`
-with N × K of 960 × 2048 and 34 bytes per 32 elements. The `0x200`
+with one of the Q8_0 shapes below and 34 bytes per 32 elements. The `0x200`
 flag applies only to the activation in this call and is omitted on stores.
 The packed shaders follow the AVX2 integer grouping and reduction order.
 
@@ -283,19 +284,24 @@ list of uint32 handles of matching shape and format.
 | 512 × 2048 | Replaceable Q4_K | One shared 2,336-byte Q8_K vector | 16 |
 | 2048 × 512 | Replaceable Q4_K | One 584-byte Q8_K vector per handle | 8 |
 | 960 × 2048 | Q8_0 | One shared 2,176-byte Q8_0 vector | 64 |
+| 960 × 256 | Q8_0 | One shared 272-byte Q8_0 vector | 64 |
+| 480 × 4096, 320 × 6144, 240 × 8192, 192 × 10240 | Q8_0 | One shared Q8_0 vector of K/32 blocks | 64 |
+| 2048 × 256, 64 × 8192 | BF16 | One shared BF16 vector of K values | 64 |
 
-Each Q8_0 group runs in one grid. Tiles at consecutive GPU addresses
+Store BF16 weights using format 5 with null input and output. The group
+call infers the format from N and K and checks every handle against it.
+Each Q8_0 or BF16 group runs in one grid. Tiles at consecutive GPU addresses
 form one larger matrix. For gaps, repeated handles or reordered tiles,
 the worker appends one 8-byte GPU address per tile to the shared input
 upload. The grid reads the tiles in caller order.
 
-For two to nine Q8_0 columns, pass `(columns << 32) | count` as the
+For two to nine Q8_0 or BF16 columns, pass `(columns << 32) | count` as the
 last argument using a 64-bit shift. The handle array still has `count`
 entries. Supply one packed input per column. The driver repeats the
 resolved handles in a routing table with a 40-bit weight address and
 a 24-bit input byte offset. The product of the two counts may not
 exceed 64. Success returns this product and writes FP32 output in
-[column, handle, 960] order. The original one-column form keeps the
+[column, handle, N] order. The original one-column form keeps the
 high word zero. The Q4_K shapes do not take this extension.
 
 Grouped Q4_K tiles with a common input and consecutive GPU addresses
@@ -341,13 +347,13 @@ error.
 
 The regular store-only form also accepts K = 4,864 or 8,960 for the Qwen down projection.
 Only a decoder step can consume these wider tiles. Direct projections
-still use activation vectors of at most 4,096 elements.
+with FP32 input still use activation vectors of at most 4,096 elements.
 
-The inference profile reserves 6,752 MiB of contiguous VRAM. The copy
-engine uses a 2,080 MiB heap with 32-bit offsets. One owner can store
+The inference profile reserves 7,776 MiB of contiguous VRAM. The copy
+engine uses a 3,104 MiB heap with 32-bit offsets. One owner can store
 up to 4,096 immutable tiles, each aligned to 256 bytes. The first
-1,024 MiB of model storage accept all formats. Only Q8_0 tiles may
-extend into the final 512 MiB. The FP32 key/value history uses up to
+1,024 MiB of model storage accept all formats. Q8_0 and BF16 tiles can
+extend into the final 1,536 MiB. The FP32 key/value history uses up to
 448 MiB, leaving 96 MiB for programs and scratch space, including
 512-row batches.
 
@@ -416,22 +422,22 @@ eligible tiles get both views even when mixed-precision prefill is off.
 The hybrid profile instead uses two 2,304 MiB heaps within that same
 4,672 MiB span. Each heap holds 4,096 replaceable expert matrices. The
 slot index selects a bank and a 32-bit offset within that bank. The
-ordinary model area holds up to 771 Q8_0 tiles of 960 × 2048 values
+ordinary model area holds up to 1,285 Q8_0 tiles of 960 × 2048 values
 for vocabulary and attention projections. Release the
 model before switching between expert slots and packed Q4_0 views.
 
-The private GPU virtual address window spans 6,992 MiB. Four upper
-directory pages, 14 PD0 pages and 3,496 leaf tables require 3,514
-pages, rounded up to 220 physical 64 KiB extents.
+The private GPU virtual address window spans 8,016 MiB. Four upper
+directory pages, 16 PD0 pages and 4,008 leaf tables require 4,028
+pages, rounded up to 252 physical 64 KiB extents.
 
 | GPU virtual base | Use | Size |
 | --- | --- | ---: |
-| `0x1000000000` | Coherent copy queue | 64 KiB |
-| `0x1000010000` | Copy engine heap | 2,080 MiB |
-| `0x1082010000` | Compact Q4_0 blocks | 1,024 MiB |
-| `0x10c2010000` | FP16 panels | 3,648 MiB |
-| `0x11a7000000` | Compute host area | 32 MiB window |
-| `0x11a9000000` | Graphics contexts | 192 MiB window |
+| `0x1000000000` | Coherent copy queue and staging | 640 KiB |
+| `0x10000a0000` | Copy engine heap | 3,104 MiB |
+| `0x10c20a0000` | Compact Q4_0 blocks | 1,024 MiB |
+| `0x11020a0000` | FP16 panels | 3,648 MiB |
+| `0x11e7000000` | Compute host area | 32 MiB window |
+| `0x11e9000000` | Graphics contexts | 192 MiB window |
 
 A separate scratch tile supports
 `syscall(526, input, weights, output, n, k, format)` for streamed formats
@@ -780,15 +786,17 @@ uses 1,280 bytes and 40 registers per thread. Both run 128 threads per block.
 `combine.cubin`.
 Each uses 128 threads per block.
 
-The [Q8_0 dot product](../tools/nvidia-q8dot.ptx) uses 1,536 instruction
-bytes and 26 registers per thread. Each tile uses 60 thread blocks of
-16 rows each. All tiles share the same activation vector.
+The [Q8_0 dot product](../tools/nvidia-q8dot.ptx) uses 2,816 instruction
+bytes and 38 registers per thread. Each thread block evaluates 16 rows.
+The [BF16 dot product](../tools/nvidia-bf16dot.ptx) uses 1,408 instruction
+bytes and 19 registers per thread. It accumulates in FP32 across 32 lanes
+per row and evaluates four rows per thread block.
 
 The [expert activation program](../tools/nvidia-q4act.ptx) takes 4,736
 instruction bytes and 22 registers per thread. It launches two blocks per route,
 each packing 256 SwiGLU results into a Q8_K block of 292 bytes. The
-[expert dot product](../tools/nvidia-q4dot.ptx) uses 2,304 instruction
-bytes and 32 registers per thread. Each thread block evaluates 16 rows.
+[expert dot product](../tools/nvidia-q4dot.ptx) uses 2,688 instruction
+bytes and 39 registers per thread. Each thread block evaluates 16 rows.
 In routed mode it fetches the matrix address from the worker's table.
 Gate and up use 32 thread blocks per matrix. Down uses 128 and advances
 the activation pointer by 584 bytes per route.

@@ -205,8 +205,9 @@ int nv_gsp_live_project(struct nv_projection *job)
     const int hybrid = job->op == NV_DOT_GROUP || job->op == NV_EXPERT_CHAIN ||
                        job->op == NV_Q4_ATTENTION || job->op == NV_GDN_SEED ||
                        job->op == NV_GDN_ADVANCE || job->op == NV_GDN_DOWNLOAD ||
-                       (job->op == NV_STORE && (job->expert_slot ||
-                        (job->format == NV_PROJECTION_Q8 && job->n == 960 && job->k == 2048)));
+                       (job->op == NV_STORE && (job->expert_slot || job->format == NV_PROJECTION_BF16)) ||
+                       ((job->op == NV_STORE || (job->op == NV_UPLOAD && job->packed_input)) &&
+                        job->format == NV_PROJECTION_Q8 && job->n == nv_q8dot_rows(job->k));
     struct nv_region stage = hybrid ? live.bulk : live.stage;
     uint8_t *data = live.data + (stage.buffer.va - live.stage.buffer.va);
     if (!nv_gsp_project(&live.queue, &live.video, stage, data, job))

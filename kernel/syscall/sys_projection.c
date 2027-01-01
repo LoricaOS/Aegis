@@ -101,7 +101,7 @@ uint64_t sys_projection(uint64_t input, uint64_t weights, uint64_t output,
         if (format == (EXPERT_SLOT | NV_PROJECTION_Q4_K) &&
             ((n == 512 && k == 2048) || (n == 2048 && k == 512)))
             input_bytes = k / 256 * 292;
-        else if (format == NV_PROJECTION_Q8 && n == 960 && k == 2048)
+        else if (format == NV_PROJECTION_Q8 && n && n == nv_q8dot_rows(k))
             input_bytes = k / 32 * 34;
         else
             return SYS_ERR(EINVAL);
@@ -111,9 +111,9 @@ uint64_t sys_projection(uint64_t input, uint64_t weights, uint64_t output,
         return SYS_ERR(EINVAL);
     int store = resident && weights && !input && !output && (!handle || expert);
     uint32_t type = expert ? NV_PROJECTION_Q4_K : format;
-    uint32_t bytes = nv_projection_bytes(n, k, type);
+    uint32_t bytes = store ? nv_store_bytes(n, k, type) : nv_projection_bytes(n, k, type);
     if (!release) {
-        if (!bytes || (!store && k > NV_PROJECTION_DIM) ||
+        if (!bytes || (!store && !packed && k > NV_PROJECTION_DIM) ||
             (!resident && (handle || format > NV_PROJECTION_FP32)) ||
             (resident && !store && (!!handle == !!weights)))
             return SYS_ERR(EINVAL);
@@ -222,8 +222,8 @@ static uint64_t project_group(uint64_t activations, uint64_t handles, uint64_t d
     job->op = chain ? NV_EXPERT_CHAIN : NV_DOT_GROUP;
     job->n = n;
     job->k = k;
-    job->expert_slot = n != 960;
-    job->format = job->expert_slot ? NV_PROJECTION_Q4_K : NV_PROJECTION_Q8;
+    job->format = chain ? NV_PROJECTION_Q4_K : nv_dot_format(n, k);
+    job->expert_slot = job->format == NV_PROJECTION_Q4_K;
     job->packed_input = 1;
     job->group.count = count;
     job->group.tokens = tokens;
@@ -449,7 +449,7 @@ static int bind_decoder(struct nv_projection *job, uint64_t address)
             if (!handle || last_handle - handle >= model.count)
                 return -ENOENT;
             struct weight_tile t = model.tiles[model.count - 1 - (last_handle - handle)];
-            if (t.k != k || !t.n || t.n > remaining || (t.format & EXPERT_SLOT))
+            if (t.k != k || !t.n || t.n > remaining || t.format > NV_PROJECTION_Q8)
                 return -EINVAL;
             d->tiles[next++] = t;
             remaining -= t.n;

@@ -14,7 +14,7 @@
  * extent. Nine additional coherent extents fit the largest resident
  * expert result, keeping a single fence for a full verification. */
 #define NV_CE_BULK_BYTES      (9u * 65536u)
-#define NV_GSP_VIDEO_BYTES    (2080u << 20)
+#define NV_GSP_VIDEO_BYTES    (3104u << 20)
 #define NV_GSP_PACKED_BYTES   (1024ull << 20)
 #define NV_GSP_EXPANDED_BYTES (3648ull << 20)
 #else

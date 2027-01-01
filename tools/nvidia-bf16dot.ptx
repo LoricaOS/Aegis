@@ -1,0 +1,93 @@
+// GGML's AVX2 BF16 dot: 32 independent FP32 streams, reduced in a
+// fixed binary tree. One warp per row, four rows per block. A tile
+// holds 64 x 8192 or 2048 x 256 elements (1 MiB).
+.version 8.7
+.target sm_120
+.address_size 64
+
+.visible .entry aegis_bf16dot(
+    .param .u64 lhs,
+    .param .u64 rhs,
+    .param .u64 dst,
+    .param .u32 m,
+    .param .u32 n,
+    .param .u32 k
+)
+.reqntid 128, 1, 1
+{
+    .reg .pred %direct, %more, %leader;
+    .reg .u32 %thread, %cta, %lane, %row, %width, %mode, %offset, %tile, %chunks;
+    .reg .u64 %a, %w, %c, %entry, %column;
+    .reg .b16 %av<4>, %wv<4>;
+    .reg .f32 %x<4>, %y<4>, %sum, %other;
+
+    mov.u32 %thread, %tid.x;
+    mov.u32 %cta, %ctaid.x;
+    and.b32 %lane, %thread, 31;
+    shr.u32 %row, %thread, 5;
+    mad.lo.u32 %row, %cta, 4, %row;
+    ld.param.u64 %a, [lhs];
+    ld.param.u64 %w, [rhs];
+    ld.param.u64 %c, [dst];
+    ld.param.u32 %mode, [m];
+    ld.param.u32 %width, [k];
+    mad.wide.u32 %c, %row, 4, %c;
+    mad.lo.u32 %offset, %row, %width, %lane;
+    setp.eq.u32 %direct, %mode, 1;
+    @%direct bra.uni matrix;
+    // Route by 512K-element tile. Low 40 bits hold the resolved weight
+    // address. Upper bits hold the activation column's byte offset.
+    shr.u32 %tile, %offset, 19;
+    and.b32 %offset, %offset, 0x7ffff;
+    mad.wide.u32 %w, %tile, 8, %w;
+    ld.global.u64 %entry, [%w];
+    and.b64 %w, %entry, 0xffffffffff;
+    shr.u64 %column, %entry, 40;
+    add.u64 %a, %a, %column;
+matrix:
+    mad.wide.u32 %w, %offset, 2, %w;
+    mad.wide.u32 %a, %lane, 2, %a;
+    shr.u32 %chunks, %width, 7;
+    mov.f32 %sum, 0f00000000;
+chunk:
+    .pragma "nounroll";
+    ld.global.b16 %av0, [%a];
+    ld.global.b16 %wv0, [%w];
+    ld.global.b16 %av1, [%a+64];
+    ld.global.b16 %wv1, [%w+64];
+    ld.global.b16 %av2, [%a+128];
+    ld.global.b16 %wv2, [%w+128];
+    ld.global.b16 %av3, [%a+192];
+    ld.global.b16 %wv3, [%w+192];
+    cvt.f32.bf16 %x0, %av0;
+    cvt.f32.bf16 %y0, %wv0;
+    cvt.f32.bf16 %x1, %av1;
+    cvt.f32.bf16 %y1, %wv1;
+    cvt.f32.bf16 %x2, %av2;
+    cvt.f32.bf16 %y2, %wv2;
+    cvt.f32.bf16 %x3, %av3;
+    cvt.f32.bf16 %y3, %wv3;
+    fma.rn.f32 %sum, %x0, %y0, %sum;
+    fma.rn.f32 %sum, %x1, %y1, %sum;
+    fma.rn.f32 %sum, %x2, %y2, %sum;
+    fma.rn.f32 %sum, %x3, %y3, %sum;
+    add.u64 %a, %a, 256;
+    add.u64 %w, %w, 256;
+    sub.u32 %chunks, %chunks, 1;
+    setp.ne.u32 %more, %chunks, 0;
+    @%more bra.uni chunk;
+
+    shfl.sync.down.b32 %other, %sum, 16, 31, 0xffffffff;
+    add.rn.f32 %sum, %sum, %other;
+    shfl.sync.down.b32 %other, %sum, 8, 31, 0xffffffff;
+    add.rn.f32 %sum, %sum, %other;
+    shfl.sync.down.b32 %other, %sum, 4, 31, 0xffffffff;
+    add.rn.f32 %sum, %sum, %other;
+    shfl.sync.down.b32 %other, %sum, 2, 31, 0xffffffff;
+    add.rn.f32 %sum, %sum, %other;
+    shfl.sync.down.b32 %other, %sum, 1, 31, 0xffffffff;
+    add.rn.f32 %sum, %sum, %other;
+    setp.eq.u32 %leader, %lane, 0;
+    @%leader st.global.f32 [%c], %sum;
+    ret;
+}

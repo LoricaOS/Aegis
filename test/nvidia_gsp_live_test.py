@@ -47,7 +47,7 @@ int nv_gsp_project(struct nv_ce_queue *q, struct nv_heap *video, struct nv_regio
 int nv_gsp_project_close(struct nv_heap *video, int failed)
 {
     assert(video == &live.video && failed == live.failed);
-    assert(video->base == dev && video->end == dev + (2080ull << 20));
+    assert(video->base == dev && video->end == dev + (3104ull << 20));
     return 1;
 }
 #endif
@@ -308,9 +308,18 @@ int main(void)
     }
     job.op = NV_STORE;
     job.format = NV_PROJECTION_Q8;
-    job.n = 960;
-    job.k = 2048;
-    assert(nv_gsp_live_project(&job));
+    for (unsigned u = 1; u <= 5; ++u) {
+        job.n = 960 / u;
+        job.k = u*2048;
+        job.op = NV_STORE;
+        job.packed_input = 0;
+        assert(nv_gsp_live_project(&job));
+        job.op = NV_UPLOAD;
+        job.packed_input = 1;
+        assert(nv_gsp_live_project(&job));
+    }
+    job.op = NV_STORE;
+    job.packed_input = 0;
     job.format = NV_PROJECTION_Q4;
     assert(nv_gsp_live_project(&job));
     assert(host[0x2fff] == 0x31 && host[0x3000] == 0x55 &&
@@ -381,4 +390,4 @@ print("GB205 resident CAB5, 8 outstanding batches, 1040 submissions, 64-bit coun
 run_host_c(HARNESS, *flags, "-DCONFIG_NVIDIA_TENSOR_TEST")
 print("GB205 tensor stage loan, copy counter separation and shutdown passed")
 run_host_c(HARNESS, *flags, "-DCONFIG_NVIDIA_TENSOR_TEST", "-DCONFIG_NVIDIA_INFERENCE")
-print("GB205 2080 MiB copy heap and 6752 MiB compute mapping bounds passed")
+print("GB205 3104 MiB copy heap and 7776 MiB compute mapping bounds passed")

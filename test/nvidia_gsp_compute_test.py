@@ -51,8 +51,8 @@ static _Alignas(4096) uint8_t fb[8 << 20];
 static uint32_t reg, mmio[1024];
 static const uint64_t instance = sizeof(fb) - 65536;
 #ifdef CONFIG_NVIDIA_INFERENCE
-static const uint64_t sys = 0x11a7000000ull, context = 0x11a9000000ull;
-_Static_assert(NV_GSP_VIDEO_BYTES == 2080u << 20, "copy engine heap");
+static const uint64_t sys = 0x11e7000000ull, context = 0x11e9000000ull;
+_Static_assert(NV_GSP_VIDEO_BYTES == 3104u << 20, "copy engine heap");
 _Static_assert(NV_GSP_PACKED_BYTES == 1024ull << 20, "compact weights");
 _Static_assert(NV_GSP_EXPANDED_BYTES == 3648ull << 20, "expanded weights");
 #else

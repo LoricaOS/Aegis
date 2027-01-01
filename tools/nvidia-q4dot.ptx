@@ -14,7 +14,6 @@
     .param .u32 k
 )
 .reqntid 128, 1, 1
-.maxnreg 32
 {
     .reg .pred %out, %more, %higher, %leader, %direct, %down;
     .reg .u32 %mode, %tile, %bits, %rowmask;
@@ -116,7 +115,7 @@ block:
     mov.s32 %dot, 0;
     mov.u32 %j, 0;
 pair:
-    .pragma "nounroll";
+    // All four subblock pairs are independent integer dot products.
     ld.global.u32 %raw, [%aw+16];
     ld.global.s32 %x0, [%ax+4];
     ld.global.s32 %x1, [%ax+36];

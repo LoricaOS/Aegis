@@ -91,7 +91,8 @@ static int copy_from_user(void *dst, const void *src, size_t len) {
     if (projection && (projection->op == NV_DOT_GROUP || projection->op == NV_EXPERT_CHAIN) &&
         dst == projection->group.activations) {
         unsigned bytes = projection->op == NV_EXPERT_CHAIN ? 2336*expected_tokens :
-                         projection->n == 960 ? 2176*expected_tokens :
+                         projection->format == NV_PROJECTION_BF16 ? projection->k*2*expected_tokens :
+                         !projection->expert_slot ? projection->k/32*34*expected_tokens :
                          projection->n == 512 ? 2336 : 584*expected_count;
         assert(src == query && len == bytes);
     }
@@ -242,16 +243,18 @@ int nv_gsp_live_project(struct nv_projection *job) {
     if (job->op == NV_DOT_GROUP) {
         assert(job->group.count == expected_count && expected_count <= NV_DOT_BATCH);
         assert(job->group.tokens == expected_tokens && expected_count*expected_tokens <= NV_DOT_BATCH);
-        assert(job->packed_input && job->expert_slot == (job->n != 960));
-        assert(job->format == (job->n == 960 ? NV_PROJECTION_Q8 : NV_PROJECTION_Q4_K));
-        unsigned stride = job->n == 960 ? 2176 : 292*(job->k/256);
-        unsigned rows = job->n == 2048 ? expected_count : expected_tokens;
+        int bf16 = job->n*job->k == 524288;
+        int dense = bf16 || job->n*job->k == 960*2048 || (job->n == 960 && job->k == 256);
+        assert(job->packed_input && job->expert_slot == !dense);
+        assert(job->format == (bf16 ? NV_PROJECTION_BF16 : dense ? NV_PROJECTION_Q8 : NV_PROJECTION_Q4_K));
+        unsigned stride = bf16 ? job->k*2 : dense ? job->k/32*34 : 292*(job->k/256);
+        unsigned rows = !dense && job->n == 2048 ? expected_count : expected_tokens;
         assert(!memcmp(job->group.activations, query, stride*rows));
         for (unsigned i = 0; i < expected_count; ++i) {
             assert(job->group.offsets[i] == expected_offsets[i]);
             for (unsigned t = 0; t < expected_tokens; ++t)
                 for (unsigned j = 0; j < job->n; ++j)
-                    job->group.results[(t*expected_count+i)*job->n+j] = expected_offsets[i] + j + 960*t;
+                    job->group.results[(t*expected_count+i)*job->n+j] = expected_offsets[i] + j + job->n*t;
         }
         ++group_jobs;
         return 1;
@@ -943,23 +946,23 @@ static void group_test(void)
     assert(GROUP(512,2048,4) == 4);
     assert(release(first) == 0 && !model.count && !model.experts && !model.used);
 
-    /* 771 real dense tiles leave 24 KiB. Crossing the old 1 GiB bound
+    /* 1285 real dense tiles leave 40 KiB. Crossing the old 1 GiB bound
      * must not wrap a later packed or FP32 reservation's free space. */
     first = last_handle + 1;
-    for (unsigned i = 0; i < 771; ++i) {
+    for (unsigned i = 0; i < 1285; ++i) {
         assert(sys_projection(0,src,0,960,2048,NV_PROJECTION_Q8,1) == first+i);
         assert(projection->offset == i*960*64*34);
     }
-    assert(model.used == (1536u<<20) - 24576);
+    assert(model.used == (2560u<<20) - 40960);
     assert(sys_projection(0,src,0,16,896,NV_PROJECTION_Q4,1) == SYS_ERR(ENOSPC));
     assert(sys_projection(0,src,0,1,32,NV_PROJECTION_FP32,1) == SYS_ERR(ENOSPC));
     assert(sys_projection(0,src,0,960,2048,NV_PROJECTION_Q8,1) == SYS_ERR(ENOSPC));
-    assert(sys_projection(0,src,0,722,32,NV_PROJECTION_Q8,1) == first+771);
-    assert(model.used == 1536u<<20 && model.count == 772);
+    assert(sys_projection(0,src,0,1204,32,NV_PROJECTION_Q8,1) == first+1285);
+    assert(model.used == 2560u<<20 && model.count == 1286);
     assert(sys_projection(0,src,0,1,32,NV_PROJECTION_Q8,1) == SYS_ERR(ENOSPC));
-    ids[0] = first+770;
+    ids[0] = first+1284;
     expected_count = 1;
-    expected_offsets[0] = 770*960*64*34;
+    expected_offsets[0] = 1284u*960*64*34;
     assert(GROUP(960,2048,1) == 1);
 
     /* Dense windows resolve one handle list for all columns. Both
@@ -979,12 +982,12 @@ static void group_test(void)
         expected_tokens = cols;
         expected_count = 64/cols;
         for (unsigned i = 0; i < expected_count; ++i) {
-            unsigned tile = (i % 3 == 0) ? 770 : i;
+            unsigned tile = (i % 3 == 0) ? 1284 : i;
             ids[i] = first + tile;
             expected_offsets[i] = tile*960*2176;
         }
         uint32_t last = ids[expected_count-1];
-        ids[expected_count-1] = first + 771; /* wrong shape on final handle */
+        ids[expected_count-1] = first + 1285; /* wrong shape on final handle */
         assert(DENSE(expected_count,cols) == SYS_ERR(EINVAL));
         ids[expected_count-1] = last;
         fault_read = query;
@@ -1007,6 +1010,34 @@ static void group_test(void)
     dense_handles = NULL;
 #undef DENSE
     assert(release(first) == 0 && !model.count && !model.used);
+    for (unsigned u = 1; u <= 7; ++u) {
+        unsigned width = u == 1 || u == 6 ? 256 : u <= 5 ? u*2048 : 8192;
+        unsigned rows = u <= 5 ? 960/u : 524288/width;
+        unsigned fmt = u <= 5 ? NV_PROJECTION_Q8 : NV_PROJECTION_BF16;
+        first = last_handle + 1;
+        if (fmt == NV_PROJECTION_BF16) {
+            assert(sys_projection(0, src, 0, rows-1, width, fmt, 1) == SYS_ERR(EINVAL));
+            assert(sys_projection(src, src, src, rows, width, fmt, 1) == SYS_ERR(EINVAL));
+            assert(sys_projection(src, src, src, rows, width, fmt | 0x200, 1) == SYS_ERR(EINVAL));
+        }
+        assert(sys_projection(0, src, 0, rows, width, fmt, 1) == first);
+        assert(model.used == (u == 1 ? 261120u : u <= 5 ? 2088960u : 1048576u));
+        expected_count = 1;
+        expected_tokens = 9;
+        expected_offsets[0] = 0;
+        ids[0] = first;
+        memset(state_out, 0xba, sizeof state_out);
+        assert(GROUP(rows, width, (9ull << 32) | 1) == 9);
+        for (unsigned j = 0; j < 9*rows; ++j) {
+            uint32_t x;
+            memcpy(&x, state_out + j*4, sizeof x);
+            assert(x == j);
+        }
+        assert(state_out[9*rows*4] == 0xba);
+        assert(GROUP(960, 2048, 1) == SYS_ERR(EINVAL));
+        assert(GROUP(rows, (1ull << 32) + width, 1) == SYS_ERR(EINVAL));
+        assert(release(first) == 0);
+    }
 #undef GROUP
     decoding = 0;
 }

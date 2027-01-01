@@ -31,7 +31,7 @@ static const enum nv_gsp_program programs[PROGRAMS] = {
 enum {
     CODE = PANEL * NV_GSP_PROGRAM_BYTES + (PROGRAMS - PANEL) * NV_GSP_LARGE_PROGRAM_BYTES,
     INPUT = CODE,
-    RESULT = INPUT + 24 * 1024, /* up to nine packed rows and 216 route descriptors */
+    RESULT = INPUT + 148 * 1024, /* nine 8192-wide BF16 rows and a routing table */
     WEIGHTS = INPUT + 4 * NV_PROMPT_ROWS * NV_BIG_DIM,
     /* Decoding only reads resident weights in MODEL. Its attention
      * partials can use the whole streaming tile until the merge retires. */
@@ -65,7 +65,8 @@ enum {
     Q4_CODE = (PARTIAL + 128 * 8 + 4095) & ~4095,
     Q4_DOT = Q4_CODE + 2 * NV_GSP_PROGRAM_BYTES,
     Q8_DOT = Q4_DOT + NV_GSP_PROGRAM_BYTES,
-    Q4_ACT = Q8_DOT + NV_GSP_PROGRAM_BYTES,
+    BF16_DOT = Q8_DOT + NV_GSP_PROGRAM_BYTES,
+    Q4_ACT = BF16_DOT + NV_GSP_PROGRAM_BYTES,
     Q4_QUERY = Q4_ACT + NV_GSP_LARGE_PROGRAM_BYTES,
     Q4_STATE = Q4_QUERY + sizeof(((struct nv_projection *)0)->query),
     Q4_OUTPUT = Q4_STATE + sizeof(((struct nv_projection *)0)->state),
@@ -100,12 +101,14 @@ _Static_assert(sizeof(((struct nv_projection *)0)->group.results) <= NV_CE_BULK_
                NV_EXPERT_BYTES <= NV_CE_BULK_BYTES, "one CE transfer per expert batch");
 _Static_assert(sizeof(((struct nv_projection *)0)->group.results) <= WEIGHTS - RESULT,
                "grouped dot result scratch");
-_Static_assert(NV_CHAIN_HANDLES >= NV_DOT_BATCH && NV_CHAIN_ROUTES * 2048 >= NV_DOT_BATCH * 960 &&
+_Static_assert(NV_CHAIN_HANDLES >= NV_DOT_BATCH && NV_CHAIN_ROUTES * 2048 >= NV_DOT_BATCH * 2048 &&
+               NV_CHAIN_TOKENS * (NV_Q8DOT_MAX_K / 32 * 34) <= sizeof(((struct nv_projection *)0)->group.activations) &&
                NV_CHAIN_ROUTES * 2048 >= NV_Q4DOT_TILES * 512 &&
                NV_CHAIN_TOKENS * NV_CHAIN_INPUT >= NV_EXPERT_ROUTES * 584,
                "all dot groups fit in the chain snapshot");
-_Static_assert(NV_CHAIN_TOKENS * NV_CHAIN_INPUT + NV_CHAIN_HANDLES * sizeof(uint64_t) <= RESULT - INPUT &&
-               64 * 34 + NV_Q8DOT_TILES * sizeof(uint64_t) <= RESULT - INPUT &&
+_Static_assert(NV_CHAIN_TOKENS * NV_CHAIN_INPUT <= sizeof(((struct nv_projection *)0)->group.activations) &&
+               sizeof(((struct nv_projection *)0)->group.activations) +
+                   NV_CHAIN_HANDLES * sizeof(uint64_t) <= RESULT - INPUT &&
                2 * NV_CHAIN_ROUTES * 512 * 4 <= UP - GATE &&
                NV_CHAIN_ROUTES * 584 <= LOGITS - ACTIVATION &&
                NV_CHAIN_ROUTES * 584 < (1u << 24) && NV_CHAIN_TOKENS * NV_CHAIN_INPUT < (1u << 24),
@@ -117,7 +120,7 @@ static struct {
     unsigned long batches, rows, projections, prompt_aux, prompt_bytes;
     unsigned long tmma_batches, tmma_rows, tmma_grids, flash_grids;
     unsigned long split_rows, merge_grids, tiled_weights;
-    unsigned long gdn, q4attn, q4dot, q8dot;
+    unsigned long gdn, q4attn, q4dot, q8dot, bf16dot, bf16calls;
     unsigned long seeds, advances, downloads, groups[2], grouped_tiles[2], grouped_grids[2];
     unsigned long q8_windows, q8_columns, q8_tiles, q8_peak;
     unsigned long chains, experts;
@@ -652,6 +655,7 @@ static int dot_ready(struct nv_ce_queue *ce, struct nv_region stage, uint8_t *da
                      enum nv_gsp_program dot, uint32_t code)
 {
     if ((dot == NV_GSP_Q4DOT && stats.q4dot) || (dot == NV_GSP_Q8DOT && stats.q8dot) ||
+        (dot == NV_GSP_BF16DOT && stats.bf16dot) ||
         (dot == NV_GSP_Q4ACT && stats.chains))
         return 1;
     uint32_t len = nv_gsp_program_bytes(dot);
@@ -677,13 +681,13 @@ static int dot_group(struct nv_ce_queue *ce, struct nv_region stage, uint8_t *da
                      struct nv_projection *job, uint64_t base)
 {
     unsigned count = job->group.count, n = job->n, k = job->k;
-    unsigned expert = n != 960;
+    unsigned format = nv_dot_format(n, k);
+    unsigned expert = format == NV_PROJECTION_Q4_K, bf16 = format == NV_PROJECTION_BF16;
     unsigned columns = job->group.tokens ? job->group.tokens : 1;
     uint32_t input = nv_dot_window_bytes(n, k, count, columns), bytes[3];
-    enum nv_gsp_program dot = expert ? NV_GSP_Q4DOT : NV_GSP_Q8DOT;
-    uint32_t code = expert ? Q4_DOT : Q8_DOT;
-    if (!input || job->expert_slot != expert ||
-        job->format != (expert ? NV_PROJECTION_Q4_K : NV_PROJECTION_Q8) ||
+    enum nv_gsp_program dot = expert ? NV_GSP_Q4DOT : bf16 ? NV_GSP_BF16DOT : NV_GSP_Q8DOT;
+    uint32_t code = expert ? Q4_DOT : bf16 ? BF16_DOT : Q8_DOT;
+    if (!input || job->expert_slot != expert || job->format != format ||
         !nv_gsp_gemm_sizes(dot, 1, n, k, bytes))
         return 0;
     uint64_t weights[NV_DOT_BATCH];
@@ -737,7 +741,7 @@ static int dot_group(struct nv_ce_queue *ce, struct nv_region stage, uint8_t *da
     if (!nv_gsp_math_finish() ||
         !download(ce, stage, data, RESULT, job->group.results, count * bytes[2]))
         return 0;
-    if (columns > 1) {
+    if (columns > 1 && !bf16) {
         stats.q8_windows++;
         stats.q8_columns += columns;
         stats.q8_tiles += count;
@@ -749,9 +753,13 @@ static int dot_group(struct nv_ce_queue *ce, struct nv_region stage, uint8_t *da
     stats.grouped_grids[expert] += grids;
     if (expert)
         stats.q4dot += count;
-    else
+    else if (bf16) {
+        stats.bf16dot += count;
+        stats.bf16calls++;
+    } else
         stats.q8dot += count;
-    stats.grids[job->format] += count;
+    if (!bf16)
+        stats.grids[job->format] += count;
     stats.hits += count;
     stats.completed += count;
     if (stats.completed == count)
@@ -832,11 +840,11 @@ int nv_gsp_project(struct nv_ce_queue *ce, struct nv_heap *video,
     if (ce->video != video || !data || stage.offset || stage.buffer.size < 48*1024u)
         return 0;
     uint32_t n = job->n, k = job->k, format = job->format;
-    uint32_t bytes = nv_projection_bytes(n, k, format);
+    uint32_t bytes = job->op == NV_STORE ? nv_store_bytes(n, k, format) : nv_projection_bytes(n, k, format);
     int attention = job->op == NV_Q4_ATTENTION || job->op == NV_GDN_SEED ||
                     job->op == NV_GDN_ADVANCE || job->op == NV_GDN_DOWNLOAD;
     if (job->op != NV_TOKEN && !attention && job->op != NV_DOT_GROUP && job->op != NV_EXPERT_CHAIN) {
-        if (!bytes || (job->op != NV_STORE && k > NV_PROJECTION_DIM))
+        if (!bytes || (job->op != NV_STORE && !job->packed_input && k > NV_PROJECTION_DIM))
             return 0;
         if (job->op != NV_STREAM && job->op != NV_REUSE && job->op != NV_UPLOAD &&
             job->op != NV_STORE)
@@ -957,6 +965,8 @@ int nv_gsp_project_close(struct nv_heap *video, int failed)
         printk("[NV-GSP] Qwen4 launches expert=%lu dense=%lu\n",
                stats.grouped_grids[1], stats.grouped_grids[0]);
     }
+    if (stats.bf16dot)
+        printk("[NV-GSP] Qwen4 BF16 calls=%lu tiles=%lu\n", stats.bf16calls, stats.bf16dot);
     if (stats.q8_windows)
         printk("[NV-GSP] Qwen4 Q8 windows calls=%lu columns=%lu tiles=%lu max=%lu\n",
                stats.q8_windows, stats.q8_columns, stats.q8_tiles, stats.q8_peak);
@@ -999,7 +1009,9 @@ int nv_gsp_project_close(struct nv_heap *video, int failed)
         else
             printk(DECODE_FMT "\n", DECODE_ARGS);
     }
-    if (stats.grids[NV_PROJECTION_Q8])
+    if (stats.bf16dot)
+        printk(TOTAL_FMT " q8_0=%lu bf16=%lu\n", TOTAL_ARGS, stats.grids[NV_PROJECTION_Q8], stats.bf16dot);
+    else if (stats.grids[NV_PROJECTION_Q8])
         printk(TOTAL_FMT " q8_0=%lu\n", TOTAL_ARGS, stats.grids[NV_PROJECTION_Q8]);
     else
         printk(TOTAL_FMT "\n", TOTAL_ARGS);

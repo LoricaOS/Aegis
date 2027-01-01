@@ -94,6 +94,7 @@ static const struct {
     [NV_GSP_PACK] = {nv_pack_code, sizeof(nv_pack_code), NV_PACK_REGISTERS},
     [NV_GSP_PANEL] = {nv_panel_code, sizeof(nv_panel_code), NV_PANEL_REGISTERS},
     [NV_GSP_Q8DOT] = {nv_q8dot_code, sizeof(nv_q8dot_code), NV_Q8DOT_REGISTERS},
+    [NV_GSP_BF16DOT] = {nv_bf16dot_code, sizeof(nv_bf16dot_code), NV_BF16DOT_REGISTERS},
     [NV_GSP_Q4DOT] = {nv_q4dot_code, sizeof(nv_q4dot_code), NV_Q4DOT_REGISTERS},
     [NV_GSP_Q4ACT] = {nv_q4act_code, sizeof(nv_q4act_code), NV_Q4ACT_REGISTERS},
     [NV_GSP_Q4GDN] = {nv_q4gdn_code, sizeof(nv_q4gdn_code), NV_Q4GDN_REGISTERS},
@@ -265,21 +266,25 @@ int nv_gsp_gemm_sizes(enum nv_gsp_program program, uint32_t m, uint32_t n,
         bytes[0] = bytes[1] = n * 4;
         bytes[2] = (n / 256) * 292;
         return 1;
-    case NV_GSP_Q8DOT:
-        if (n % 960 || n > NV_Q8DOT_TILES * 960 || k != 2048)
+    case NV_GSP_BF16DOT:
+    case NV_GSP_Q8DOT: {
+        int bf16 = program == NV_GSP_BF16DOT;
+        uint32_t rows = bf16 ? nv_bf16dot_rows(k) : nv_q8dot_rows(k);
+        if (!rows || n % rows || n > NV_Q8DOT_TILES * rows)
             return 0;
-        bytes[0] = k / 32 * 34;
+        bytes[0] = bf16 ? k * 2 : k / 32 * 34;
         if (m == 1) {
             bytes[1] = n * bytes[0];
         } else {
             unsigned columns = m - NV_DOT_ROUTED + 1;
-            if (columns > NV_CHAIN_TOKENS || n < 2 * 960 || (n/960) % columns)
+            if (columns > NV_CHAIN_TOKENS || n < 2 * rows || (n/rows) % columns)
                 return 0;
             bytes[0] *= columns;
-            bytes[1] = (n / 960) * sizeof(uint64_t);
+            bytes[1] = (n / rows) * sizeof(uint64_t);
         }
         bytes[2] = n * 4;
         return 1;
+    }
     case NV_GSP_Q4DOT:
         if (m >= NV_DOT_ROUTED && m < NV_DOT_ROUTED + NV_CHAIN_TOKENS) {
             unsigned tokens = m - NV_DOT_ROUTED + 1;
@@ -410,7 +415,8 @@ int nv_gsp_launch_gemm(enum nv_gsp_program program, struct nv_gsp_launch_page *p
         (program == NV_GSP_PACK && ((out & 15) || (b & 7))) ||
         (program == NV_GSP_Q4ATTN && ((a & 15) || ((b | out) & 7))) ||
         (program == NV_GSP_Q4ACT && ((a | b) & 7)) || /* paired FP32 loads */
-        ((program == NV_GSP_Q4DOT || program == NV_GSP_Q8DOT) && m >= NV_DOT_ROUTED && (b & 7)) ||
+        ((program == NV_GSP_Q4DOT || program == NV_GSP_Q8DOT || program == NV_GSP_BF16DOT) &&
+         m >= NV_DOT_ROUTED && (b & 7)) ||
         (a & (program == NV_GSP_TENSOR ? 1u : 3u)) ||
         (b & (program == NV_GSP_TENSOR || program == NV_GSP_QUANT ||
               program == NV_GSP_Q8_0 || program == NV_GSP_Q4_0 ||
@@ -421,6 +427,8 @@ int nv_gsp_launch_gemm(enum nv_gsp_program program, struct nv_gsp_launch_page *p
     uint32_t blocks;
     if (program == NV_GSP_Q4DOT || program == NV_GSP_Q8DOT)
         blocks = n / 16;
+    else if (program == NV_GSP_BF16DOT)
+        blocks = n / 4;
     else if (program == NV_GSP_Q4ACT)
         blocks = n / 256; /* one block per Q8_K activation */
     else if (program == NV_GSP_Q4GDN)
