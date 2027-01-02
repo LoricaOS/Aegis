@@ -325,6 +325,8 @@ isr_dispatch(cpu_state_t *s)
         /* CPU exception: print and halt */
         printk("[PANIC] cpu%u exception %lu at RIP=0x%lx error=0x%lx CS=0x%lx\n",
                (unsigned)lapic_id(), s->vector, s->rip, s->error_code, s->cs);
+        printk("[PANIC] rsp=0x%lx rbp=0x%lx rax=0x%lx rbx=0x%lx\n",
+               s->rsp, s->rbp, s->rax, s->rbx);
         /* For #PF: print CR2 and key registers */
         if (s->vector == 14) {
             uint64_t cr2, fsbase;
@@ -355,8 +357,7 @@ isr_dispatch(cpu_state_t *s)
             uint64_t cr2_val = 0;
             if (s->vector == 14)
                 __asm__ volatile("mov %%cr2, %0" : "=r"(cr2_val));
-            panic_bluescreen(s->vector, s->rip, s->error_code,
-                             cr2_val, s->rsp, s->rbp, s->rax, s->rbx);
+            panic_bluescreen(s->vector, s->rip, s->error_code, cr2_val);
         }
     } else if (s->vector >= 0xF0 && s->vector <= 0xFD) {
         /* Remapped PIC vector — stale interrupt from 8259A during IOAPIC
@@ -434,8 +435,7 @@ isr_dispatch(cpu_state_t *s)
     if (s->cs == ARCH_USER_CS && (s->ss & ~(uint64_t)3) != (ARCH_USER_DS & ~(uint64_t)3)) {
         printk("[PANIC] corrupt ring-3 iretq frame vec=%lu rip=0x%lx rsp=0x%lx ss=0x%lx\n",
                s->vector, s->rip, s->rsp, s->ss);
-        panic_bluescreen(s->vector, s->rip, s->ss,
-                         0, s->rsp, s->rbp, s->rax, s->rbx);
+        panic_halt("Invalid return frame for userspace. See the serial log.");
     }
 
     /* Normalize SS RPL=3 for iretq back to ring-3.

@@ -53,6 +53,11 @@ For local x86-64 driver development, the [USB boot logger](docs/usb-debug.md)
 adds a ten-second receiver window and streams kernel messages to a second
 computer. The normal profiles leave it disabled.
 
+[Development Mode](docs/development.md) is a separate local build for a
+single confirmed session. It adds a boot profiler and requires a local
+keyboard and display. The ordinary kernel omits the prompt, its artwork,
+the inspection capability and both development proc files.
+
 The experimental [GeForce RTX 5070 driver](docs/nvidia.md) reads the GPU
 timer and the scan position of an existing firmware display. Choose
 `configs/nvidia_defconfig` for local x86-64 testing. Rendering stays on the CPU.
@@ -86,6 +91,8 @@ This profile requires an explicit `COMPUTE` grant and the local firmware bundle.
 make                     # build/aegis.elf  (x86-64)
 make iso                 # build/aegis.iso  (kernel-only, bootable via Limine)
 make test                # capability/syscall suite and two kernel-only smoke boots
+make development         # local x86-64 build in build/development/
+make test-horizon        # framebuffer and QEMU startup checks
 make test-cryptroot-crypto  # host known-answer tests for PBKDF2 and AES-256-XTS
 make test-cryptroot-qemu    # x86 sector I/O with and without AES-NI and AVX
 make dist                # stripped, versioned kernel in build/dist/

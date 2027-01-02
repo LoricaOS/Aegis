@@ -182,26 +182,19 @@ text_margins(void)
 static void
 font_cases(void)
 {
-    /* The same 8x16 slashed zero should appear in the console, panic screen
-     * and boot tagline. Splash rendering leaves the background untouched. */
+    /* Keep the console's CP437 slashed zero at native resolution. */
     static const uint8_t zero[16] = {
         0x00, 0x00, 0x38, 0x6c, 0xc6, 0xc6, 0xce, 0xd6,
         0xe6, 0xc6, 0xc6, 0x6c, 0x38, 0x00, 0x00, 0x00,
     };
     setup(32, 16, 128, 0);
-    for (uint32_t i = 0; i < s_fb_pixels; i++)
-        s_fb_va[i] = SPLASH_BG;
     _fb_draw_char(0, 0, '0');
-    _panic_draw_char(8, 0, '0', PANIC_FG);
-    _splash_draw_string(16, 0, "0", FB_FG);
     _fb_draw_char(0, 3, (char)0xdb); /* CP437 full block, even on signed-char hosts */
     for (uint32_t y = 0; y < 16; y++)
         for (uint32_t x = 0; x < 8; x++) {
             int lit = zero[y] & (0x80u >> x);
             uint32_t i = y * s_pitch_px + x;
             assert(s_fb_va[i] == (lit ? FB_FG : FB_BG));
-            assert(s_fb_va[i + 8] == (lit ? PANIC_FG : PANIC_BG));
-            assert(s_fb_va[i + 16] == (lit ? FB_FG : SPLASH_BG));
             assert(s_fb_va[i + 24] == FB_FG);
         }
     invariant();
@@ -417,7 +410,7 @@ takeover_and_panic_cases(void)
             if (variant == 0)
                 panic_halt("long panic message\nsecond line\nthird line");
             else
-                panic_bluescreen(14, 0, 2, UINT64_MAX, 0, 0, 0, 0);
+                panic_bluescreen(14, 0, 2, UINT64_MAX);
             abort();
         }
         assert(s_panic_active && panic_signals == (int)variant + 1);
@@ -425,50 +418,128 @@ takeover_and_panic_cases(void)
         expect_halt = 0;
         spin_unlock_irqrestore(&s_text_lock, flags);
         invariant();
-        _panic_draw_char(UINT32_MAX, UINT32_MAX, 'X', FB_FG);
-        _panic_draw_char(8, 16, 'X', FB_FG); /* bottom/right clipping */
+        hz_logo((uint32_t *)s_fb_va, -7, -2, 80);
+        hz_logo((uint32_t *)s_fb_va, 8, 16, 80); /* bottom/right clipping */
         invariant();
     }
 }
 
 static void
+diagnostic_cases(void)
+{
+    /* A copied background alone is not a readable diagnostic. Vary one
+     * register at a time and check exactly which rows can change. */
+    const unsigned w = 1280, h = 800, stride = 1296;
+    uint32_t *first = malloc(h * stride * 4);
+    assert(first);
+    for (volatile unsigned i = 0; i < 6; i++) {
+        setup_mode(w, h, stride * 4, i & 1, 1);
+        expect_halt = 1;
+        if (!setjmp(halt_target)) {
+            if (i >= 4)
+                panic_init(i == 4 ? INIT_FORMAT : INIT_MISSING, "/bin/vigil", "init");
+            panic_bluescreen(i < 2 ? 14 : 6, 0xffffffff81234567ULL, 2,
+                             (i & 1) ? UINT64_MAX : 0);
+        }
+        expect_halt = 0;
+        assert(s_panic_active);
+        irq_disabled = 0;
+        uint32_t *pixels = (uint32_t *)hardware.data;
+        unsigned title = 0, footer = 0, changed = 0;
+        for (unsigned y = 0; y < h; y++) {
+            for (unsigned x = 0; x < w; x++) {
+                unsigned at = y * stride + x;
+                if (pixels[at] == HZ_WHITE) {
+                    title += y > h/5 && y < h/2;
+                    footer += y > h*4/5;
+                }
+                if ((i & 1) && pixels[at] != first[at]) {
+                    changed++;
+                    if (i == 1) assert(y > h*4/5);
+                }
+            }
+        }
+        assert(title > 1000 && footer > 100);
+        if (!(i & 1)) memcpy(first, pixels, h * stride * 4);
+        else if (i == 3) assert(!changed); /* #UD has no fault address */
+        else assert(changed > 80);
+        invariant();
+    }
+    free(first);
+#ifdef AEGIS_DEVELOPMENT
+    setup_mode(319, 200, 320 * 4, 0, 1);
+    assert(!fb_development_warning(1));
+    setup_mode(320, 200, 320 * 4, 1, 1);
+    assert(fb_development_warning(1));
+    invariant();
+    setup_mode(w, h, stride * 4, 0, 1);
+    assert(fb_development_warning(0));
+    size_t offset = (h * 9 / 10) * stride + w / 2;
+    unsigned ready = 0;
+    for (int phase = 0; phase < 2; ++phase) {
+        if (phase) assert(fb_development_warning(1));
+        for (unsigned y = 0; y < h/10; ++y)
+            for (unsigned x = 0; x < w/2; ++x)
+                ready += ((uint32_t *)hardware.data)[offset+y*stride+x] == HZ_WHITE;
+        if (!phase) assert(!ready);
+    }
+    assert(ready > 50);
+    fb_lock_compositor();
+    assert(!fb_development_warning(1));
+    invariant();
+#endif
+}
+
+static void
 sunrise_cases(void)
 {
-    /* Whole-frame fingerprints from the original scalar renderer, including
-     * zeroed pitch padding and the final partial sample at odd dimensions. */
-    static const struct {
-        unsigned w, h, stride;
-        uint32_t frame[2];
-    } modes[] = {
-        {1280, 800, 1280, {0x138bc515, 0x34e2c7a1}},
-        {641, 401, 648, {0x519a2927, 0x9b9eb411}},
-        {1920, 1080, 1924, {0xd4e7ecc5, 0x9a6a6a79}},
-        {1024, 768, 1036, {0x61d964e1, 0x22b26b1a}},
+    static const struct { unsigned w, h, stride; } modes[] = {
+        {1280, 800, 1280}, {641, 401, 648}, {1920, 1080, 1924},
+        {1024, 768, 1036}, {2560, 1080, 2572}, {800, 1000, 804},
     };
     for (unsigned m = 0; m < sizeof(modes)/sizeof(modes[0]); m++) {
-        setup_mode(modes[m].w, modes[m].h, modes[m].stride*4, 0, 1);
+        unsigned w = modes[m].w, h = modes[m].h, stride = modes[m].stride;
+        setup_mode(w, h, stride*4, 0, 1);
+        uint32_t *pixels = (uint32_t *)hardware.data;
+        /* Look for a bright wordmark against the dark lake, only before
+         * handoff. The disc must stay centred and round on ultrawides. */
         for (int f = 0; f < 2; f++) {
             if (f) fb_sunrise(1);
-            uint32_t hash = 2166136261u;
-            for (size_t i = 0; i < hardware.bytes/4; i++)
-                hash = (hash ^ ((uint32_t *)hardware.data)[i]) * 16777619u;
-            assert(hash == modes[m].frame[f]);
+            unsigned bright = 0;
+            for (unsigned y = h/4; y < h*2/5; y++)
+                for (unsigned x = w/4; x < w*3/4; x++)
+                    bright += pixels[y*stride+x] >= 0xe0e0e0 && (pixels[y*stride+x]&255) > 220;
+            assert(f ? !bright : bright > w*h/400);
+            unsigned cy = h*525/1000, cx = w/2;
+            uint32_t center = pixels[cy*stride+cx];
+            if (!f) {
+                assert(center < 0x505050);
+            } else {
+                assert(center > 0xfbedb0);
+                unsigned rx = 0, ry = 0;
+                while (rx < h/6 && (pixels[cy*stride+cx+rx] & 255) >= 186) rx++;
+                while (ry < h/6 && (pixels[(cy-ry)*stride+cx] & 255) >= 186) ry++;
+                assert(rx > h/18 && rx < h/12 && ry > h/18 && ry < h/12);
+                assert(abs((int)rx - (int)ry) <= (int)h/80);
+            }
+            for (unsigned y = 0; y < h; y++)
+                for (unsigned x = w; x < stride; x++) assert(!pixels[y*stride+x]);
+            assert(!memcmp(hardware.data, shadow.data, hardware.bytes));
+            invariant();
         }
     }
     for (int no_shadow = 0; no_shadow <= 1; no_shadow++) {
         setup_mode(641,401,648*4,no_shadow,1);
         uint32_t *pixels = (uint32_t *)hardware.data;
-        /* The disc begins behind the mountains, with dark sky above. */
-        assert(pixels[220*648+443] == 0xfff6d9);
-        assert(pixels[195*648+443] != 0xfff6d9);
+        assert(pixels[210*648+320] < 0x505050);
         assert(s_col == 28 && s_row == 16);
         unsigned prompt = s_row*16*648 + s_col*8;
         uint32_t sky = pixels[prompt];
         fb_write_string("Unlock root: ");
         assert(pixels[prompt] != sky);
         fb_sunrise(1);
-        assert(pixels[195*648+443] == 0xfff6d9);
-        assert(pixels[0] == 0x0a1033 && !s_cursor_drawn && !s_col && !s_row);
+        assert(pixels[210*648+320] > 0xfbedb0);
+        assert(pixels[prompt] != sky && !s_cursor_drawn && !s_col && !s_row);
         for (unsigned i=0; i<401; i++)
             for (unsigned x=641; x<648; x++) assert(!pixels[i*648+x]);
         if (!no_shadow) {
@@ -507,6 +578,7 @@ main(void)
     bottom_row_interleaving();
     concurrency_cases();
     takeover_and_panic_cases();
+    diagnostic_cases();
     teardown();
     puts("fb-console: guarded geometry/control/concurrency/panic cases PASS");
     return 0;

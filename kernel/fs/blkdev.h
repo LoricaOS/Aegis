@@ -25,12 +25,13 @@ typedef struct blkdev {
     uint32_t busy, readers, changing; /* registry lock */
     uint64_t generation;    /* new on registration, including replacement media */
     uint64_t start;         /* GPT start, in native parent sectors */
-    uint32_t system;        /* boot candidate, never publish as user data */
+    uint32_t system;        /* root or managed boot files, never user data */
     int (*eject)(struct blkdev *dev);
     uint32_t offline;       /* physical drive; also checked by cached readers */
 } blkdev_t;
 
 #define BLKDEV_MAX 16
+enum { BLK_ROOTFS = 1, BLK_BOOT_FILES = 2 };
 
 /* Register a block device. Returns 0 on success, -1 if table full. */
 int       blkdev_register(blkdev_t *dev);

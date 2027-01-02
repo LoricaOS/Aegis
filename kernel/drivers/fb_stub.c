@@ -3,7 +3,7 @@
  * The console path (printk) checks fb_available before ever touching the
  * framebuffer, so with fb_available = 0 the kernel logs to serial/VGA only.
  * These stubs satisfy the console / compositor / panic / screenshot symbols the
- * rest of the tree references, so a headless build links without the ~80 KB
+ * rest of the tree references, so a headless build links without the
  * framebuffer driver. Everything reports "no framebuffer". */
 #include "fb.h"
 #include "printk.h"
@@ -15,13 +15,15 @@ void panic_halt(const char *msg) {
     printk("\n[PANIC] %s\n", msg ? msg : "?");
     for (;;) __asm__ volatile ("cli; hlt");
 }
+void panic_init(enum init_failure why, const char *path, const char *message) {
+    (void)why; (void)path; (void)message; /* reported by the loader */
+    for (;;) __asm__ volatile ("cli; hlt");
+}
 #ifdef __x86_64__
 void panic_bluescreen(uint64_t vector, uint64_t rip, uint64_t error_code,
-                      uint64_t cr2, uint64_t rsp, uint64_t rbp,
-                      uint64_t rax, uint64_t rbx) {
+                      uint64_t cr2) {
     printk("\n[PANIC] fault vector=%lu rip=0x%lx err=0x%lx cr2=0x%lx\n",
            vector, rip, error_code, cr2);
-    (void)rsp; (void)rbp; (void)rax; (void)rbx;
     for (;;) __asm__ volatile ("cli; hlt");
 }
 #endif

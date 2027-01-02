@@ -246,6 +246,9 @@ void pic_init(void);
 /* PIT: program channel 0 at 100 Hz and unmask IRQ0. */
 void pit_init(void);
 
+/* Reset the machine after shutdown barriers, or before root mount. */
+void arch_reset(void) __attribute__((noreturn));
+
 /* Returns the current PIT tick count (incremented 100x/second).
  * Use this instead of accessing the pit.c-internal counter directly. */
 uint64_t arch_get_ticks(void);

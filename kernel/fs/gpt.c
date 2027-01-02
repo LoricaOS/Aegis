@@ -84,7 +84,7 @@ typedef struct __attribute__((packed)) {
     uint64_t start_lba;
     uint64_t end_lba;         /* inclusive */
     uint64_t attributes;
-    uint16_t name[36];        /* UTF-16LE, ignored */
+    uint16_t name[36];        /* UTF-16LE */
 } gpt_entry_t;
 
 /* ── Partition blkdev callbacks ───────────────────────────────────────────
@@ -124,6 +124,19 @@ static const uint8_t linux_data[16] = {
 static const uint8_t basic_data[16] = {
     0xa2,0xa0,0xd0,0xeb,0xe5,0xb9,0x33,0x44,0x87,0xc0,0x68,0xb6,0xb7,0x26,0x99,0xc7
 };
+
+/* A system may opt into independent boot file maintenance by naming
+ * its EFI partition "Aegis Boot". Standard ESPs stay invisible. This
+ * sibling is never a root candidate, nor a mountable data volume. */
+static int managed_esp(const gpt_entry_t *e)
+{
+    static const uint8_t guid[16] = {
+        0x28,0x73,0x2a,0xc1,0x1f,0xf8,0xd2,0x11,0xba,0x4b,0x00,0xa0,0xc9,0x3e,0xc9,0x3b
+    };
+    static const uint16_t name[36] = {'A','e','g','i','s',' ','B','o','o','t'};
+    return !__builtin_memcmp(e->type_guid, guid, sizeof(guid)) &&
+           !__builtin_memcmp(e->name, name, sizeof(name));
+}
 
 /*
  * 512e emulation: partition devices always present 512-byte logical sectors.
@@ -400,7 +413,8 @@ static int gpt_scan_impl(const char *devname)
             if (e->type_guid[j] != k_aegis_guid_prefix[j]) { aegis = 0; break; }
         }
         if (aegis != (pass == 0)) continue;
-        if (!aegis && __builtin_memcmp(e->type_guid, linux_data, 16) &&
+        int boot = roots && managed_esp(e);
+        if (!aegis && !boot && __builtin_memcmp(e->type_guid, linux_data, 16) &&
             __builtin_memcmp(e->type_guid, basic_data, 16)) continue;
 
         int idx;
@@ -421,7 +435,7 @@ static int gpt_scan_impl(const char *devname)
         s_devs[idx].write       = dev->write && !(e->attributes & (1ULL << 60))
                                ? gpt_part_write : NULL;
         s_devs[idx].start       = e->start_lba;
-        s_devs[idx].system      = aegis;
+        s_devs[idx].system      = boot ? BLK_BOOT_FILES : aegis;
         s_devs[idx].parent      = dev;
         s_devs[idx].priv        = &s_parts[idx];
 
@@ -430,7 +444,7 @@ static int gpt_scan_impl(const char *devname)
         for (; devname[ni] != '\0' && ni < 11; ni++)
             s_devs[idx].name[ni] = devname[ni];
         if (devname[ni]) return count;
-        s_devs[idx].name[ni++] = aegis ? 'p' : 'd';
+        s_devs[idx].name[ni++] = aegis ? 'p' : boot ? 'b' : 'd';
         if (part_num >= 100) s_devs[idx].name[ni++] = '0' + part_num / 100;
         if (part_num >= 10) s_devs[idx].name[ni++] = '0' + part_num / 10 % 10;
         s_devs[idx].name[ni++] = '0' + part_num % 10;

@@ -90,6 +90,9 @@ cap_name_to_kind(const char *name)
         { "TIME",           CAP_KIND_TIME },
         { "VOLUME",         CAP_KIND_VOLUME },
         { "COMPUTE",        CAP_KIND_COMPUTE },
+#ifdef AEGIS_DEVELOPMENT
+        { "KFM",            CAP_KIND_KFM },
+#endif
     };
     /* T4 cap-enum guard: the table must name every cap kind 1..CAP_KIND_MAX
      * (CAP_KIND_NULL=0 is excluded — it is the empty-slot sentinel, not a
@@ -224,6 +227,9 @@ parse_policy(const char *data, uint64_t len, cap_policy_entry_t *entry)
          * its remaining words as tiers ("disabled service POWER"), including
          * suffixes of overlong tokens. */
         uint32_t tier;
+#ifdef AEGIS_DEVELOPMENT
+        int diagnostics = 0;
+#endif
         if (!tier_overflow && ti == sizeof("service") - 1 && streq(tier_buf, "service"))
             tier = CAP_TIER_SERVICE;
         else if (!tier_overflow && ti == sizeof("admin") - 1 && streq(tier_buf, "admin"))
@@ -231,6 +237,15 @@ parse_policy(const char *data, uint64_t len, cap_policy_entry_t *entry)
         else if (!tier_overflow && ti == sizeof("firstboot") - 1 &&
                  streq(tier_buf, "firstboot"))
             tier = CAP_TIER_FIRSTBOOT;
+#ifdef AEGIS_DEVELOPMENT
+        /* Ordinary images ignore this entire line. In a development
+         * image it can name only KFM, never another service grant. */
+        else if (!tier_overflow && ti == sizeof("development") - 1 &&
+                 streq(tier_buf, "development")) {
+            tier = CAP_TIER_SERVICE;
+            diagnostics = 1;
+        }
+#endif
         else {
             while (pos < len && data[pos] != '\n' && data[pos] != '\r')
                 pos++;
@@ -264,6 +279,10 @@ parse_policy(const char *data, uint64_t len, cap_policy_entry_t *entry)
                 continue;
 
             uint32_t kind = cap_name_to_kind(cap_buf);
+#ifdef AEGIS_DEVELOPMENT
+            if (diagnostics != (kind == CAP_KIND_KFM))
+                continue;
+#endif
             if (kind == CAP_KIND_NULL) {
                 printk("[CAP_POLICY] WARN: unknown cap '%s'\n", cap_buf);
                 continue;
@@ -272,6 +291,10 @@ parse_policy(const char *data, uint64_t len, cap_policy_entry_t *entry)
             if (entry->count < CAP_POLICY_MAX_CAPS) {
                 entry->caps[entry->count].kind   = kind;
                 entry->caps[entry->count].rights = CAP_RIGHTS_READ | CAP_RIGHTS_WRITE | CAP_RIGHTS_EXEC;
+#ifdef AEGIS_DEVELOPMENT
+                if (kind == CAP_KIND_KFM)
+                    entry->caps[entry->count].rights = CAP_RIGHTS_READ;
+#endif
                 entry->caps[entry->count].tier   = tier;
                 entry->count++;
             }

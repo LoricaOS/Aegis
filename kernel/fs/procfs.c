@@ -8,6 +8,7 @@
  * a different pid requires CAP_KIND_PROC_READ in the caller's cap table.
  */
 #include "procfs.h"
+#include "development.h"
 #include "fs_ops.h"
 #include "mount.h"
 #include "vfs.h"
@@ -686,6 +687,34 @@ gen_kcmdline(char *buf, uint32_t bufsz)
     return pfs_line(buf, bufsz, arch_get_cmdline());
 }
 
+#ifdef AEGIS_DEVELOPMENT
+/* /proc/development is the status indicator for the desktop. Only a tool
+ * holding KFM can read the actual samples. No addresses or process data. */
+static uint32_t
+gen_development(char *buf, uint32_t bufsz)
+{
+    return pfs_line(buf, bufsz, "Aegis " AEGIS_VERSION " Development Mode");
+}
+
+static uint32_t
+gen_kernel_profile(char *buf, uint32_t bufsz)
+{
+    char *end = pfs_end(buf, bufsz), *p = buf;
+    uint64_t mhz = arch_tsc_hz() / 1000000;
+    p = pfs_bstr(p, end, mhz ? "Phase   us   Free pages\n" : "Phase   cycles   Free pages\n");
+    struct boot_phase sample;
+    for (unsigned i = 1; development_phase(i, &sample); i++) {
+        p = pfs_bstr(p, end, sample.name);
+        p = pfs_bput(p, end, '\t');
+        p = pfs_bdec(p, end, mhz ? sample.ticks / mhz : sample.ticks);
+        p = pfs_bput(p, end, '\t');
+        p = pfs_bdec(p, end, sample.free_pages);
+        p = pfs_bput(p, end, '\n');
+    }
+    return pfs_finish(buf, bufsz, p);
+}
+#endif
+
 static uint32_t
 gen_scheduler(char *buf, uint32_t bufsz)
 {
@@ -1194,6 +1223,10 @@ static const procfs_root_node_t s_proc_root[] = {
     { "display", 8, S_IFREG | 0444, gen_display,   CAP_KIND_NULL },
     { "meminfo", 8, S_IFREG | 0444, gen_meminfo,   CAP_KIND_NULL },
     { "version", 8, S_IFREG | 0444, gen_version,   CAP_KIND_NULL },
+#ifdef AEGIS_DEVELOPMENT
+    { "development",    8, S_IFREG | 0444, gen_development,    CAP_KIND_NULL },
+    { "kernel-profile", 8, S_IFREG | 0440, gen_kernel_profile, CAP_KIND_KFM },
+#endif
     { "cmdline", 8, S_IFREG | 0444, gen_kcmdline,  CAP_KIND_NULL },
     { "scheduler", 8, S_IFREG | 0444, gen_scheduler, CAP_KIND_NULL },
     { "kbdstat", 8, S_IFREG | 0444, gen_kbdstat,   CAP_KIND_NULL },

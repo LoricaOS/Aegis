@@ -117,6 +117,13 @@ proc_build_user_frame(aegis_process_t *proc, uint8_t *kstack,
     proc->task.kernel_stack_top = (uintptr_t)(kstack + AEGIS_STACK_SIZE);
 }
 
+static void __attribute__((noreturn))
+init_failed(enum init_failure why, const char *message)
+{
+    printk("%s\n", message);
+    panic_init(why, INIT_PATH, message);
+}
+
 static void
 proc_spawn(const uint8_t *elf_data, size_t elf_len)
 {
@@ -124,7 +131,7 @@ proc_spawn(const uint8_t *elf_data, size_t elf_len)
      * CAP_TABLE_SIZE=64 caps + sigactions[64] + mmap_free[64]). */
     aegis_process_t *proc = kva_alloc_pages(2);
     if (!proc)
-        panic_halt("[PROC] FAIL: OOM allocating init process");
+        init_failed(INIT_MEMORY, "[PROC] FAIL: OOM allocating init process");
     __builtin_memset(proc, 0, sizeof(*proc));
 
     /* Allocate kernel stack (AEGIS_STACK_PAGES kva pages — per-process higher-half VA).
@@ -135,22 +142,22 @@ proc_spawn(const uint8_t *elf_data, size_t elf_len)
      * handle deep PIT ISR → virtio → tcp_rx call chains from user mode. */
     uint8_t *kstack = kva_alloc_stack(AEGIS_STACK_PAGES);
     if (!kstack)
-        panic_halt("[PROC] FAIL: OOM allocating init kernel stack");
+        init_failed(INIT_MEMORY, "[PROC] FAIL: OOM allocating init kernel stack");
 
     /* Create per-process page tables (kernel high entries shared) */
     proc->pml4_phys = vmm_create_user_pml4();
     if (!proc->pml4_phys)
-        panic_halt("[PROC] FAIL: OOM allocating init page tables");
+        init_failed(INIT_MEMORY, "[PROC] FAIL: OOM allocating init page tables");
 
     /* Load ELF into the user address space */
     elf_load_result_t er;
     if (elf_load(proc, proc->pml4_phys, elf_data, elf_len, 0, &er) != 0)
-        panic_halt("[PROC] FAIL: ELF parse error");
+        init_failed(INIT_FORMAT, "[PROC] FAIL: ELF parse error");
 
     /* If boot init requests an interpreter, it must be protected. */
     uint64_t entry = er.entry;
     if (er.interp[0] && elf_load_interp(proc, er.interp, 0, 0, 1, &entry) != 0)
-        panic_halt("[PROC] FAIL: cannot load trusted interpreter");
+        init_failed(INIT_LOADER, "[PROC] FAIL: cannot load trusted interpreter");
     /* PID 1 has one login-style argument and an empty environment. */
     const char login_name[] = "-init";
     uint8_t random[16];
@@ -165,7 +172,7 @@ proc_spawn(const uint8_t *elf_data, size_t elf_len)
     /* Align argc, just as for execve and spawn. */
     uint64_t user_sp = (random_va - sizeof(args) - aux_bytes) & ~15ULL;
     if (proc_map_user_stack(proc->pml4_phys, AEGIS_USER_STACK_TOP - user_sp) != 0)
-        panic_halt("[PROC] FAIL: OOM allocating user stack");
+        init_failed(INIT_MEMORY, "[PROC] FAIL: OOM allocating user stack");
     if (vmm_write_user_bytes(proc->pml4_phys, str_va, login_name, sizeof(login_name)) ||
         vmm_write_user_bytes(proc->pml4_phys, random_va, random, sizeof(random)) ||
         vmm_write_user_bytes(proc->pml4_phys, user_sp, args, sizeof(args)) ||
@@ -182,10 +189,8 @@ proc_spawn(const uint8_t *elf_data, size_t elf_len)
 
     /* Allocate refcounted fd table — all slots start as free (ops == NULL). */
     proc->fd_table = fd_table_alloc();
-    if (!proc->fd_table) {
-        printk("[PROC] FAIL: OOM allocating fd_table\n");
-        panic_halt("[PROC] FAIL: OOM allocating fd_table");
-    }
+    if (!proc->fd_table)
+        init_failed(INIT_MEMORY, "[PROC] FAIL: OOM allocating fd_table");
 
     /* Start with every capability slot empty before issuing bootstrap grants. */
     {
@@ -219,7 +224,7 @@ proc_spawn(const uint8_t *elf_data, size_t elf_len)
 
     /* Initialize VMA tracking */
     if (vma_init((struct aegis_process *)proc) != 0)
-        panic_halt("[PROC] FAIL: out of memory for init VMA table");
+        init_failed(INIT_MEMORY, "[PROC] FAIL: out of memory for init VMA table");
     /* Record user stack VMA. The table is freshly allocated and empty here,
      * so this cannot legitimately fail — but check anyway and treat a failure
      * as fatal, matching every other error in proc_spawn (init must come up
@@ -303,13 +308,28 @@ proc_spawn_init(void)
     void *buf;
     uint64_t pages;
     int size = elf_read_image(INIT_PATH, 0, 0, ELF_PROGRAM, &buf, &pages);
-    if (size == -ENOMEM)
-        panic_halt("[INIT] OOM loading init");
-    if (size == -EIO)
-        panic_halt("[INIT] error reading init from root filesystem");
     if (size < 0) {
-        printk("[INIT] no init at %s on root filesystem\n", INIT_PATH);
-        panic_halt("[INIT] no init found on root filesystem");
+        switch (size) {
+        case -ENODEV:
+            /* Preserve the standalone smoke-test marker. An unavailable
+             * root is different from a missing file on a mounted root. */
+            printk("[INIT] no init at %s on root filesystem\n", INIT_PATH);
+            init_failed(INIT_ROOT, "[INIT] root filesystem unavailable");
+        case -ENOENT:
+            printk("[INIT] no init at %s on root filesystem\n", INIT_PATH);
+            init_failed(INIT_MISSING, "[INIT] no init found on root filesystem");
+        case -ENOMEM:
+            init_failed(INIT_MEMORY, "[INIT] OOM loading init");
+        case -EIO:
+            init_failed(INIT_READ, "[INIT] error reading init from root filesystem");
+        case -EACCES:
+            init_failed(INIT_ACCESS, "[INIT] cannot execute startup program");
+        case -ENOEXEC:
+            init_failed(INIT_FORMAT, "[INIT] invalid startup executable");
+        default:
+            printk("[INIT] open %s failed (%d)\n", INIT_PATH, size);
+            init_failed(INIT_OTHER, "[INIT] cannot open startup program");
+        }
     }
     proc_spawn(buf, (size_t)size);
     kva_free_pages(buf, pages);

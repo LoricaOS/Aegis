@@ -30,6 +30,19 @@ void usb_hid_process_report(const uint8_t *data, uint32_t len)
     uint32_t i, j;
     if (len < sizeof(usb_hid_report_t)) return;
     const usb_hid_report_t *report = (const usb_hid_report_t *)data;
+#ifdef AEGIS_DEVELOPMENT
+    /* A HID boot report is a snapshot. Deliver key-up transitions as
+     * well as key-down during confirmation. Rollover is not a release. */
+    for (i = 0; i < 6; i++)
+        if (report->keys[i] >= 1 && report->keys[i] <= 3) return;
+    for (i = 0; i < 6; i++) {
+        uint8_t key = s_prev_report.keys[i];
+        if (!key || key >= sizeof(hid_keycode)) continue;
+        for (j = 0; j < 6 && report->keys[j] != key; j++) {}
+        if (j == 6)
+            development_key(&s_keyboard.boot, hid_keycode[key], 0);
+    }
+#endif
     kbd_set_mods(&s_keyboard, report->modifier, kbd_usb_inject);
 
     /* Find newly pressed keys (in current report but not in previous) */
@@ -47,8 +60,13 @@ void usb_hid_process_report(const uint8_t *data, uint32_t len)
         }
         if (already_pressed) continue;
 
-        if (key < sizeof(hid_keycode) && hid_keycode[key])
+        if (key < sizeof(hid_keycode) && hid_keycode[key]) {
+#ifdef AEGIS_DEVELOPMENT
+            if (development_key(&s_keyboard.boot, hid_keycode[key], 1))
+                continue;
+#endif
             kbd_emit_key(&s_keyboard, hid_keycode[key], kbd_usb_inject);
+        }
     }
 
     /* Save current report */

@@ -171,6 +171,10 @@ jobs:
           echo "kvm available: $([ -e /dev/kvm ] && echo yes || echo no)"
       - name: Boot + capability tests (captest + ktest under QEMU/TCG)
         run: make CC=gcc-14 LD=ld OBJCOPY=objcopy NM=nm test
+      - name: Exercise the separate development image and ordinary boot
+        run: |
+          make CC=gcc-14 LD=ld OBJCOPY=objcopy NM=nm -j"$(nproc)" development
+          python3 test/horizon_qemu.py
       - name: Exercise runtime workloads with SMAP and SMEP
         # Check guest results only. Shared runners have no timing threshold.
         run: |

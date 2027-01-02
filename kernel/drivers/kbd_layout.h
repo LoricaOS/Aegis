@@ -6,9 +6,15 @@
 
 #include "usb_hid.h"
 #include "../tty/tty.h"
+#ifdef AEGIS_DEVELOPMENT
+#include "development.h"
+#endif
 
 typedef struct {
     uint8_t mods, switching, toggles;
+#ifdef AEGIS_DEVELOPMENT
+    struct development_keys boot;
+#endif
 } kbd_state_t;
 
 enum {
@@ -152,6 +158,9 @@ kbd_emit_key(kbd_state_t *state, uint16_t key, void (*emit)(uint8_t))
 static inline void
 kbd_key_event(kbd_state_t *state, uint16_t key, int down, void (*emit)(uint8_t))
 {
+#ifdef AEGIS_DEVELOPMENT
+    if (development_key(&state->boot, key, down)) return;
+#endif
     uint8_t bit;
     switch (key) {
     case 29:        bit = HID_MOD_LCTRL; break;

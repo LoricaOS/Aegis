@@ -15,7 +15,7 @@ ifeq ($(filter 3.%,$(MAKE_VERSION)),)
 else
 	@echo '$(contents)' > $@.tmp
 endif
-	@if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv -f $@.tmp $@; fi
+	@if diff $@.tmp $@ >/dev/null 2>&1; then rm -f $@.tmp; else mv $@.tmp $@; fi
 $(OBJECT_LIST): contents = $(ALL_OBJS)
 $(BUILD_FLAGS): contents = $(CC) $(CFLAGS) $(AS) $(ASFLAGS) $(LD) $(LDFLAGS) $(NM) $(OBJCOPY)
 

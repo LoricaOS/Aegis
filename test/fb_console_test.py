@@ -64,14 +64,16 @@ def main():
             *[f"-I{ROOT / 'kernel' / directory}" for directory in (
                 "arch/x86_64", "core", "mm", "drivers")],
             str(ROOT / "test/fb_console_test.c"),
+            str(ROOT / "kernel/drivers/horizon.S"),
         ]
         for name, flags in (
             ("plain", []),
-            ("ubsan", ["-fsanitize=undefined", "-fno-sanitize-recover=all"]),
+            ("development-ubsan", ["-DAEGIS_DEVELOPMENT", "-fsanitize=undefined",
+                                    "-fno-sanitize-recover=all"]),
         ):
             binary = temp / name
             subprocess.run(compiler + common + flags + ["-o", str(binary)],
-                           check=True, timeout=60)
+                           cwd=ROOT, check=True, timeout=60)
             subprocess.run([str(binary)], check=True, timeout=60)
             print(f"fb-console {name}: PASS", flush=True)
 

@@ -67,7 +67,9 @@ ASFLAGS = -f elf64
 # genuinely-dead code is removed — nano .text drops ~20% and still boots.
 LINKER_SCRIPT = tools/linker.ld
 KERNEL_ELF = $(BUILD)/aegis.elf
-LDFLAGS = -T $(LINKER_SCRIPT) --gc-sections -nostdlib -z noseparate-code
+# Some native linkers default to 2 MiB alignment and place an entire MiB
+# of padding before .boot. Keep the multiboot header in the first 32 KiB.
+LDFLAGS = -T $(LINKER_SCRIPT) --gc-sections -nostdlib -z noseparate-code -z max-page-size=0x1000
 
 # ── Kernel source lists ─────────────────────────────────��───────────────────
 ARCH_SRCS = \
@@ -348,6 +350,13 @@ endif
 ifneq ($(CONFIG_PVPANIC),y)
 DRIVER_SRCS := $(filter-out kernel/drivers/pvpanic.c, $(DRIVER_SRCS))
 endif
+
+# Optional built-in project driver. Nothing is discovered or loaded at
+# runtime. Enabling it requires a source file and a successful link.
+ifeq ($(LOCAL_DRIVER),1)
+DRIVER_SRCS += kernel/drivers/local.c
+CFLAGS += -DAEGIS_LOCAL_DRIVER
+endif
 # CONFIG_PCI off (microVM, virtio-mmio only): swap pcie.c for a stub reporting an
 # empty bus, and drop the virtio PCI transport. Any PCI driver left in still
 # links against the stub and simply finds no devices.
@@ -382,6 +391,16 @@ endif
 
 # ── Object file lists ───────────���────────────────────────────────��───────────
 ARCH_OBJS      = $(patsubst kernel/%.c,$(BUILD)/%.o,$(ARCH_SRCS))
+# Only the opt-in, separate object tree has the confirmation interlock,
+# development diagnostics and artwork. No run-time switch selects it.
+ifeq ($(AEGIS_IMAGE),development)
+ifneq ($(CONFIG_FB),y)
+$(error Development builds require CONFIG_FB=y for local confirmation)
+endif
+CORE_SRCS += kernel/core/development.c
+CFLAGS += -DAEGIS_DEVELOPMENT
+endif
+
 CORE_OBJS      = $(patsubst kernel/%.c,$(BUILD)/%.o,$(CORE_SRCS))
 MM_OBJS        = $(patsubst kernel/%.c,$(BUILD)/%.o,$(MM_SRCS))
 BOOT_OBJ       = $(BUILD)/arch/x86_64/boot.o
@@ -391,6 +410,9 @@ SIGNAL_OBJS    = $(patsubst kernel/%.c,$(BUILD)/%.o,$(SIGNAL_SRCS))
 TTY_OBJS       = $(patsubst kernel/%.c,$(BUILD)/%.o,$(TTY_SRCS))
 FS_OBJS        = $(patsubst kernel/%.c,$(BUILD)/%.o,$(FS_SRCS))
 DRIVER_OBJS    = $(patsubst kernel/%.c,$(BUILD)/%.o,$(DRIVER_SRCS))
+ifeq ($(CONFIG_FB),y)
+DRIVER_OBJS += $(BUILD)/drivers/horizon.o
+endif
 NET_OBJS       = $(patsubst kernel/%.c,$(BUILD)/%.o,$(NET_SRCS))
 USERSPACE_OBJS = $(patsubst kernel/%.c,$(BUILD)/%.o,$(USERSPACE_SRCS))
 
@@ -423,6 +445,14 @@ ALL_OBJS = $(BOOT_OBJ) $(ARCH_OBJS) $(ARCH_ASM_OBJS) $(CORE_OBJS) $(SIGNAL_OBJS)
 .PHONY: all iso test test-wpa2-crypto clean version sym dist arm64 arm64-iso test-arm64
 .PHONY: syncconfig allnoconfig allyesconfig oldconfig
 all: $(BUILD)/aegis.elf
+
+.PHONY: development test-horizon
+development: $(AUTOCONF_H)
+	$(MAKE) BUILD=$(BUILD)/development AEGIS_IMAGE=development AUTOCONF_H=$(AUTOCONF_H) AUTOCONF_MK=$(AUTOCONF_MK) $(BUILD)/development/aegis-stripped.elf
+
+test-horizon: iso development
+	python3 test/fb_console_test.py
+	python3 test/horizon_qemu.py $(BUILD)
 
 # ── Config generation ───────────────────────────────────────────────────────
 include tools/kernel-link.mk
@@ -484,6 +514,10 @@ $(BUILD)/mm/ubsan.o: kernel/mm/ubsan.c
 $(BUILD)/%.o: kernel/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
+
+$(BUILD)/drivers/horizon.o: kernel/drivers/horizon.S $(wildcard assets/horizon/compiled/*.bin)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BOOT_OBJ): $(BOOT_SRC)
 	@mkdir -p $(dir $@)

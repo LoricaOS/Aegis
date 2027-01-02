@@ -60,6 +60,7 @@ ARCH_SRCS += \
     kernel/arch/arm64/stubs.c
 
 ARCH_ASMS += \
+    kernel/drivers/horizon.S \
     kernel/arch/arm64/vectors.S \
     kernel/arch/arm64/ctx_switch.S \
     kernel/arch/arm64/proc_enter.S \
@@ -186,6 +187,8 @@ $(BUILD)/%.o: kernel/%.c
 $(BUILD)/mm/ubsan.o: kernel/mm/ubsan.c
 	@mkdir -p $(dir $@)
 	$(CC) $(filter-out $(UBSAN_CFLAGS),$(CFLAGS)) -MMD -MP -c $< -o $@
+
+$(BUILD)/drivers/horizon.o: $(wildcard assets/horizon/compiled/*.bin)
 
 $(BUILD)/%.o: kernel/%.S
 	@mkdir -p $(dir $@)

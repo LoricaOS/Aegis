@@ -80,7 +80,7 @@ static int recover_system(uint64_t ptr, uint64_t generation)
     if (req.name[15] || req.encrypted>1 || !generation) goto done;
     blkdev_t *d=blkdev_claim_version(req.name,generation);
     if (!d) { rc=-EBUSY; goto done; }
-    if (d->system && d->parent && (!req.encrypted ||
+    if (d->system == BLK_ROOTFS && d->parent && (!req.encrypted ||
         !cryptroot_view(d,req.key,&view,&state))) {
         unsigned pages=(sizeof(ext2_volume_t)+4095)/4096;
         ext2_volume_t *v=kva_alloc_pages(pages);
@@ -122,7 +122,8 @@ static void layout_close(void *priv)
 {
     layout_claim_t *c=priv;
     if (!refcount_dec_and_test(&c->refs)) return;
-    if (__atomic_load_n(&c->touched,__ATOMIC_ACQUIRE) && blkdev_online(c->drive))
+    if (!c->drive->parent && __atomic_load_n(&c->touched,__ATOMIC_ACQUIRE) &&
+        blkdev_online(c->drive))
         gpt_rescan(c->drive->name);
     blkdev_release(c->drive);
     kva_free_pages(c,1);
@@ -130,11 +131,21 @@ static void layout_close(void *priv)
 
 static const vfs_ops_t layout_ops={ .dup=layout_dup, .close=layout_close };
 
-static uint64_t layout_open(aegis_process_t *proc, const char *name, uint64_t generation)
+static uint64_t layout_open(aegis_process_t *proc, const char *name, uint64_t generation,
+                            int boot_files)
 {
     layout_claim_t *c=kva_alloc_pages(1);
     if (!c) return SYS_ERR(ENOMEM);
-    c->drive=blkdev_claim_layout(name,generation);
+    /* An EFI file update owns just the validated, disjoint GPT sibling.
+     * Pin it across verification, writes and flushes. Never claim the
+     * mounted parent or rescan it when the transaction ends. */
+    c->drive=boot_files ? blkdev_claim_version(name,generation) :
+                          blkdev_claim_layout(name,generation);
+    if (boot_files && c->drive && (c->drive->system != BLK_BOOT_FILES ||
+                                   !c->drive->parent || !c->drive->write)) {
+        blkdev_release(c->drive);
+        c->drive=NULL;
+    }
     if (!c->drive) {
         kva_free_pages(c,1);
         return SYS_ERR(EBUSY);
@@ -190,7 +201,7 @@ uint64_t sys_media(uint64_t op, uint64_t ptr, uint64_t value)
         }
         return n;
     }
-    if ((op==3 || op==6 || op==7 || op==8) &&
+    if ((op==3 || op==6 || op==7 || op==8 || op==9) &&
         cap_check(p->caps,CAP_TABLE_SIZE,CAP_KIND_DISK_ADMIN,CAP_RIGHTS_READ))
         return SYS_ERR(ENOCAP);
     if (op==8) return layout_io(p,ptr,value);
@@ -205,7 +216,7 @@ uint64_t sys_media(uint64_t op, uint64_t ptr, uint64_t value)
 #ifdef CONFIG_FS_EXT2
     if (op==5 || op==6) return (uint64_t)(int64_t)disk_check(name,value,op==6);
 #endif
-    if (op==7) return layout_open(p,name,value);
+    if (op==7 || op==9) return layout_open(p,name,value,op==9);
     if (op == 1) return (uint64_t)(int64_t)blkdev_eject(name, value);
     if (op==4) {
         blkdev_t *target=blkdev_claim_change(name,value);
@@ -247,7 +258,9 @@ sys_blkdev_io(uint64_t arg1, uint64_t arg2, uint64_t arg3,
     if (cr) return (uint64_t)(int64_t)cr;
     blkdev_t *dev = arg5 ? blkdev_claim_change(name, 0) : blkdev_pin_read(name);
     if (!dev) return blkdev_get(name) ? SYS_ERR(EBUSY) : SYS_ERR(ENODEV);
-    uint64_t rc = raw_transfer(dev, arg2, arg3, arg4, arg5);
+    /* Managed boot partitions require an exclusive generation-bound fd. */
+    uint64_t rc = arg5 && dev->system == BLK_BOOT_FILES ? SYS_ERR(EPERM) :
+                  raw_transfer(dev, arg2, arg3, arg4, arg5);
     if (arg5) blkdev_release(dev);
     else blkdev_unpin_read(dev);
     return rc;

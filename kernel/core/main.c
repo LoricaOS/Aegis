@@ -15,6 +15,7 @@
 
 #include "arch.h"
 #include "cmdline.h"
+#include "development.h"
 #include "early_trap.h"
 #include "fs_ops.h"
 #include "printk.h"
@@ -132,7 +133,13 @@ kernel_main_limine(const aegis_bootinfo_t *bi)
 /* Boot phase profiler: record raw TSC at each milestone; converted to ms and
  * dumped once the TSC is calibrated (see the [BOOTPROF] table near the end). */
 #define BOOT_NPHASE 24
-static struct { const char *name; uint64_t tsc; } s_bph[BOOT_NPHASE];
+static struct {
+    const char *name;
+    uint64_t tsc;
+#ifdef AEGIS_DEVELOPMENT
+    uint64_t free_pages;
+#endif
+} s_bph[BOOT_NPHASE];
 static int s_bph_n;
 static int g_bootprof;   /* `bootprof` cmdline → print the per-phase [BOOTPROF] table */
 static void
@@ -146,9 +153,24 @@ bph(const char *name)
     if (s_bph_n < BOOT_NPHASE) {
         s_bph[s_bph_n].name = name;
         s_bph[s_bph_n].tsc  = arch_get_cycles();
+#ifdef AEGIS_DEVELOPMENT
+        if (s_bph_n) s_bph[s_bph_n].free_pages = pmm_free_pages();
+#endif
         s_bph_n++;
     }
 }
+
+#ifdef AEGIS_DEVELOPMENT
+int
+development_phase(unsigned index, struct boot_phase *out)
+{
+    if (index == 0 || index >= (unsigned)s_bph_n) return 0;
+    out->name = s_bph[index].name;
+    out->ticks = s_bph[index].tsc - s_bph[index - 1].tsc;
+    out->free_pages = s_bph[index].free_pages;
+    return 1;
+}
+#endif
 
 void
 kernel_main(uint32_t mb_magic, void *mb_info)
@@ -360,7 +382,11 @@ kernel_main(uint32_t mb_magic, void *mb_info)
     bph("usb-debug");
 #endif
     fb_check_amd();         /* warn if AMD GPU present but no UEFI fb tag    */
+#ifdef AEGIS_DEVELOPMENT
+    virtio_gpu_init(1);     /* keep the firmware scanout for confirmation    */
+#else
     virtio_gpu_init(sunrise); /* keep the firmware screen through unlock    */
+#endif
 #if defined(CONFIG_NVIDIA) && !defined(CONFIG_NVIDIA_PERSISTENT)
     nvidia_init();
 #endif
@@ -407,6 +433,17 @@ kernel_main(uint32_t mb_magic, void *mb_info)
 #ifndef CONFIG_USB_DEBUG
     /* USB input/storage must exist before the root prompt. */
     xhci_init();
+#endif
+#ifdef AEGIS_DEVELOPMENT
+    bph("input");
+    development_confirm();
+    bph("confirmation");
+    g_bootprof = 1;
+#endif
+#ifdef AEGIS_LOCAL_DRIVER
+    extern void local_driver_init(void);
+    local_driver_init();
+    bph("local-driver");
 #endif
     gpt_scan("nvme0");      /* GPT partitions — [GPT] OK or silent (no NVMe) */
     gpt_scan("sata0");      /* GPT on AHCI/SATA — silent if absent           */
@@ -460,9 +497,6 @@ kernel_main(uint32_t mb_magic, void *mb_info)
         mounted = 0;
         printk("[VFS] WARN: no root filesystem found\n");
     }
-    /* The root prompt owns the screen until a mount succeeds. */
-    if (sunrise && mounted)
-        fb_sunrise(1);
     cap_policy_load();      /* load /etc/aegis/caps.d/ — must be after ext2  */
     g_rootfs->anchors_reload();  /* register /etc/aegis/anchors install-anchors    */
     cap_anchor_audit();     /* WARN if a granting anchor isn't write-protected */
@@ -531,6 +565,12 @@ kernel_main(uint32_t mb_magic, void *mb_info)
         }
     }
     proc_spawn_init();      /* spawn init user process in ring 3             */
+#ifdef AEGIS_DEVELOPMENT
+    bph("init");
+#endif
+    /* Never signal a successful handoff on a missing or unusable init. */
+    if (sunrise && mounted)
+        fb_sunrise(1);
 #ifdef CONFIG_AUDIO_HDA
     hda_start_jack_monitor();
 #endif

@@ -133,7 +133,8 @@ int
 fw_cfg_read_file(const char *name, void *buf, uint32_t maxlen)
 {
     if (!s_present) return -1;
-    uint16_t sel; uint32_t size;
+    uint16_t sel = 0;
+    uint32_t size = 0;
     if (!fw_cfg_find(name, &sel, &size))
         return -1;
     uint32_t n = size < maxlen ? size : maxlen;

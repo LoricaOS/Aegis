@@ -23,6 +23,23 @@ void arch_init(void)
         vga_init();
 }
 
+void arch_reset(void)
+{
+    arch_disable_irq();
+    /* 8042 keyboard-controller pulse reset (QEMU / legacy firmware). */
+    __asm__ volatile ("outb %0, %1" : : "a"((uint8_t)0xFE), "Nd"((uint16_t)0x64));
+    /* Hyper-V Gen 2 and other modern VMs have no 8042, so the pulse above
+     * is ignored.  Fall back to a triple fault: load a null IDT and raise an
+     * exception → no handler → double fault → no handler → triple fault →
+     * the CPU/VM resets.  Works on Hyper-V, QEMU q35, and bare metal. */
+    {
+        struct __attribute__((packed)) { uint16_t limit; uint64_t base; }
+            null_idtr = { 0, 0 };
+        __asm__ volatile ("lidt %0; int3" : : "m"(null_idtr));
+    }
+    for (;;) arch_halt();
+}
+
 /* arch_pat_init — enable Write-Combining in PAT entry 1.
  *
  * Default IA32_PAT layout (Intel/AMD):

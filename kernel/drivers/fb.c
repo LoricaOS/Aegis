@@ -10,7 +10,6 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "fb.h"
-#include "sunrise.h"
 #include "lorica_pixel.h"
 #include "arch.h"
 #include "serial.h"
@@ -464,19 +463,20 @@ fb_write_string(const char *s)
         fb_putchar(*s++);
 }
 
+#include "horizon.h"
+
 void
 fb_sunrise(int risen)
 {
     irqflags_t flags = spin_lock_irqsave(&s_text_lock);
     if (fb_available && !s_fb_locked && !__atomic_load_n(&s_panic_active, __ATOMIC_ACQUIRE)) {
-        /* Both calls precede SMP. Leave space for a boot prompt over the
-         * dark water, then reset the text origin on a successful mount. */
+        /* Leave room for a boot prompt over the dark water, then reset
+         * the text origin once the first process is ready. */
         s_prompt_margin = !risen && s_cols >= 64 && s_rows >= 24 ? (s_cols-24)/2 : 0;
         s_col = s_prompt_margin;
         s_row = s_prompt_margin ? s_rows-9 : 0;
         s_cursor_drawn = 0;
-        sunrise_paint(s_shadow ? s_shadow : (uint32_t *)s_fb_va,
-                      s_fb_width, s_fb_height, s_pitch_px, risen);
+        hz_boot(s_shadow ? s_shadow : (uint32_t *)s_fb_va, risen);
         if (s_shadow)
             __builtin_memcpy((uint32_t *)s_fb_va, s_shadow, s_fb_pixels * sizeof(uint32_t));
         __atomic_store_n(&s_twinkle, risen && s_shadow && s_fb_width >= 320 &&

@@ -403,17 +403,7 @@ sys_reboot(uint64_t cmd)
         /* Reboot */
         printk("[AEGIS] Rebooting...\n");
 #ifdef __x86_64__
-        /* 8042 keyboard-controller pulse reset (QEMU / legacy firmware). */
-        __asm__ volatile ("outb %0, %1" : : "a"((uint8_t)0xFE), "Nd"((uint16_t)0x64));
-        /* Hyper-V Gen 2 and other modern VMs have no 8042, so the pulse above
-         * is ignored.  Fall back to a triple fault: load a null IDT and raise an
-         * exception → no handler → double fault → no handler → triple fault →
-         * the CPU/VM resets.  Works on Hyper-V, QEMU q35, and bare metal. */
-        {
-            struct __attribute__((packed)) { uint16_t limit; uint64_t base; }
-                null_idtr = { 0, 0 };
-            __asm__ volatile ("lidt %0; int3" : : "m"(null_idtr));
-        }
+        arch_reset();
 #elif defined(AEGIS_BOOT_NATIVE)
         /* Real Pi 5: BCM2712 watchdog hard reset (stock armstub has no PSCI
          * SYSTEM_RESET — see arch_native_reset). Never returns. */

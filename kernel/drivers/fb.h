@@ -88,18 +88,29 @@ void fb_boot_splash(void);
  * over and owns the framebuffer after fb_lock_compositor(). */
 void fb_boot_splash_end(void);
 
-/* panic_halt — take over framebuffer, display a text message on blue screen,
+/* panic_halt — take over framebuffer, display a diagnostic message,
  * and halt. For kernel assertion failures (vmm, pmm, sched, etc.).
  * Supports newlines in the message. Never returns. */
 void panic_halt(const char *msg);
 
+/* The caller reports the exact error over serial before halting. */
+enum init_failure {
+    INIT_MISSING, INIT_ROOT, INIT_READ, INIT_MEMORY, INIT_ACCESS,
+    INIT_FORMAT, INIT_LOADER, INIT_OTHER
+};
+__attribute__((noreturn))
+void panic_init(enum init_failure why, const char *path, const char *message);
+#ifdef AEGIS_DEVELOPMENT
+int fb_development_warning(int ready);
+#endif
+
 /* panic_bluescreen — take over the framebuffer and display a panic screen.
- * Draws exception details in Lorica Pixel on a blue background.
+ * Shows the fault address only on page faults.
  * Halts the CPU (arch_disable_irq + arch_halt). Never returns.
  * Safe to call from ISR context with IRQs disabled.
  *
  * Arch isolation note (2026-04-12): the parameter list uses x86-64
- * register names (rip/cr2/rsp/rbp/rax/rbx) because the only callers
+ * register names (rip/cr2) because the only callers
  * are the x86-64 IDT dispatcher in kernel/arch/x86_64/idt.c. Gated
  * behind __x86_64__ so ARM64 builds neither see the declaration nor
  * link against the definition. When ARM64 grows its own bluescreen
@@ -107,8 +118,7 @@ void panic_halt(const char *msg);
  * neutral `struct isr_frame *`. */
 #ifdef __x86_64__
 void panic_bluescreen(uint64_t vector, uint64_t rip, uint64_t error_code,
-                      uint64_t cr2, uint64_t rsp, uint64_t rbp,
-                      uint64_t rax, uint64_t rbx);
+                      uint64_t cr2);
 #endif
 
 #endif /* FB_H */

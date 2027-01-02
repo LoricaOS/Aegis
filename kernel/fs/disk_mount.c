@@ -255,7 +255,7 @@ static int load_disk(const char *source, enum disk_format format, int writable,
         return -ENOCAP;
     blkdev_t *dev = blkdev_claim_version(source,options->generation);
     if (!dev) return -EBUSY;
-    if (dev->system && (checking || options->publish)) {
+    if (dev->system == BLK_BOOT_FILES || (dev->system && (checking || options->publish))) {
         blkdev_release(dev);
         return -EPERM;
     }

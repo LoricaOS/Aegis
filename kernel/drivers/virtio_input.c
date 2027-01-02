@@ -75,7 +75,7 @@ vinput_handle(vinput_dev_t *v, const virtio_input_event_t *e)
     case EV_KEY:
         if (e->code < 256u) {                     /* keyboard or media key */
             if (e->value <= 2u)  /* release, press, autorepeat */
-                kbd_key_event(&v->keyboard, e->code, e->value != 0, kbd_usb_inject);
+                kbd_key_event(&v->keyboard, e->code, (int)e->value, kbd_usb_inject);
         } else {                                  /* mouse button (level) */
             uint8_t bit = e->code == BTN_LEFT   ? 0x1u :
                           e->code == BTN_RIGHT  ? 0x2u :

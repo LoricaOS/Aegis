@@ -1492,12 +1492,16 @@ static void check_partitions(void){
  memcpy(e[0].type_guid,linux_data,16);e[0].start_lba=100;e[0].end_lba=299;
  memcpy(e[9].type_guid,basic_data,16);e[9].start_lba=300;e[9].end_lba=500;
  memcpy(e[12].type_guid,k_aegis_guid_prefix,8);e[12].start_lba=501;e[12].end_lba=900;
+ const uint8_t efi[16]={0x28,0x73,0x2a,0xc1,0x1f,0xf8,0xd2,0x11,0xba,0x4b,0x00,0xa0,0xc9,0x3e,0xc9,0x3b};
+ memcpy(e[13].type_guid,efi,16);e[13].start_lba=1000;e[13].end_lba=1100;
+ e[14]=e[13];e[14].start_lba=1101;e[14].end_lba=1200;
+ for(int i=0;i<10;i++)e[14].name[i]="Aegis Boot"[i];
  e[127].type_guid[0]=1;e[127].start_lba=500;e[127].end_lba=505;
  for(int valid=0;valid<=1;valid++){
    hdr->partition_array_crc32=crc32_compute((void*)e,16384);hdr->header_crc32=0;
    hdr->header_crc32=crc32_compute(table[1],92);
-   assert(gpt_scan("test")==valid*3);
-   assert(blkdev_count()==1+valid*3);
+   assert(gpt_scan("test")==valid*4);
+   assert(blkdev_count()==1+valid*4);
    e[127].start_lba=901;e[127].end_lba=950;
  }
  blkdev_t *root=blkdev_get("testp1");
@@ -1505,6 +1509,13 @@ static void check_partitions(void){
  blkdev_t crypt={.name="crypt",.parent=root};
  assert(!blkdev_register(&crypt) && blkdev_claim("crypt")==&crypt);
  assert(!blkdev_claim_change("test",0) && !blkdev_claim_change("testp1",0));
+ assert(!blkdev_get("testb14") && !blkdev_get("testd14") && !blkdev_get("testd15"));
+ blkdev_t *boot=blkdev_get("testb15");
+ assert(boot && boot->start==1101 && boot->system==BLK_BOOT_FILES);
+ assert(!blkdev_claim_version(boot->name,boot->generation+1));
+ assert(blkdev_claim_version(boot->name,boot->generation)==boot);
+ assert(!blkdev_claim(boot->name) && !blkdev_claim_change("test",0));
+ blkdev_release(boot);
  blkdev_t *a=blkdev_claim("testd1"), *b=blkdev_claim("testd10");
  assert(a && b && a->start==100 && b->start==300);
  blkdev_release(a);blkdev_release(b);blkdev_release(&crypt);
