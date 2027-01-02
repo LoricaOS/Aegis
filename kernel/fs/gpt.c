@@ -128,6 +128,13 @@ static const uint8_t basic_data[16] = {
 /* A system may opt into independent boot file maintenance by naming
  * its EFI partition "Aegis Boot". Standard ESPs stay invisible. This
  * sibling is never a root candidate, nor a mountable data volume. */
+#if defined(__ELF__) && defined(__x86_64__)
+/* Let image builders reject incompatible installation media before the
+ * first boot. This identifies the generic EFI maintenance ABI only. */
+__attribute__((used, section(".aegis.boot")))
+static const char boot_files_abi[] = "Aegis:boot:EFI_FILES_V1";
+#endif
+
 static int managed_esp(const gpt_entry_t *e)
 {
     static const uint8_t guid[16] = {

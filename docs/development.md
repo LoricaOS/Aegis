@@ -46,6 +46,12 @@ the line. KFM grants no access to raw memory, process contents or disks.
 
 ## Boot file maintenance
 
+The regular and development x86-64 images advertise the boot file ABI
+with the NUL-terminated string `Aegis:boot:EFI_FILES_V1`. A media builder
+should check for it before offering a managed boot partition. The separate
+`AEGIS:DEVELOPMENT:1` marker identifies a development build. Neither marker
+is proof of the origin or integrity of an image.
+
 An OS may opt in by giving an EFI System Partition on an Aegis GPT disk
 the exact GPT name `Aegis Boot`. Its block name ends in `bN` where N is
 the one-based GPT slot. Other ESPs remain invisible. The kernel checks the

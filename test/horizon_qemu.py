@@ -111,6 +111,8 @@ def boot(iso, case, extra=()):
 
 def main():
     normal, development = NORMAL.read_bytes(), DEV.read_bytes()
+    for image in (normal, development):
+        assert b"Aegis:boot:EFI_FILES_V1\x00" in image
     for text in (b"AEGIS:DEVELOPMENT:1\x00", b"[DEVELOPMENT]", b"kernel-profile\x00",
                  b"KFM\x00", b"Continue once"):
         assert text in development and text not in normal, text
